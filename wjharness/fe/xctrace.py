@@ -75,7 +75,14 @@ def clean_pairs(rows, lo, hi):
 MODE_ARRAYS = {
     "bottlenecks": ("useful", "processing", "delivery", "discarded"),
     "processing": ("executing", "crit_l1d_miss_executing", "crit_l1d_miss", "noncrit_l1d_miss", "exec_latency"),
+    # 2026-11-28 (M4 E-core capture): legend 1 bandwidth, 2 icache latency, 3 iTLB latency, 4 other latency; map
+    # [3: 1, 2: 0, 4: 2, 1: 3]. Its values are basis points of ALL the thread's cycles (they sum to the delivery share,
+    # ~4% on jbox2d), not of delivery stalls.
+    "delivery": ("icache", "itlb", "other_latency", "bandwidth"),
 }
+# Modes whose array partitions the cycles (sums to ~10000): normalised. Every other mode is reported raw, as a share of
+# all cycles, with its sum as `total`.
+NORMALISED = ("bottlenecks",)
 
 def bottlenecks(trace, thread, lo, hi):
     """The template's own top-down split for one thread (CounterMetricByThread: ~1 ms intervals, each a 4-array of
@@ -89,6 +96,8 @@ def bottlenecks(trace, thread, lo, hi):
         if i is not None: ids[i] = e
         for c in e: reg(c)
     D = lambda e: ids.get(e.get("ref"), e) if e is not None else None
+    mode = (re.search(r'counting-mode="bottleneck (\w+)', export(trace, None).decode()) or [None, "bottlenecks"])[1]
+    norm = mode in NORMALISED
     acc = None; tot = 0
     for row in root.iter("row"):
         cs = list(row)
@@ -98,19 +107,24 @@ def bottlenecks(trace, thread, lo, hi):
         tt = int(t.text)
         if (lo is not None and tt < lo) or (hi is not None and tt > hi): continue
         w = int(du.text); x = [int(q) for q in v.text.split()]
-        sx = sum(x) or 1
+        sx = (sum(x) or 1) if norm else 10000
         if acc is None: acc = [0.0] * len(x)
         for k in range(min(len(x), len(acc))): acc[k] += w * x[k] / sx
         tot += w
     if not tot: return None
-    mode = (re.search(r'counting-mode="bottleneck (\w+)', export(trace, None).decode()) or [None, "bottlenecks"])[1]
     names = MODE_ARRAYS.get(mode, tuple(f"m{k}" for k in range(len(acc))))
-    return {"mode": mode, **dict(zip(names, (a / tot for a in acc)))}
+    r = {"mode": mode, **dict(zip(names, (a / tot for a in acc)))}
+    if not norm: r["total"] = sum(a / tot for a in acc)
+    return r
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("trace"); ap.add_argument("--from-ms", type=float); ap.add_argument("--to-ms", type=float)
     ap.add_argument("--json", action="store_true"); ap.add_argument("--top", type=int, default=6)
+    # outside the bottlenecks mode the PMC array is not [.., instructions, cycles]: rank by clean pairs (time on core),
+    # or name the bench thread
+    ap.add_argument("--thread", help="substring of the thread to split (default: the most cycles; --by-pairs: the most clean pairs)")
+    ap.add_argument("--by-pairs", action="store_true")
     a = ap.parse_args()
     base = start_epoch_ms(a.trace)
     lo = (a.from_ms - base) * 1e6 if a.from_ms is not None else None
@@ -125,7 +139,8 @@ def main():
         rows.append({"thread": name, "pairs": x["pairs"], "coverage": cov, "clean_s": x["clean_ns"] / 1e9,
                      "instructions": x["instructions"] / cov if cov else 0, "cycles": x["cycles"] / cov if cov else 0,
                      "clean_instructions": x["instructions"], "clean_cycles": x["cycles"]})
-    rows.sort(key=lambda r: -r["cycles"])
+    rows.sort(key=lambda r: -(r["pairs"] if a.by_pairs else r["cycles"]))
+    if a.thread: rows.sort(key=lambda r: a.thread not in r["thread"])
     for r in rows: r["ipc"] = r["instructions"] / r["cycles"] if r["cycles"] else None
     if rows:
         try: rows[0]["bottlenecks"] = bottlenecks(a.trace, rows[0]["thread"], lo, hi)
