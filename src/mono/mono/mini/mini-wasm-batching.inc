@@ -1583,7 +1583,7 @@ static gboolean wj_b4_noisy = TRUE;
  * the CONSOL caps swapped into B4_MAX / B4_BYTES, restored in 2), 2 = consolidated. Drainer-only state, like the quiet
  * gate's. */
 static int wj_consol_phase;
-static gboolean wj_consol_ok;
+static gboolean wj_consol_ok, wj_consol_by_deadline;   /* settled / settled because CONSOL_DEADLINE_S passed */
 static gint32 wj_consol_s0, wj_consol_b0, wj_consol_r0, wj_consol_nwin;
 static int wj_consol_saved_max, wj_consol_saved_bytes;
 static gint64 wj_consol_at_ms;
@@ -1616,6 +1616,7 @@ wj_consol_settled (void)
 	el = mono_msec_ticks () - mono_wasm_jit_start_ms;
 	if (mono_wasm_jit_consol_deadline_s > 0 && el >= (gint64) mono_wasm_jit_consol_deadline_s * 1000) {
 		wj_consol_ok = TRUE;
+		wj_consol_by_deadline = TRUE;
 	} else if (s - wj_consol_s0 >= wj_consol_win ()) {
 		/* AGGREGATE over the last K = CONSOL_WINDOWS windows (M72): the tier's late growth is bursty -- quiet and growing windows
 		 * alternate -- so K quiet windows IN A ROW settled mctick at +181 s, and K = 1 fired on one early dip (+82 s) that left
@@ -2396,8 +2397,8 @@ mono_wasm_jit_b4_step (void)
 			for (q = 0; q < wj_b4_npend; ++q)
 				nm += wj_b4_pend [q].n;
 			wj_consol_phase = 1;
-			printf ("[wasm-jit consol] settled at +%.1fs (%d windows): plan of %d groups, %d members, internal %.1f%% of the edge weight (cap %d / %d, admit walk %d)\n",
-				(double) wj_consol_at_ms / 1000.0, wj_consol_nwin, wj_b4_npend, nm,
+			printf ("[wasm-jit consol] settled at +%.1fs (%d windows%s): plan of %d groups, %d members, internal %.1f%% of the edge weight (cap %d / %d, admit walk %d)\n",
+				(double) wj_consol_at_ms / 1000.0, wj_consol_nwin, wj_consol_by_deadline ? ", by the CONSOL_DEADLINE_S deadline" : "", wj_b4_npend, nm,
 				total ? 100.0 * (double) inside / (double) total : 0.0, mono_wasm_jit_b4_max, mono_wasm_jit_b4_bytes,
 				mono_wasm_jit_admit_walk);
 		}

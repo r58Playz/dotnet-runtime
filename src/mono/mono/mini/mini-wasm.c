@@ -2245,7 +2245,7 @@ int mono_wasm_jit_reframe_ms = 60000;
  * SETTLES -- over the last MONO_WASM_JIT_CONSOL_WINDOWS windows of MONO_WASM_JIT_CONSOL_WIN tier-2-body samples together, the
  * edge-carrying tier grew by at most that many times <pct> percent and the registry by that many times 0.5% (an aggregate:
  * the late growth is bursty, M72), after at least MONO_WASM_JIT_CONSOL_MIN_SAMPLES samples, or MONO_WASM_JIT_CONSOL_DEADLINE_S
- * seconds after the JIT came up if that is set -- and then frames ONE B4 plan with every group it forms, capped at
+ * seconds after the JIT came up (its initialiser below) -- and then frames ONE B4 plan with every group it forms, capped at
  * MONO_WASM_JIT_CONSOL_MAX members /
  * MONO_WASM_JIT_CONSOL_BYTES bytes (mini-wasm-batching.inc, wj_consol_*). Tiering goes on afterwards: a member's
  * promotion re-frames its group (REFRAME_MS). MONO_WASM_JIT_CONSOL_ONCE=1: no B4 plan after that one (B4_ONCE's
@@ -2268,7 +2268,14 @@ int mono_wasm_jit_walk_poll_ms = 0;
 int mono_wasm_jit_consol_windows = 3;
 int mono_wasm_jit_consol_win = 3000;
 int mono_wasm_jit_consol_min_samples = 10000;
-int mono_wasm_jit_consol_deadline_s = 0;
+/* MONO_WASM_JIT_CONSOL_DEADLINE_S=<s>: settle anyway this long after the JIT came up; 0 = never. While CONSOL waits, wj_b4_delayed
+ * holds EVERY B4 plan, and on slow cores the tier never stops growing by the settle test: on the M4's E-cores (the small-cache
+ * proxy) mctick still read `growing` at +1642 s, so the whole run went uncolocated (findings M89). There 600 framed 62-64 groups
+ * at +600 s and cut mctick's cycles 15.5% (30.51 vs 36.09 M a tick, n=2 a side, disjoint, 2026-11-28, runs/2026-11-28-epar
+ * dc1-dc8; 300: -14.5%). Wherever the settle test fires first it is inert: on the P-cores (mctick +80-180 s, the game +94-142 s)
+ * and in game on the E-cores too (262n +374 s, findings M90); only the bench, which has no render thread, needs it. The settle
+ * line says when the deadline, not the test, fired. */
+int mono_wasm_jit_consol_deadline_s = 600;
 int mono_wasm_jit_consol_max = 128;
 int mono_wasm_jit_consol_bytes = 524288;
 int mono_wasm_jit_consol_once = 1;
