@@ -36,6 +36,7 @@ import { fileURLToPath } from "url";
 import { connect, attachPage, consoleTap } from "../lib/browser.mjs";
 import { driveLauncher, seedProfile } from "../lib/mcdrive.mjs";
 import { ARMS, need, cfg, serveUrl, assertOutdir, tool, pinPrefix, angleBackend, IS_DARWIN } from "../lib/paths.mjs";
+import { classifyLine, TERMINAL } from "../lib/verdict.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -195,6 +196,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const batchT = {}, batchMs = {};
 let mean = null, checksum = null, done = false, failed = null, stoppedEarly = false;
+let consol = null;   // see onLine
+/* faults (lib/verdict.mjs classifyLine) seen in the page's lines: a terminal one ends the run at once; after any other, the
+ * watchdog gives the bench FAULT_GRACE_MS of silence, not 120 s. Before 2026-11-30 a fault read "stall: no bench progress
+ * for 120 s" (runs/2026-11-30-e9: four faults, every one named stall). */
+const faults = [];
+let faultWall = 0;
+const FAULT_GRACE_MS = 60000;   // > an E-core warm-up's 500-tick progress interval (~18 s)
 /* --done-rx RX: the run is over when a line matches (a jar that is not the benchmark, run with --jar) */
 const DONE_RX = opt("done-rx") ? new RegExp(opt("done-rx")) : null;
 let lastProgress = 0;   // Date.now() of the last [bench] / [mctick] line: the stall watchdog's clock
@@ -203,7 +211,18 @@ function onLine(text) {
   log.write(`${t.toFixed(6)}\t${text}\n`);
   if (DONE_RX && DONE_RX.test(text)) done = true;
   if (/\[bench\]|\[mctick\]/.test(text)) lastProgress = Date.now();
+  const fc = classifyLine(text.replace(/^\[\d\d:\d\d:\d\d\] \[[^\]]*\]: /, ""));
+  if (fc) {
+    if (!faultWall) faultWall = Date.now();
+    if (faults.length < 8) faults.push({ ...fc, line: text.slice(0, 300) });
+    if (fc.sev === TERMINAL) failed = failed || `fault ${fc.cls}: ${fc.key}`;
+  }
+  if (MC && /\[mctick\] FAILED/.test(text)) failed = failed || `${faults.length ? `fault ${faults[0].cls}: ${faults[0].key}; ` : ""}${text.slice(text.indexOf("[mctick]"), 200)}`;
+  /* consolidation's ungated settle line: when the layout the window measures was fixed (window.json `consol`) */
+  const cm = !consol && text.match(/\[wasm-jit consol\] settled at \+([\d.]+)s \((\d+) windows(, by the CONSOL_DEADLINE_S deadline)?\): plan of (\d+) groups/);
+  if (cm) consol = { wall_ms: Date.now(), at_s: Number(cm[1]), by_deadline: Boolean(cm[3]), groups: Number(cm[4]) };
   if (!text.includes("[bench]")) return;
+  if (DEMOTE && !demoted && /\[bench\] warmup /.test(text)) demoteTree();
   let m = text.match(/\[bench\] batch (\d+)\/(\d+): ([\d.]+) ms/);
   if (m) {
     batchT[Number(m[1])] = t; batchMs[Number(m[1])] = Number(m[3]); batchWall[Number(m[1])] = Date.now();
@@ -250,6 +269,25 @@ function startXct () {
   p.on("exit", () => { st.exited = true; });
   onLine(`[j2d] xctrace: attached to renderer ${pid}`);
   return st;
+}
+/* --demote-at-warmup (darwin, browser arms): the E-core proxy without its warm-up. The browser runs unclamped (give it the
+ * plain CHROME_BIN, not a `taskpolicy -c` wrapper) through boot and the warm-up; at the bench's `[bench] warmup` line every
+ * process in its tree goes to PRIO_DARWIN_BG (`taskpolicy -b -p`), which on Apple silicon runs it on the E-cores only. The
+ * timing window is then the small-cache proxy while the JIT warms up at P-core speed: its tier settles by consolidation's
+ * test (~+130 s) rather than CONSOL_DEADLINE_S, so this measures E-core execution of P-core-warmed code, not an E-core
+ * machine's own warm-up (findings M91). Read kcaps' GHz column to confirm the window ran at the E-cores' clock. */
+const DEMOTE = args.includes("--demote-at-warmup");
+if (DEMOTE && process.platform !== "darwin") { console.error("--demote-at-warmup is darwin-only"); process.exit(1); }
+let demoted = false;
+let demotedWall = null;
+function demoteTree () {
+  demoted = true; demotedWall = Date.now();
+  const rows = execSync("ps -Ao pid=,ppid=", { encoding: "utf8" }).split("\n").map((l) => l.trim().split(/\s+/).map(Number)).filter((r) => r.length === 2);
+  const tree = new Set([perf.pid]);
+  for (let grew = true; grew;) { grew = false; for (const [p, pp] of rows) if (tree.has(pp) && !tree.has(p)) { tree.add(p); grew = true; } }
+  let ok = 0; const bad = [];
+  for (const p of tree) { try { execSync(`taskpolicy -b -p ${p}`, { stdio: "ignore" }); ok++; } catch { bad.push(p); } }
+  onLine(`[j2d] demoted ${ok} of ${tree.size} browser processes to PRIO_DARWIN_BG (E-cores)${bad.length ? `; failed: ${bad.join(" ")}` : ""}`);
 }
 function stopXct () { if (xct?.p && !xct.stopping) { xct.stopping = true; try { xct.p.kill("SIGINT"); } catch { } } }
 
@@ -384,6 +422,7 @@ if (HS || CLR) {
     while (!done && !failed && Date.now() - t0 < TIMEOUT) {
       /* stall watchdog: once the bench has printed, 120 s without a [bench] / [mctick] line is a dead run (a worker
        * trap leaves the page alive and silent until TIMEOUT) */
+      if (faultWall && Date.now() - Math.max(lastProgress, faultWall) > FAULT_GRACE_MS) { failed = `fault ${faults[0].cls}: ${faults[0].key} (no bench progress for ${Math.round((Date.now() - lastProgress) / 1000)} s after it)`; break; }
       if (lastProgress && Date.now() - lastProgress > 120000) { failed = `stall: no bench progress for ${Math.round((Date.now() - lastProgress) / 1000)} s`; break; }
       while (dumpQueue.length) {   // dump from here, not the console callback: the RPC needs the loop
         const b = dumpQueue.shift();
@@ -444,6 +483,11 @@ const win = {
   window_ms_per_step: ok ? Array.from({ length: WB - WA }, (_, i) => batchMs[WA + 1 + i]).reduce((s, v) => s + v, 0) / steps : null,
   batch_ms: batchMs, batch_wall_ms: batchWall, failed,   // batch_wall_ms: Date.now() at each batch line -- fe/xcprof.py --from-ms / --to-ms
   perf_stderr_tail: perfErr.slice(-600),
+  /* settled before the window opened (null: no settle line -- a TeaVM arm, or CONSOL off); with --demote-at-warmup, before the
+   * demotion too, or the window measured a layout still being framed */
+  consol: consol ? { ...consol, before_window: ok ? consol.wall_ms < batchWall[WA] : null, before_demote: demotedWall ? consol.wall_ms < demotedWall : null } : null,
+  demoted_wall_ms: demotedWall,
+  faults,
 };
 if ((XCPROF || XC_JIT) && xct?.pid) {   // V8's map for the renderer, beside the capture; every map this browser wrote leaves /tmp
   const pm = `/tmp/perf-${xct.pid}.map`;
@@ -481,5 +525,7 @@ const sz = existsSync(join(outdir, "perf.data")) ? statSync(join(outdir, "perf.d
 console.log(`${arm} ${SET}: ${ok ? "ok" : "FAILED"} checksum ${checksum} mean ${mean} window ${win.window_ms_per_step?.toFixed(4)} ms/${MC ? "tick" : "step"}`
   + ` (${win.window ? (win.window[1] - win.window[0]).toFixed(2) : "?"} s) perf.data ${(sz / 1e6).toFixed(1)} MB, ${dumps.length} jitdump(s)`
   + (win.xct?.per ? ` | ${(win.xct.per.instructions / 1e6).toFixed(3)} M ins ${(win.xct.per.cycles / 1e6).toFixed(3)} M cyc /${MC ? "tick" : "step"} IPC ${win.xct.per.ipc?.toFixed(2)}` : win.xct?.error ? ` | xctrace: ${win.xct.error.slice(0, 120)}` : "")
+  + (win.consol ? ` | consol +${win.consol.at_s}s${win.consol.by_deadline ? " (deadline)" : ""} ${win.consol.groups} groups`
+    + (win.consol.before_window === false || win.consol.before_demote === false ? " AFTER THE WINDOW OPENED / THE DEMOTION: layout still framing" : "") : "")
   + (failed ? ` FAILED: ${failed}` : ""));
 process.exit(ok ? 0 : 1);
