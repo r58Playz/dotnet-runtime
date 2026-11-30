@@ -1885,8 +1885,12 @@ int mono_wasm_jit_pic_l0 = 1;
  * become B4 edges (weighted by that share of the site's own exact counter, bumped while the body is framed alone), so the
  * planner can co-locate an IC's hot targets with the caller: a call_indirect into the same instance is cheaper on the
  * instance data and is what V8's CallIndirectIC can inline (builtins/wasm.tq). With B4 framed, 85% of IC-published
- * targets sat in another module (mctick, 2026-11-20). Needs MONO_WASM_JIT_B4_EXACT. 0 = named calls only. */
-int mono_wasm_jit_b4_ic = 0;   /* (the 2026-11-20 set; measured at MONO_WASM_JIT_POLL_LOCAL) */
+ * targets sat in another module (mctick, 2026-11-20). Needs MONO_WASM_JIT_B4_EXACT. 0 = named calls only.
+ * Null on 2026-11-20 with 16-member groups (a target its callers share can sit with one of them). Pays only inside the
+ * consolidation's bigger groups (CONSOL_MAX / CONSOL_BYTES, below: findings M93): B4_IC=20 alone level, with 256 / 2 MB
+ * groups mctick -1.8% on the M4's P-cores (n=4, overlapping, e29) and -1.2% on the N100's core (n=3, overlapping, l11);
+ * 10 was 6.4% worse than 20 (e28). */
+int mono_wasm_jit_b4_ic = 20;
 /* MONO_WASM_JIT_VOLATILE_LOAD=1: a SEQ barrier followed (past null checks and constants) by a load mono flagged
  * MONO_INST_VOLATILE -- IKVM's Java volatile read, which it brackets as Thread.MemoryBarrier(); volatile. ldfld -- emits no
  * fence, and the load becomes a seq-cst wasm atomic load (a plain mov on x64). Only 1-, 2- and 4-byte loads at a naturally
@@ -2292,8 +2296,13 @@ int mono_wasm_jit_consol_small_reg = 1500;
  * and in game on the E-cores too (262n +374 s, findings M90); only the bench, which has no render thread, needs it. The settle
  * line says when the deadline, not the test, fired. */
 int mono_wasm_jit_consol_deadline_s = 600;
-int mono_wasm_jit_consol_max = 128;
-int mono_wasm_jit_consol_bytes = 524288;
+/* CONSOL_MAX / CONSOL_BYTES (findings M93): with B4_IC=20 the plan reaches IC targets, and 256 / 2 MB groups keep 95% of the
+ * edge weight inside a group against 89-93% at 128 / 512 KB. Larger groups cost at re-frame, which runs on the thread that
+ * adopts the group: a 1,024-member group (1024 / 4 MB) re-framed once a run for ~180 ms on the M4's P-cores (inside the timing
+ * window in 3 of 4 runs, e29) and every 60 s for ~175 ms on 4 Gracemont cores, where tier 2 keeps promoting members (l10);
+ * 256 members re-frame in 7-16 ms. */
+int mono_wasm_jit_consol_max = 256;
+int mono_wasm_jit_consol_bytes = 2097152;
 int mono_wasm_jit_consol_once = 1;
 /* MONO_WASM_JIT_B4_ONCE=1: after the first B4 plan's groups are framed, no further plan (deferred re-frames still run), and
  * modules assembled from then on carry no B4 edge counters (mono_wasm_jit_b4_final). A layout that keeps changing in a

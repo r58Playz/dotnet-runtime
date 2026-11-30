@@ -1065,6 +1065,92 @@ cha_hash (MonoMethod *m)
 	return (h ^ (h >> 16)) & (CHA_BUCKETS - 1);
 }
 
+/* MONO_WASM_JIT_CHA_SHARED=<K> (findings M93), read once, rounded down to a power of two <= 1024: a JIT guard reads one of K
+ * SHARED words -- shard = the method's hash -- instead of its method's own word, so the words every guard reads are K / 16
+ * cache lines that stay in L1. On Gracemont the per-method words were 89 k L1D load misses a tick of mctick (12% of ours'
+ * excess over TeaVM; l12), and DENSE's packing of them read level (l8).
+ * Soundness: a guard falls back when its word is non-zero, and a word only goes 0 -> 1. A flip of a GUARDED method's own word
+ * (cha_note_overrides) sets its shard's current word to 1 -- every guard baked on it, any method of the shard, takes its
+ * fallback, which is always correct -- and gives the shard a fresh word for later compiles. Ordering: the compiler sets
+ * `guarded`, reads the shard's word, then re-reads the method's own word (refusing if set); the loader sets the method's word,
+ * then reads `guarded` (full barriers between). Either the compiler sees the method overridden, or the loader sees the
+ * record guarded and sets the word the compiler took (or the compiler took the fresh word after the method's own word was
+ * set, which its re-read then sees). Cost: a flip slows every older guard in its shard (1/K of them), as a per-method flip
+ * already slows its own forever (nothing re-emits). Flips of guarded words are rare after boot: mctick 1-2 a run, all before
+ * the join; a 262n game 9 (one after the settle), 262u 11 in its first 64 s (e31). 0 = per-method words. */
+#define CHA_SHARD_MAX 1024
+static int cha_shared = -1;
+static volatile gint32 *volatile cha_shard_cur [CHA_SHARD_MAX];
+static gint32 *cha_shard_arena;
+static int cha_shard_aused, cha_shard_acap;
+static pthread_mutex_t cha_shard_mx = PTHREAD_MUTEX_INITIALIZER;
+static gint32 cha_nrot;
+
+static void
+cha_shared_init (void)
+{
+	if (G_LIKELY (cha_shared >= 0))
+		return;
+	pthread_mutex_lock (&cha_shard_mx);
+	if (cha_shared < 0) {
+		char *v = g_getenv ("MONO_WASM_JIT_CHA_SHARED");
+		int k = v ? atoi (v) : 0, i;
+		g_free (v);
+		if (k < 0)
+			k = 0;
+		if (k > CHA_SHARD_MAX)
+			k = CHA_SHARD_MAX;
+		while (k & (k - 1))
+			k &= k - 1;
+		if (k) {
+			gint32 *blk = g_new0 (gint32, k);   /* contiguous: never freed, guards bake these addresses */
+			char *am = g_getenv ("MONO_WASM_JIT_ADDRMAP");
+			for (i = 0; i < k; ++i) {
+				cha_shard_cur [i] = &blk [i];
+				if (am && *am && *am != '0')
+					printf ("WJ_AM cha %p (shared word %d)\n", (void *) &blk [i], i);
+			}
+			g_free (am);
+		}
+		mono_memory_barrier ();
+		cha_shared = k;
+	}
+	pthread_mutex_unlock (&cha_shard_mx);
+}
+
+static inline int
+cha_shard_of (MonoMethod *m)
+{
+	return (int) (cha_hash (m) & (guint32) (cha_shared - 1));
+}
+
+/* a guarded method's own word was just set: retire its shard's current word (set it), then publish a fresh one */
+static int
+cha_shared_rotate (MonoMethod *m)
+{
+	int sh;
+	if (cha_shared <= 0)
+		return -1;
+	sh = cha_shard_of (m);
+	pthread_mutex_lock (&cha_shard_mx);
+	{
+		volatile gint32 *old = cha_shard_cur [sh];
+		gint32 *nw;
+		if (cha_shard_aused == cha_shard_acap) {
+			cha_shard_acap = 1024;
+			cha_shard_arena = g_new0 (gint32, cha_shard_acap);   /* never freed */
+			cha_shard_aused = 0;
+		}
+		nw = &cha_shard_arena [cha_shard_aused++];
+		mono_atomic_store_i32 ((gint32 *) old, 1);
+		mono_memory_barrier ();
+		cha_shard_cur [sh] = nw;
+		cha_nrot++;
+	}
+	pthread_mutex_unlock (&cha_shard_mx);
+	return sh;
+}
+
 static MonoChaRec *
 cha_get (MonoMethod *m)
 {
@@ -1139,8 +1225,17 @@ mono_class_cha_word_for_guard (MonoMethod *m)
 	r = cha_get (m);
 	if (!r)
 		return NULL;
-	if (!r->guarded)
-		r->guarded = 1;
+	r->guarded = 1;
+	cha_shared_init ();
+	if (cha_shared > 0) {
+		volatile gint32 *w;
+		mono_memory_barrier ();   /* `guarded` before the reads: pairs with cha_note_overrides */
+		w = cha_shard_cur [cha_shard_of (m)];
+		mono_memory_barrier ();
+		if (*r->wordp)
+			return (gint32 *) r->wordp;   /* overridden: the caller sees a set word and emits no guard */
+		return (gint32 *) w;
+	}
 	return (gint32 *) r->wordp;
 }
 
@@ -1155,6 +1250,14 @@ gint32
 mono_class_cha_late_flips (void)
 {
 	return cha_nlate;
+}
+
+/* MONO_WASM_JIT_CHA_SHARED's K (0: per-method words, -1: not read yet) and its rotations so far */
+int
+mono_class_cha_shared (gint32 *rotations)
+{
+	*rotations = cha_nrot;
+	return cha_shared;
 }
 
 /* KLASS's vtable is about to be published as VTABLE: mark every parent method it replaces. A full table cannot mark,
@@ -1180,6 +1283,8 @@ cha_note_overrides (MonoClass *klass, MonoMethod **vtable)
 			for (b = 0; b < CHA_BUCKETS; ++b)
 				for (r = cha_tab [b]; r; r = r->next)
 					mono_atomic_store_i32 ((gint32 *) r->wordp, 1);
+			for (b = 0; b < cha_shared; ++b)
+				mono_atomic_store_i32 ((gint32 *) cha_shard_cur [b], 1);
 			cha_on = 0;
 			return;
 		}
@@ -1189,14 +1294,17 @@ cha_note_overrides (MonoClass *klass, MonoMethod **vtable)
 			/* Findings M93: a word a compiled guard already reads, flipped -- every site guarded on it takes its fallback
 			 * from now on (no re-emission). How often this happens after warm-up is what a shared-word or guard-free CHA
 			 * design pays per event. Ungated, the first 64 printed, all counted. */
+			mono_memory_barrier ();   /* the method's word before `guarded`: pairs with mono_class_cha_word_for_guard */
 			if (r->guarded) {
 				gint32 n = mono_atomic_inc_i32 (&cha_nlate);
+				int sh = cha_shared_rotate (pm);
 				if (n <= 64) {
 					MonoClass *pk = pm->klass;
-					printf ("[wasm-jit s3] guarded word flipped (#%d, %lld ms): %s%s%s::%s overridden in %s%s%s\n", n,
+					printf ("[wasm-jit s3] guarded word flipped (#%d, %lld ms): %s%s%s::%s overridden in %s%s%s%s%d\n", n,
 						(long long) mono_msec_ticks (), m_class_get_name_space (pk), *m_class_get_name_space (pk) ? "." : "",
 						m_class_get_name (pk), pm->name, m_class_get_name_space (klass),
-						*m_class_get_name_space (klass) ? "." : "", m_class_get_name (klass));
+						*m_class_get_name_space (klass) ? "." : "", m_class_get_name (klass), sh >= 0 ? " | shared word rotated, shard " : "",
+						sh);
 				}
 			}
 		}
