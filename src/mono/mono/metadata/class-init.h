@@ -74,6 +74,10 @@ gint32 *
 mono_class_cha_word (MonoMethod *m);
 void
 mono_class_cha_stats (gint32 *records, gint32 *marked);
+gint32 *
+mono_class_cha_word_for_guard (MonoMethod *m);
+gint32
+mono_class_cha_late_flips (void);
 
 int
 mono_class_cha_dense (void);

@@ -17,6 +17,7 @@
 #include <mono/utils/mono-logger-internals.h>
 #include <mono/utils/unlocked.h>
 #include <mono/utils/atomic.h>
+#include <mono/utils/mono-time.h>
 #include <pthread.h>
 #ifdef MONO_CLASS_DEF_PRIVATE
 /* Class initialization gets to see the fields of MonoClass */
@@ -1005,6 +1006,7 @@ typedef struct _MonoChaRec {
 	volatile gint32 word;
 	struct _MonoChaRec *volatile next;
 	volatile gint32 *wordp;   /* &word, or a slot of the dense word arena (MONO_WASM_JIT_CHA_DENSE) */
+	volatile gint32 guarded;  /* a JIT guard took this word (mono_class_cha_word_for_guard): its flip is a late invalidation */
 } MonoChaRec;
 
 #define CHA_BUCKETS 16384
@@ -1013,7 +1015,7 @@ typedef struct _MonoChaRec {
 static MonoChaRec *volatile cha_tab [CHA_BUCKETS];
 static pthread_mutex_t cha_mx = PTHREAD_MUTEX_INITIALIZER;
 static int cha_on = -1;
-static gint32 cha_nrec, cha_nmarked;
+static gint32 cha_nrec, cha_nmarked, cha_nlate;
 /* MONO_WASM_JIT_CHA_DENSE (findings M53), read once: the words live in a dense arena of their own instead of inside their
  * 12-byte records, so the words the JIT's guards read (handed out at JIT time, in compile order) share cache lines four to a
  * record's one. A load-miss lever only: half of mctick's constant-address load misses are CHA guard words (M33). 0 = in the
@@ -1127,11 +1129,32 @@ mono_class_cha_word (MonoMethod *m)
 	return r ? (gint32 *) r->wordp : NULL;
 }
 
+/* mono_class_cha_word, for a JIT guard about to read the word: the record is flagged, so a later flip is reported. */
+gint32 *
+mono_class_cha_word_for_guard (MonoMethod *m)
+{
+	MonoChaRec *r;
+	if (!m || !mono_class_cha_enabled ())
+		return NULL;
+	r = cha_get (m);
+	if (!r)
+		return NULL;
+	if (!r->guarded)
+		r->guarded = 1;
+	return (gint32 *) r->wordp;
+}
+
 void
 mono_class_cha_stats (gint32 *records, gint32 *marked)
 {
 	*records = cha_nrec;
 	*marked = cha_nmarked;
+}
+
+gint32
+mono_class_cha_late_flips (void)
+{
+	return cha_nlate;
 }
 
 /* KLASS's vtable is about to be published as VTABLE: mark every parent method it replaces. A full table cannot mark,
@@ -1163,6 +1186,19 @@ cha_note_overrides (MonoClass *klass, MonoMethod **vtable)
 		if (!*r->wordp) {
 			mono_atomic_store_i32 ((gint32 *) r->wordp, 1);
 			mono_atomic_inc_i32 (&cha_nmarked);
+			/* Findings M93: a word a compiled guard already reads, flipped -- every site guarded on it takes its fallback
+			 * from now on (no re-emission). How often this happens after warm-up is what a shared-word or guard-free CHA
+			 * design pays per event. Ungated, the first 64 printed, all counted. */
+			if (r->guarded) {
+				gint32 n = mono_atomic_inc_i32 (&cha_nlate);
+				if (n <= 64) {
+					MonoClass *pk = pm->klass;
+					printf ("[wasm-jit s3] guarded word flipped (#%d, %lld ms): %s%s%s::%s overridden in %s%s%s\n", n,
+						(long long) mono_msec_ticks (), m_class_get_name_space (pk), *m_class_get_name_space (pk) ? "." : "",
+						m_class_get_name (pk), pm->name, m_class_get_name_space (klass),
+						*m_class_get_name_space (klass) ? "." : "", m_class_get_name (klass));
+				}
+			}
 		}
 	}
 }

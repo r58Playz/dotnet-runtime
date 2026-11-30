@@ -1444,8 +1444,8 @@ mono_wasm_jit_dump_stats (void)
 	{ extern void mono_wasm_jit_cha_wrong_dump (void); mono_wasm_jit_cha_wrong_dump (); }
 	{ extern int mono_wasm_jit_s3, mono_wasm_jit_cha_novt; extern gint32 mono_wasm_jit_cha_wrong; gint32 cr = 0, cm = 0;
 	  mono_class_cha_stats (&cr, &cm);
-	  printf ("[wasm-jit s3] records=%d marked=%d | gi pred=%lld static=%lld prof=%lld overridden=%lld emitted=%lld | arm pred=%lld overridden=%lld emitted=%lld verify=%lld | wrong=%d (s3=%d t2only=%d novt=%d dense=%d)\n",
-		cr, cm, WJC_(WJC_S3_GI_PRED), WJC_(WJC_S3_GI_STATIC), WJC_(WJC_S3_GI_PROF), WJC_(WJC_S3_GI_OVERRIDDEN), WJC_(WJC_S3_GI_EMITTED), WJC_(WJC_S3_ARM_PRED),
+	  printf ("[wasm-jit s3] records=%d marked=%d late=%d | gi pred=%lld static=%lld prof=%lld overridden=%lld emitted=%lld | arm pred=%lld overridden=%lld emitted=%lld verify=%lld | wrong=%d (s3=%d t2only=%d novt=%d dense=%d)\n",
+		cr, cm, mono_class_cha_late_flips (), WJC_(WJC_S3_GI_PRED), WJC_(WJC_S3_GI_STATIC), WJC_(WJC_S3_GI_PROF), WJC_(WJC_S3_GI_OVERRIDDEN), WJC_(WJC_S3_GI_EMITTED), WJC_(WJC_S3_ARM_PRED),
 		WJC_(WJC_S3_ARM_OVERRIDDEN), WJC_(WJC_S3_ARM_EMITTED), WJC_(WJC_S3_VERIFY_SITES), mono_wasm_jit_cha_wrong, mono_wasm_jit_s3, (mono_wasm_jit_s3 & 8) ? 1 : 0,
 		mono_wasm_jit_cha_novt, mono_class_cha_dense ()); }
 	{ extern int mono_wasm_jit_s2;

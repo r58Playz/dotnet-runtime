@@ -3025,7 +3025,7 @@ mono_wasm_jit_cha_final_word (MonoMethod *m, gboolean *candidate)
 	    m_class_is_valuetype (m->klass) || !m_class_get_vtable (m->klass))
 		return NULL;
 	*candidate = TRUE;
-	w = mono_class_cha_word (m);
+	w = mono_class_cha_word_for_guard (m);
 	return (w && *w == 0) ? w : NULL;
 }
 
