@@ -509,11 +509,19 @@ if (XCPROF && xct?.out && existsSync(xct.out) && existsSync(join(outdir, "perf.m
   } catch (e) { win.xcprof = `error: ${String(e.message || e).slice(0, 300)}`; }
 } else if (!XCPROF && xct?.out && existsSync(xct.out) && ok) {
   try {
-    const r = JSON.parse(execSync(`python3 ${JSON.stringify(join(HERE, "..", "fe", "xctrace.py"))} ${JSON.stringify(xct.out)} --json --from-ms ${batchWall[WA]} --to-ms ${batchWall[WB]}`, { encoding: "utf8", maxBuffer: 1 << 26 }));
+    /* --by-pairs: xctrace.py returns its top rows, and ranked by extrapolated cycles a thread with a few clean pairs can
+     * push the bench thread out of them (M91 e22 bm4-b) */
+    const r = JSON.parse(execSync(`python3 ${JSON.stringify(join(HERE, "..", "fe", "xctrace.py"))} ${JSON.stringify(xct.out)} --json --by-pairs --from-ms ${batchWall[WA]} --to-ms ${batchWall[WB]}`, { encoding: "utf8", maxBuffer: 1 << 26 }));
     /* the bench thread: the most clean pairs (a short-lived worker can sort first; 2026-11-23, Chrome 158) */
     const b = (r.threads || []).reduce((m, t) => (!m || (t.pairs || 0) > (m.pairs || 0) ? t : m), null);
-    win.xct = { renderer: xct.pid, ...r, per: b ? { instructions: b.instructions / steps, cycles: b.cycles / steps, ipc: b.ipc, thread: b.thread, covered_s: b.span_s,
-      window_s: (batchWall[WB] - batchWall[WA]) / 1000 } : null };
+    /* its totals are the clean sums scaled by 1 / coverage, so a capture that sampled almost nothing extrapolates to
+     * anything: bm4-b's best thread covered 0.03% of the window and read 178 M instructions a tick at IPC 3.2. A bench
+     * thread runs the whole window (~0.95); under half is a failed capture, not a number. */
+    const XCT_MIN_COVERAGE = 0.5;
+    const bad = b && !(b.coverage >= XCT_MIN_COVERAGE);
+    win.xct = { renderer: xct.pid, ...r, per: b && !bad ? { instructions: b.instructions / steps, cycles: b.cycles / steps, ipc: b.ipc, thread: b.thread, covered_s: b.span_s,
+      coverage: b.coverage, window_s: (batchWall[WB] - batchWall[WA]) / 1000 } : null,
+      ...(bad ? { error: `capture incomplete: the bench thread's clean pairs cover ${(100 * (b.coverage || 0)).toFixed(2)}% of the window (< ${100 * XCT_MIN_COVERAGE}%)` } : {}) };
     /* the counting capture is 150-300 MB a run and window.json now holds what it says: drop it unless asked to keep it
      * (--keep-trace, or a sampling mode, whose PCs fe/xcmiss.py reads) -- 2026-11-23, two full disks */
     if (b && !XC_JIT && !args.includes("--keep-trace") && !/_sampling$/.test(XC_MODE || "")) rmSync(xct.out, { recursive: true, force: true });

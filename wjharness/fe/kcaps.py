@@ -21,6 +21,13 @@ def arms_of(root, pre):
         if not p or not j.get("ok"):
             print(f"  {f}: no xct.per / not ok", (j.get("xct") or {}).get("error", "")[:120])
             continue
+        # j2d/run's coverage gate (XCT_MIN_COVERAGE), applied to captures written before it: per is clean sums / coverage
+        cov = p.get("coverage")
+        if cov is None:
+            cov = next((t.get("coverage") for t in (j["xct"].get("threads") or []) if t.get("thread") == p.get("thread")), None)
+        if cov is None or cov < 0.5:
+            print(f"  {f}: capture incomplete, bench thread coverage {cov if cov is None else f'{100 * cov:.2f}%'} (< 50%): skipped")
+            continue
         arms.setdefault(m.group(2), []).append(
             (int(m.group(1)), p["instructions"] / 1e6, p["cycles"] / 1e6, j["window_ms_per_step"], j.get("checksum")))
     return arms
