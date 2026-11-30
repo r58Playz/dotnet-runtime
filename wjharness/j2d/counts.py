@@ -22,6 +22,10 @@ NAMES = {   # perf evlist names -> short keys
     'br_inst_retired.indirect': 'indirect_br', 'icache_data.stalls': 'icache_stall_cycles',
     'itlb_misses.walk_completed': 'itlb_walks', 'br_misp_retired.all_branches': 'br_misp',
     'memory_activity.stalls_l1d_miss': 'l1d_miss_stall_cycles',
+    # set E (Gracemont, j2d/run --events E): the same keys where the question is the same
+    'mem_load_uops_retired.l1_miss': 'l1_miss', 'mem_load_uops_retired.l2_miss': 'l2_miss',
+    'mem_uops_retired.all_loads': 'loads', 'mem_uops_retired.all_stores': 'stores',
+    'mem_bound_stalls.load': 'load_stall_cycles',
 }
 
 

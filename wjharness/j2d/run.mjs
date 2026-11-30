@@ -1,6 +1,6 @@
 // jbox2d three-way capture: ONE run of one arm under perf, windowed on the bench's own batch lines.
 //
-//   wj j2d/run <ours|teavm|hotspot> <outdir> [--events A|A4|B|C|D|L] [--timeout 240] [--no-attr]
+//   wj j2d/run <ours|teavm|hotspot> <outdir> [--events A|A4|B|C|D|L|E] [--timeout 240] [--no-attr]
 //   wj j2d/run <ours|tvfull|hs<N>> <outdir> --bench mctick ...   the Minecraft 26.2 server tick (wjharness/bench/mctick):
 //           the same arms, windows and event sets over mctick's batches of ticks instead of jbox2d's steps. ours runs
 //           ?bench&jar=mctick.jar on a copy of the 262n seed (its OPFS holds 26.2 and the save), HotSpot runs
@@ -78,7 +78,7 @@ const CJ = /^cj(gc)?(\d+)$/.exec(arm || "");
 const CLR_ENVS = { clr: "ikvm-clr10/env.sh", clrrelink: "ikvm-clr10-relink/env-relink.sh", clrclassic: "ikvm-clr10/env-classic.sh" };
 const CLR = MC ? CLR_ENVS[arm] : undefined;
 if (!(["ours", ...Object.keys(TEAVM_DIRS)].includes(arm) || /^hs\d+$/.test(arm || "") || CJ || CLR) || !outdir) {
-  console.error("usage: run.mjs <ours|tvfull|tvsimple|tvfull60|tvsimple60|teavm|hs<N>|cj<V>|cjgc<V>|clr|clrrelink|clrclassic (mctick)> <outdir> [--events A|A4|B|C|D|L] [--timeout S] [--no-attr] [--no-perf] [--no-jitdump]"
+  console.error("usage: run.mjs <ours|tvfull|tvsimple|tvfull60|tvsimple60|teavm|hs<N>|cj<V>|cjgc<V>|clr|clrrelink|clrclassic (mctick)> <outdir> [--events A|A4|B|C|D|L|E] [--timeout S] [--no-attr] [--no-perf] [--no-jitdump]"
     + " [--stop-after N] [--knob K=V (ours)] [--dumps (ours: dumpWasmJit at batch 1 and 12)] [--perf-extra 'ARGS'] [--js-flags-extra 'F1,F2' (browser arms: appended to V8's --js-flags)] [--tv-dir DIR (a TeaVM arm's served directory, e.g. a split-teavm.py output)]");
   process.exit(1);
 }
@@ -128,6 +128,7 @@ const batchWall = {};
  * arm; j2d/counts.py reports in-window throttles of the bench thread per event and they must read 0.
  * perf 7.2 honours `period=` inside cpu_core/.../. */
 const C = cfg("WJ_PMU_CORE");   // these are Golden Cove event names (lib/paths.mjs: cpu_core on hybrid Intel)
+const A = cfg("WJ_PMU_ATOM");   // set E's: Gracemont names (cpu_atom on hybrid Intel; empty without small cores)
 const EVENTS = {
   A: [
     `${C}/instructions,period=20000003/upp`,         // PEBS, eventing IP
@@ -184,8 +185,22 @@ const EVENTS = {
     `${C}/cycles,period=8000009/upp`,
     `${C}/br_inst_retired.near_call,period=20011/upp`,
   ],
+  // E: set A's questions on the SMALL cores (Gracemont names, $WJ_PMU_ATOM), for an arm pinned there (WJ_PCPUS on an E-cluster,
+  // findings M92: the N100's core). A cpu_core event never counts while the thread runs on an E-core, so A on an E-core pin reads
+  // 0. Gracemont has 6 GP counters + fixed instructions / cycles: five GP here, no multiplexing. Not PEBS (/u): the eventing-IP
+  // forms are a P-core habit and untested here. Periods held to <= ~1 sample/ms at ~3.5 GHz and IPC ~1.
+  E: [
+    `${A}/instructions,period=20000003/u`,
+    `${A}/cycles,period=8000009/u`,
+    `${A}/mem_load_uops_retired.l1_miss,period=200003/u`,
+    `${A}/mem_load_uops_retired.l2_miss,period=20011/u`,
+    `${A}/mem_uops_retired.all_loads,period=8000009/u`,
+    `${A}/br_inst_retired.near_call,period=200003/u`,
+    `${A}/mem_bound_stalls.load,period=4000037/u`,
+  ],
 }[SET];
 if (!EVENTS) { console.error(`unknown event set ${SET}`); process.exit(1); }
+if (SET === "E" && !A) { console.error("--events E needs a small-core PMU ($WJ_PMU_ATOM is empty on this machine)"); process.exit(1); }
 
 assertOutdir(outdir);   // it is deleted and re-created below
 rmSync(outdir, { recursive: true, force: true });
