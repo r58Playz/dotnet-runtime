@@ -23,6 +23,9 @@ Per run: the bench thread (j2d/counts.py's pick) inside window.json's window; ev
             reg       anything else outside linear memory (dispatch tables, the native stack, V8 objects)
             nomem     the sampled instruction has no memory operand (skid: a PEBS IP should not show this)
   fn      the jitdump record's name, or `native` outside every record (V8 builtins / chromium, unsymbolised)
+With the run's game.log holding MONO_WASM_JIT_ADDRMAP=1's `WJ_AM` lines (every runtime vtable's allocation and static block,
+every CHA word; findings M84), each linear-memory miss also gets an OWNER: vt (inside a vtable's allocation: IMT, class
+record, slots), static, cha, or obj (anything else: SGen objects and the rest of malloc), printed per form for the L1D event.
 Prints, per event: region x form totals a step; then for the L1D event the top functions and, for `const`, how many
 distinct 64-byte lines hold the samples (the packing question: few lines = a dense-arena lever) and the top lines."""
 import bisect, collections, glob, json, os, sys
@@ -78,6 +81,39 @@ class Dumps:
 RSI = capstone.x86.X86_REG_RSI
 
 
+class AddrMap:
+    def __init__(self, gamelog):
+        iv = []; self.cha = set()
+        for l in open(gamelog, errors='replace'):
+            i = l.find('WJ_AM ')
+            if i < 0:
+                continue
+            p = l[i:].split()
+            try:
+                if p[1] == 'vt':
+                    al, asz = p[4].split('+'); dt, dsz = p[6].split('+')
+                    iv.append((int(al, 16), int(al, 16) + int(asz), 'vt'))
+                    if int(dsz) and dt not in ('(nil)', '0x0'):
+                        iv.append((int(dt, 16), int(dt, 16) + int(dsz), 'static'))
+                elif p[1] == 'cha':
+                    self.cha.add(int(p[2], 16))
+            except (ValueError, IndexError):
+                continue
+        iv.sort()
+        self.iv = iv; self.starts = [x[0] for x in iv]; self.n = len(iv)
+
+    def owner(self, off):
+        if off in self.cha:
+            return 'cha'
+        j = bisect.bisect_right(self.starts, off) - 1
+        while j >= 0 and off - self.starts[j] < (1 << 20):
+            lo, hi, k = self.iv[j]
+            if lo <= off < hi:
+                return k
+            j -= 1
+        return 'obj'
+
+
 def form_of(region, mem):
     if mem is None:
         return 'nomem'
@@ -110,6 +146,11 @@ def analyse(rundir, top):
     if 'ours' not in str(w.get('arm', '')):
         R.sp_init = None
     D = Dumps(rundir)
+    gl = os.path.join(rundir, 'game.log')
+    AM = AddrMap(gl) if os.path.exists(gl) else None
+    if AM is not None and AM.n == 0:
+        AM = None
+    owners = collections.Counter()
     at = perfread.attrs(os.path.join(rundir, 'perf.data'))
     evk = {}
     for i, x in enumerate(at):
@@ -139,10 +180,13 @@ def analyse(rundir, top):
         in_lm[nm] += region.startswith('wasm')
         if nm == 'L1D miss':
             insns[(f, txt)] += v
+            if AM is not None and region.startswith('wasm'):
+                owners[(f, AM.owner(ad - R.base))] += v
             if f == 'const':
                 lines[ad >> 6] += v
     return dict(rundir=rundir, arm=w.get('arm'), steps=steps, tot=tot, fn=fn, lines=lines, insns=insns, in_lm=in_lm,
-                nsamp=nsamp, lm=(R.base, R.lm_hi), sp_init=R.sp_init)
+                nsamp=nsamp, lm=(R.base, R.lm_hi), sp_init=R.sp_init, owners=owners,
+                am=AM.n if AM else 0)
 
 
 def show(a, top):
@@ -160,6 +204,14 @@ def show(a, top):
         print("    by region: " + "  ".join(f"{rg} {v/1e3:.1f}k ({v/s:.0%})" for rg, v in byr.most_common(8)))
     nm = 'L1D miss'
     s = sum(a['tot'][nm].values()) or 1
+    if a['owners']:
+        print(f"  L1D miss owners in linear memory (WJ_AM map, {a['am']} intervals), per form:")
+        forms = collections.defaultdict(collections.Counter)
+        for (f, o), v in a['owners'].items():
+            forms[f][o] += v
+        for f, c in sorted(forms.items(), key=lambda kv: -sum(kv[1].values())):
+            t = sum(c.values())
+            print(f"    {f:6s} {t/1e3:7.1f}k: " + "  ".join(f"{o} {v/1e3:.1f}k ({v/t:.0%})" for o, v in c.most_common()))
     print(f"  {nm} top functions:")
     for f, v in a['fn'][nm].most_common(top):
         print(f"    {v/1e3:8.1f}k {v/s:5.1%}  {f[:110]}")
