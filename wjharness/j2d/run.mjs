@@ -1,6 +1,6 @@
 // jbox2d three-way capture: ONE run of one arm under perf, windowed on the bench's own batch lines.
 //
-//   wj j2d/run <ours|teavm|hotspot> <outdir> [--events A|A4|B|C|D|L|E] [--timeout 240] [--no-attr]
+//   wj j2d/run <ours|teavm|hotspot> <outdir> [--events A|A4|B|C|D|L|E|ET] [--timeout 240] [--no-attr]
 //   wj j2d/run <ours|tvfull|hs<N>> <outdir> --bench mctick ...   the Minecraft 26.2 server tick (wjharness/bench/mctick):
 //           the same arms, windows and event sets over mctick's batches of ticks instead of jbox2d's steps. ours runs
 //           ?bench&jar=mctick.jar on a copy of the 262n seed (its OPFS holds 26.2 and the save), HotSpot runs
@@ -78,7 +78,7 @@ const CJ = /^cj(gc)?(\d+)$/.exec(arm || "");
 const CLR_ENVS = { clr: "ikvm-clr10/env.sh", clrrelink: "ikvm-clr10-relink/env-relink.sh", clrclassic: "ikvm-clr10/env-classic.sh" };
 const CLR = MC ? CLR_ENVS[arm] : undefined;
 if (!(["ours", ...Object.keys(TEAVM_DIRS)].includes(arm) || /^hs\d+$/.test(arm || "") || CJ || CLR) || !outdir) {
-  console.error("usage: run.mjs <ours|tvfull|tvsimple|tvfull60|tvsimple60|teavm|hs<N>|cj<V>|cjgc<V>|clr|clrrelink|clrclassic (mctick)> <outdir> [--events A|A4|B|C|D|L|E] [--timeout S] [--no-attr] [--no-perf] [--no-jitdump]"
+  console.error("usage: run.mjs <ours|tvfull|tvsimple|tvfull60|tvsimple60|teavm|hs<N>|cj<V>|cjgc<V>|clr|clrrelink|clrclassic (mctick)> <outdir> [--events A|A4|B|C|D|L|E|ET] [--timeout S] [--no-attr] [--no-perf] [--no-jitdump]"
     + " [--stop-after N] [--knob K=V (ours)] [--dumps (ours: dumpWasmJit at batch 1 and 12)] [--perf-extra 'ARGS'] [--js-flags-extra 'F1,F2' (browser arms: appended to V8's --js-flags)] [--tv-dir DIR (a TeaVM arm's served directory, e.g. a split-teavm.py output)]");
   process.exit(1);
 }
@@ -198,9 +198,20 @@ const EVENTS = {
     `${A}/br_inst_retired.near_call,period=200003/u`,
     `${A}/mem_bound_stalls.load,period=4000037/u`,
   ],
+  // ET: Gracemont's top-down split, in allocation SLOTS (5 a cycle): front-end bound, bad speculation, back-end bound,
+  // retiring, plus icache misses. E left ~7 M of ours' +12 M excess cycles a tick on mctick outside its load stalls (M92 l5).
+  ET: [
+    `${A}/instructions,period=20000003/u`,
+    `${A}/cycles,period=8000009/u`,
+    `${A}/topdown_fe_bound.all,period=20000003/u`,
+    `${A}/topdown_bad_speculation.all,period=20000003/u`,
+    `${A}/topdown_be_bound.all,period=20000003/u`,
+    `${A}/topdown_retiring.all,period=20000003/u`,
+    `${A}/icache.misses,period=200003/u`,
+  ],
 }[SET];
 if (!EVENTS) { console.error(`unknown event set ${SET}`); process.exit(1); }
-if (SET === "E" && !A) { console.error("--events E needs a small-core PMU ($WJ_PMU_ATOM is empty on this machine)"); process.exit(1); }
+if ((SET === "E" || SET === "ET") && !A) { console.error("--events E / ET need a small-core PMU ($WJ_PMU_ATOM is empty on this machine)"); process.exit(1); }
 
 assertOutdir(outdir);   // it is deleted and re-created below
 rmSync(outdir, { recursive: true, force: true });

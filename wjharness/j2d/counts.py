@@ -26,6 +26,9 @@ NAMES = {   # perf evlist names -> short keys
     'mem_load_uops_retired.l1_miss': 'l1_miss', 'mem_load_uops_retired.l2_miss': 'l2_miss',
     'mem_uops_retired.all_loads': 'loads', 'mem_uops_retired.all_stores': 'stores',
     'mem_bound_stalls.load': 'load_stall_cycles',
+    # set ET (Gracemont top-down, in slots)
+    'topdown_fe_bound.all': 'fe_slots', 'topdown_bad_speculation.all': 'badspec_slots',
+    'topdown_be_bound.all': 'be_slots', 'topdown_retiring.all': 'retiring_slots', 'icache.misses': 'icache_misses',
 }
 
 
