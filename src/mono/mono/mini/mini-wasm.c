@@ -1265,6 +1265,13 @@ int mono_wasm_jit_t2_unit = 0;
 /* MONO_WASM_JIT_LAZY_NOGC: credit a pool slot no-GC when a no-GC callee is registered at it, admitting that callee for
  * real instead of trusting its stub (0 = never credit a pool slot, the R361 m1 shape). */
 int mono_wasm_jit_lazy_nogc = 1;
+/* MONO_WASM_JIT_NOGC_KEEP (findings M91): a grouped member's batched re-registration keeps no_gc when the old AND the new
+ * body are no-GC, instead of clearing it. Cleared, wj_lazy_dep_needs_real stops naming a credited pool slot, admission
+ * leaves its stub to callers compiled crediting it, and the stub's bind (a GC-safe instantiation) collects under their
+ * unpinned references. Never 0 -> 1 before a full registration (the group still holds the old body). 0 = the old clear.
+ * A hole found by reading the code, not by a fault: its ungated `[wasm-jit nogc]` event fired 0 times in 24 mctick runs (M91
+ * e12). M91's heap corruption was sgen's card clear (MONO_GC_CARD_XCHG, sgen-cardtable.c). */
+int mono_wasm_jit_nogc_keep = 1;
 
 /* The vtable slot a METHOD-identity guard may test for a call to `base`, -2 for an interface method (its slot
  * is receiver-dependent), -1 otherwise. Plain field reads only: this runs inside the compile section, where a
@@ -1608,6 +1615,7 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_aot_static_unbox, "MONO_WASM_JIT_AOT_STATIC_UNBOX", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_t2_unit, "MONO_WASM_JIT_T2_UNIT", 0, 2)
 	WJ_T2_KNOB (mono_wasm_jit_lazy_nogc, "MONO_WASM_JIT_LAZY_NOGC", 0, 1)
+	WJ_T2_KNOB (mono_wasm_jit_nogc_keep, "MONO_WASM_JIT_NOGC_KEEP", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_poll_local, "MONO_WASM_JIT_POLL_LOCAL", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_t1_tee, "MONO_WASM_JIT_T1_TEE", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_pin_alias, "MONO_WASM_JIT_PIN_ALIAS", 0, 3)
@@ -4735,15 +4743,28 @@ mono_wasm_jit_register (MonoMethod *method, int e_slot, int f_slot, void *bytes,
 				 * recomputes every member's depset from the ASSEMBLER's own resolution of the module it
 				 * installs, which is the only set that describes the code actually running.
 				 *
-				 * no_gc is forced off rather than updated, because it is a transitive property of the new
-				 * body's direct calls and a caller that believes a stale TRUE elides its GC frame. FALSE
-				 * is the safe direction and the next full registration restores it.
+				 * no_gc never goes 0 -> 1 here: it is a transitive property of the new body's direct calls, the
+				 * group still holds the old body, and a caller that believes a stale TRUE elides its GC frame.
+				 * But FALSE is NOT the safe direction for a callee already credited: a pool slot is admitted
+				 * for real only while wj_lazy_dep_needs_real reads no_gc, so clearing it hands the stub (whose
+				 * bind collects) to callers compiled crediting it (M91). MONO_WASM_JIT_NOGC_KEEP keeps it when
+				 * both bodies are no-GC; a GC-capable new body under a credited one was refused above (M77).
 				 *
 				 * body_len and f_sig_id are safe to write: the first is diagnostic, and the second is
 				 * derived from the MonoMethod's signature, which no body replacement can change. */
 				old_re->body_len = len;
 				old_re->f_sig_id = f_sig_id;
-				old_re->no_gc = 0;
+				{ extern int mono_wasm_jit_nogc_keep;
+				  if (old_re->no_gc && no_gc && old_re->nogc_credited) {
+					/* the case the old clear got wrong: ungated, so a fault run shows whether it happened at all */
+					static gint32 nkeep;
+					gint32 k = mono_atomic_inc_i32 (&nkeep);
+					if (k <= 16 || (k & (k - 1)) == 0)
+						printf ("[wasm-jit nogc] grouped re-registration of credited no-GC %s, pool slot %d: %s (#%d)\n",
+							method->name ? method->name : "?", wj_lazy_is_pool_slot (f_slot) ? 1 : 0,
+							mono_wasm_jit_nogc_keep ? "kept" : "CLEARED (NOGC_KEEP=0)", (int) k);
+				  }
+				  old_re->no_gc = (mono_wasm_jit_nogc_keep && old_re->no_gc && no_gc) ? 1 : 0; }
 				old_re->body_current = 1;   /* H5: mono_wasm_jit_batch_bind clears `hooked` once a group holds this body */
 				mono_memory_barrier ();
 				mono_wasm_jit_counters [WJC_FSLOT_REUSED]++;
