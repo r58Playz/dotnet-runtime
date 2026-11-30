@@ -1537,6 +1537,7 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_consol_windows, "MONO_WASM_JIT_CONSOL_WINDOWS", 1, 100)
 	WJ_T2_KNOB (mono_wasm_jit_consol_win, "MONO_WASM_JIT_CONSOL_WIN", 100, 1000000)
 	WJ_T2_KNOB (mono_wasm_jit_consol_min_samples, "MONO_WASM_JIT_CONSOL_MIN_SAMPLES", 0, 100000000)
+	WJ_T2_KNOB (mono_wasm_jit_consol_small_reg, "MONO_WASM_JIT_CONSOL_SMALL_REG", 0, 100000000)
 	WJ_T2_KNOB (mono_wasm_jit_consol_deadline_s, "MONO_WASM_JIT_CONSOL_DEADLINE_S", 0, 86400)
 	WJ_T2_KNOB (mono_wasm_jit_consol_max, "MONO_WASM_JIT_CONSOL_MAX", 2, 1024)
 	WJ_T2_KNOB (mono_wasm_jit_consol_bytes, "MONO_WASM_JIT_CONSOL_BYTES", 4096, 16777216)
@@ -2276,6 +2277,13 @@ int mono_wasm_jit_walk_poll_ms = 0;
 int mono_wasm_jit_consol_windows = 3;
 int mono_wasm_jit_consol_win = 3000;
 int mono_wasm_jit_consol_min_samples = 10000;
+/* MONO_WASM_JIT_CONSOL_SMALL_REG=<n> (findings M92): the settle test's small-tier rule (one 250-sample window, no
+ * CONSOL_MIN_SAMPLES, while the tier has fewer than MONO_WASM_JIT_B4_QUIET_SMALL bodies) applies only while the registry
+ * also holds fewer than <n> methods. The rule is for a kernel whose whole program is small (jbox2d settles at a registry of
+ * 830-946, M73); a Minecraft boot passes 1,880 by +3.5 s on the P-cores while its tier 2 is still under 128 bodies, and on
+ * 4 Gracemont cores the boot's tier stayed that small long enough for one lull to settle it at +28-35 s with 14-19 groups
+ * (mctick 1.61x TeaVM there; QUIET_SMALL=0 settled at +198 s with 78 groups). 0 = no registry bound (the rule as before). */
+int mono_wasm_jit_consol_small_reg = 1500;
 /* MONO_WASM_JIT_CONSOL_DEADLINE_S=<s>: settle anyway this long after the JIT came up; 0 = never. While CONSOL waits, wj_b4_delayed
  * holds EVERY B4 plan, and on slow cores the tier never stops growing by the settle test: on the M4's E-cores (the small-cache
  * proxy) mctick still read `growing` at +1642 s, so the whole run went uncolocated (findings M89). There 600 framed 62-64 groups

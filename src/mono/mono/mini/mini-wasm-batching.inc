@@ -1590,12 +1590,14 @@ static gint64 wj_consol_at_ms;
 #define WJ_CONSOL_RING 128   /* > the knob's CONSOL_WINDOWS maximum (100) */
 static gint32 wj_consol_ring_b [WJ_CONSOL_RING], wj_consol_ring_r [WJ_CONSOL_RING];   /* bodies / registry at each window's start */
 /* The settle window: MONO_WASM_JIT_CONSOL_WIN samples, or 250 on a tier smaller than MONO_WASM_JIT_B4_QUIET_SMALL bodies, as the
- * quiet gate's small-tier rule (a kernel's whole run is a few windows of the large size; jbox2d frames its groups this way). */
+ * quiet gate's small-tier rule (a kernel's whole run is a few windows of the large size; jbox2d frames its groups this way),
+ * and only while the registry is below MONO_WASM_JIT_CONSOL_SMALL_REG: a big program's boot has a small tier too (M92). */
 static gint32
 wj_consol_win (void)
 {
-	extern int mono_wasm_jit_consol_win, mono_wasm_jit_b4_quiet_small;
-	return mono_wasm_jit_b4_quiet_small > 0 && mono_wasm_jit_b4_bodies < mono_wasm_jit_b4_quiet_small ? 250 : mono_wasm_jit_consol_win;
+	extern int mono_wasm_jit_consol_win, mono_wasm_jit_b4_quiet_small, mono_wasm_jit_consol_small_reg;
+	return mono_wasm_jit_b4_quiet_small > 0 && mono_wasm_jit_b4_bodies < mono_wasm_jit_b4_quiet_small &&
+	       (mono_wasm_jit_consol_small_reg <= 0 || (gint32) wj_reg_n < mono_wasm_jit_consol_small_reg) ? 250 : mono_wasm_jit_consol_win;
 }
 /* Has the tier settled? Windows of MONO_WASM_JIT_CONSOL_WIN tier-2-body samples (executed work, not wall time). Settled when,
  * over the last CONSOL_WINDOWS windows TOGETHER, the edge-carrying tier grew by at most CONSOL_WINDOWS x CONSOL percent (or
@@ -2394,13 +2396,14 @@ mono_wasm_jit_b4_step (void)
 		if (consol_plan) {
 			int q, nm = 0;
 			extern gint64 mono_wasm_jit_start_ms;
+			extern int mono_wasm_jit_consol_small_reg;
 			for (q = 0; q < wj_b4_npend; ++q)
 				nm += wj_b4_pend [q].n;
 			wj_consol_phase = 1;
-			printf ("[wasm-jit consol] settled at +%.1fs (%d windows%s): plan of %d groups, %d members, internal %.1f%% of the edge weight (cap %d / %d, admit walk %d)\n",
+			printf ("[wasm-jit consol] settled at +%.1fs (%d windows%s): plan of %d groups, %d members, internal %.1f%% of the edge weight (cap %d / %d, admit walk %d; registry %d, small-tier bound %d)\n",
 				(double) wj_consol_at_ms / 1000.0, wj_consol_nwin, wj_consol_by_deadline ? ", by the CONSOL_DEADLINE_S deadline" : "", wj_b4_npend, nm,
 				total ? 100.0 * (double) inside / (double) total : 0.0, mono_wasm_jit_b4_max, mono_wasm_jit_b4_bytes,
-				mono_wasm_jit_admit_walk);
+				mono_wasm_jit_admit_walk, (int) wj_reg_n, mono_wasm_jit_consol_small_reg);
 		}
 		/* the hottest per_plan groups only: the budget is spread over the run, not spent by the first plans */
 		if (!consol_plan && wj_b4_npend > mono_wasm_jit_b4_per_plan) {
