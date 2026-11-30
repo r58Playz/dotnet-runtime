@@ -1,6 +1,6 @@
 // jbox2d three-way capture: ONE run of one arm under perf, windowed on the bench's own batch lines.
 //
-//   wj j2d/run <ours|teavm|hotspot> <outdir> [--events A|A4|B|C|D|L|E|ET|EB|EF|EM] [--timeout 240] [--no-attr]
+//   wj j2d/run <ours|teavm|hotspot> <outdir> [--events A|A4|B|C|D|L|E|ET|EB|EF|EM|EL] [--timeout 240] [--no-attr]
 //   wj j2d/run <ours|tvfull|hs<N>> <outdir> --bench mctick ...   the Minecraft 26.2 server tick (wjharness/bench/mctick):
 //           the same arms, windows and event sets over mctick's batches of ticks instead of jbox2d's steps. ours runs
 //           ?bench&jar=mctick.jar on a copy of the 262n seed (its OPFS holds 26.2 and the save), HotSpot runs
@@ -78,7 +78,7 @@ const CJ = /^cj(gc)?(\d+)$/.exec(arm || "");
 const CLR_ENVS = { clr: "ikvm-clr10/env.sh", clrrelink: "ikvm-clr10-relink/env-relink.sh", clrclassic: "ikvm-clr10/env-classic.sh" };
 const CLR = MC ? CLR_ENVS[arm] : undefined;
 if (!(["ours", ...Object.keys(TEAVM_DIRS)].includes(arm) || /^hs\d+$/.test(arm || "") || CJ || CLR) || !outdir) {
-  console.error("usage: run.mjs <ours|tvfull|tvsimple|tvfull60|tvsimple60|teavm|hs<N>|cj<V>|cjgc<V>|clr|clrrelink|clrclassic (mctick)> <outdir> [--events A|A4|B|C|D|L|E|ET|EB|EF|EM] [--timeout S] [--no-attr] [--no-perf] [--no-jitdump]"
+  console.error("usage: run.mjs <ours|tvfull|tvsimple|tvfull60|tvsimple60|teavm|hs<N>|cj<V>|cjgc<V>|clr|clrrelink|clrclassic (mctick)> <outdir> [--events A|A4|B|C|D|L|E|ET|EB|EF|EM|EL] [--timeout S] [--no-attr] [--no-perf] [--no-jitdump]"
     + " [--stop-after N] [--knob K=V (ours)] [--dumps (ours: dumpWasmJit at batch 1 and 12)] [--perf-extra 'ARGS'] [--js-flags-extra 'F1,F2' (browser arms: appended to V8's --js-flags)] [--tv-dir DIR (a TeaVM arm's served directory, e.g. a split-teavm.py output)]");
   process.exit(1);
 }
@@ -241,6 +241,14 @@ const EVENTS = {
     `${A}/mem_load_uops_retired.l2_miss,period=10007/upp`,
     `${A}/mem_uops_retired.all_loads,period=8000009/upp`,
   ],
+  // EL: EM with every LOAD sampled finely enough for jbox2d's short window (fe/emiss --event loads): ~3.4 G loads / s on
+  // Gracemont (ours, M93 l13), so 2000003 stays under the 3-a-ms throttle; the L1D miss event as in EM.
+  EL: [
+    `${A}/instructions,period=20000003/u`,
+    `${A}/cycles,period=8000009/u`,
+    `${A}/mem_uops_retired.all_loads,period=2000003/upp`,
+    `${A}/mem_load_uops_retired.l1_miss,period=100003/upp`,
+  ],
 }[SET];
 if (!EVENTS) { console.error(`unknown event set ${SET}`); process.exit(1); }
 if (/^E/.test(SET) && !A) { console.error("--events E* need a small-core PMU ($WJ_PMU_ATOM is empty on this machine)"); process.exit(1); }
@@ -289,7 +297,7 @@ function onLine(text) {
     // stop at STOP_AFTER when the build runs more batches than that (teavm-baseline: 600; no checksum then)
     if (Number(m[1]) === STOP_AFTER && STOP_AFTER < Number(m[2])) { done = true; stoppedEarly = true; }
     if (DUMPS && (Number(m[1]) === WA || Number(m[1]) === WB)) dumpQueue.push(Number(m[1]));
-    if (SET === "EM" && (Number(m[1]) === WA || Number(m[1]) === WB)) snapMaps(Number(m[1]) === WA ? "benchStart" : "benchEnd");
+    if ((SET === "EM" || SET === "EL") && (Number(m[1]) === WA || Number(m[1]) === WB)) snapMaps(Number(m[1]) === WA ? "benchStart" : "benchEnd");
   }
   m = text.match(/\[bench\] mean ([\d.]+) ms\/(step|tick)/); if (m) mean = Number(m[1]);
   m = text.match(/\[bench\] checksum (-?\d+)/); if (m) { checksum = m[1]; done = true; }
@@ -428,13 +436,13 @@ if (HS && MC) {
     "--disable-sync", "--disable-background-networking", "--disable-client-side-phishing-detection",
     "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
     "--ignore-gpu-blocklist", "--use-gl=angle", `--use-angle=${angleBackend()}`,
-    `--js-flags=--stack-trace-limit=64,--no-logfile-per-isolate,--logfile=+${XCPROF || XC_JIT ? ",--perf-basic-prof" : ""}${XCPROF_JIT || XC_JIT ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}${opt("js-flags-extra") ? "," + opt("js-flags-extra") : ""}${PERF && JITDUMP && (SET === "A" || SET === "C" || SET === "D" || SET === "L" || SET === "EM") ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}`,  // jitdump only where the ledger needs it (A, C's call-site census, D's stalls by function); the logfile pair stops --perf-prof's implied --log writing isolate-*.log into the cwd (lib/mcdrive.mjs launchGame)
+    `--js-flags=--stack-trace-limit=64,--no-logfile-per-isolate,--logfile=+${XCPROF || XC_JIT ? ",--perf-basic-prof" : ""}${XCPROF_JIT || XC_JIT ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}${opt("js-flags-extra") ? "," + opt("js-flags-extra") : ""}${PERF && JITDUMP && (SET === "A" || SET === "C" || SET === "D" || SET === "L" || SET === "EM" || SET === "EL") ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}`,  // jitdump only where the ledger needs it (A, C's call-site census, D's stalls by function); the logfile pair stops --perf-prof's implied --log writing isolate-*.log into the cwd (lib/mcdrive.mjs launchGame)
     "about:blank"];
   delete env.WAYLAND_DISPLAY; delete env.XDG_SESSION_TYPE;
   env.__J2D_PROFILE = prof;
 }
 
-const perfArgs = PERF ? ["record", "-q", "-k", "1", ...(SET === "L" ? ["-j", "any_call,u"] : []), ...(SET === "EM" ? ["-d"] : []), ...PERF_EXTRA, "-e", EVENTS.join(","), "-o", join(outdir, "perf.data"), "--", ...cmd] : cmd;
+const perfArgs = PERF ? ["record", "-q", "-k", "1", ...(SET === "L" ? ["-j", "any_call,u"] : []), ...(SET === "EM" || SET === "EL" ? ["-d"] : []), ...PERF_EXTRA, "-e", EVENTS.join(","), "-o", join(outdir, "perf.data"), "--", ...cmd] : cmd;
 const exe = PERF ? "perf" : perfArgs.shift();
 writeFileSync(join(outdir, "cmd.txt"), [exe, ...perfArgs].join(" ") + "\n");
 // detached: perf and the workload get their own process group, so the teardown signals exactly them. cwd outdir: the

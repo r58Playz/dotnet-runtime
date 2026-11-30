@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fe/emiss.py <rundir> [<rundir> ...] [--top N] [--json] -- where an x86 run's load misses land, by DATA REGION and by the
+"""fe/emiss.py <rundir> [<rundir> ...] [--top N] [--event l1_miss|l2_miss|all_loads] [--json] -- where an x86 run's load misses land, by DATA REGION and by the
 x86 MEMORY OPERAND of the load that missed (j2d/run --events EM: Gracemont PEBS with data addresses; findings M93).
 
 Per run: the bench thread (j2d/counts.py's pick) inside window.json's window; every sample of an event whose name has
@@ -26,7 +26,7 @@ Per run: the bench thread (j2d/counts.py's pick) inside window.json's window; ev
 With the run's game.log holding MONO_WASM_JIT_ADDRMAP=1's `WJ_AM` lines (every runtime vtable's allocation and static block,
 every CHA word; findings M84), each linear-memory miss also gets an OWNER: vt (inside a vtable's allocation: IMT, class
 record, slots), static, cha, or obj (anything else: SGen objects and the rest of malloc), printed per form for the L1D event.
-Prints, per event: region x form totals a step; then for the L1D event the top functions and, for `const`, how many
+Prints, per event: region x form totals a step; then for the --event one (default the L1D miss) the top functions and, for `const`, how many
 distinct 64-byte lines hold the samples (the packing question: few lines = a dense-arena lever) and the top lines."""
 import bisect, collections, glob, json, os, sys
 
@@ -135,7 +135,7 @@ def form_of(region, mem):
     return 'field' if disp < 4096 else 'far'
 
 
-def analyse(rundir, top):
+def analyse(rundir, top, focus='L1D miss'):
     c = run_counts(rundir)
     if not c['ok']:
         return None
@@ -178,14 +178,14 @@ def analyse(rundir, top):
         tot[nm][(region, f)] += v
         fn[nm][name] += v
         in_lm[nm] += region.startswith('wasm')
-        if nm == 'L1D miss':
+        if nm == focus:
             insns[(f, txt)] += v
             if AM is not None and region.startswith('wasm'):
                 owners[(f, AM.owner(ad - R.base))] += v
             if f == 'const':
                 lines[ad >> 6] += v
     return dict(rundir=rundir, arm=w.get('arm'), steps=steps, tot=tot, fn=fn, lines=lines, insns=insns, in_lm=in_lm,
-                nsamp=nsamp, lm=(R.base, R.lm_hi), sp_init=R.sp_init, owners=owners,
+                nsamp=nsamp, lm=(R.base, R.lm_hi), sp_init=R.sp_init, owners=owners, focus=focus,
                 am=AM.n if AM else 0)
 
 
@@ -202,7 +202,7 @@ def show(a, top):
             byf[f] += v; byr[rg] += v
         print("    by form:   " + "  ".join(f"{f} {v/1e3:.1f}k ({v/s:.0%})" for f, v in byf.most_common()))
         print("    by region: " + "  ".join(f"{rg} {v/1e3:.1f}k ({v/s:.0%})" for rg, v in byr.most_common(8)))
-    nm = 'L1D miss'
+    nm = a['focus']
     s = sum(a['tot'][nm].values()) or 1
     if a['owners']:
         print(f"  L1D miss owners in linear memory (WJ_AM map, {a['am']} intervals), per form:")
@@ -236,10 +236,12 @@ def show(a, top):
 def main():
     args = sys.argv[1:]
     top = int(args[args.index('--top') + 1]) if '--top' in args else 20
+    ev = args[args.index('--event') + 1] if '--event' in args else 'l1_miss'
+    focus = dict(EVKEYS).get(ev, ev)
     js = '--json' in args
-    dirs = [x for i, x in enumerate(args) if not x.startswith('--') and not (i and args[i - 1] == '--top')]
+    dirs = [x for i, x in enumerate(args) if not x.startswith('--') and not (i and args[i - 1] in ('--top', '--event'))]
     for d in dirs:
-        a = analyse(d, top)
+        a = analyse(d, top, focus)
         if a is None:
             print(f'{d}: not ok'); continue
         show(a, top)
