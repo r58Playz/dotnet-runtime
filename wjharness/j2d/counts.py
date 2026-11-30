@@ -29,6 +29,13 @@ NAMES = {   # perf evlist names -> short keys
     # set ET (Gracemont top-down, in slots)
     'topdown_fe_bound.all': 'fe_slots', 'topdown_bad_speculation.all': 'badspec_slots',
     'topdown_be_bound.all': 'be_slots', 'topdown_retiring.all': 'retiring_slots', 'icache.misses': 'icache_misses',
+    # sets EB / EF (Gracemont): mispredicts by kind, machine clears; front-end bound by cause (slots)
+    'topdown_bad_speculation.mispredict': 'badspec_misp_slots', 'topdown_bad_speculation.machine_clears': 'badspec_clear_slots',
+    'br_misp_retired.cond': 'misp_cond', 'br_misp_retired.indirect': 'misp_indirect',
+    'machine_clears.memory_ordering': 'clears_mem_order',
+    'topdown_fe_bound.icache': 'fe_icache_slots', 'topdown_fe_bound.itlb': 'fe_itlb_slots',
+    'topdown_fe_bound.branch_resteer': 'fe_resteer_slots', 'topdown_fe_bound.branch_detect': 'fe_detect_slots',
+    'topdown_fe_bound.frontend_bandwidth': 'fe_bandwidth_slots',
 }
 
 
