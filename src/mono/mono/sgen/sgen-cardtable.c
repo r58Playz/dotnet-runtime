@@ -248,6 +248,11 @@ sgen_card_table_region_begin_scanning (mword start, mword size)
 
 #endif
 
+#ifndef SGEN_HAVE_OVERLAPPING_CARDS
+/* MONO_GC_CARD_XCHG: see sgen_card_table_get_card_data */
+static gboolean card_clear_xchg = TRUE;
+#endif
+
 /*FIXME this assumes that major blocks are multiple of 4K which is pretty reasonable */
 gboolean
 sgen_card_table_get_card_data (guint8 *data_dest, mword address, mword cards)
@@ -259,12 +264,28 @@ sgen_card_table_get_card_data (guint8 *data_dest, mword address, mword cards)
 
 	for (; dest < end; ++dest, ++start) {
 		mword v = *start;
-		*dest = v;
-		mask |= v;
 
 #ifndef SGEN_HAVE_OVERLAPPING_CARDS
-		*start = 0;
+		/*
+		 * Without overlapping cards (32-bit: wasm32) there is no shadow table, so this copies and clears the LIVE cards,
+		 * while a parallel minor's other workers set cards in the same block: promoting into a free slot here and
+		 * scanning that object, they add a global remset (sgen_add_to_global_remset -> record_pointer, a plain byte
+		 * store) for each field left pointing at a pinned nursery object. A plain `v = *start; ... *start = 0` loses a
+		 * card set between the two, and the next minor neither updates that field nor keeps its target: the heap
+		 * corruption family of MINECRAFT-FINDINGS M91 (forced minors: simple-par 14/14 faulted, simple 0/12). Taking the
+		 * word with an atomic exchange keeps every card set before the exchange in v and every card set after it in the
+		 * table; a zero word is not written at all. 64-bit never reaches this: its scan reads the shadow table.
+		 * MONO_GC_CARD_XCHG=0 restores the plain clear (the positive control).
+		 */
+		if (G_LIKELY (card_clear_xchg)) {
+			if (v)
+				v = (mword) mono_atomic_xchg_ptr ((volatile gpointer *) start, NULL);
+		} else {
+			*start = 0;
+		}
 #endif
+		*dest = v;
+		mask |= v;
 	}
 
 	return mask != 0;
@@ -687,6 +708,16 @@ sgen_card_table_init (SgenRememberedSet *remset, gboolean consistency_checks)
 			arrayref_bulk = FALSE;
 		g_free (ab);
 	}
+#ifndef SGEN_HAVE_OVERLAPPING_CARDS
+	{
+		char *cx = g_getenv ("MONO_GC_CARD_XCHG");
+		if (cx && cx [0] == '0')
+			card_clear_xchg = FALSE;
+		g_free (cx);
+		fprintf (stderr, "[sgen-wasm] card scan clears the live table with %s (MONO_GC_CARD_XCHG)\n",
+			card_clear_xchg ? "an atomic exchange" : "a PLAIN store");
+	}
+#endif
 }
 
 #endif /*HAVE_SGEN_GC*/
