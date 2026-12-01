@@ -1077,7 +1077,10 @@ cha_hash (MonoMethod *m)
  * record guarded and sets the word the compiler took (or the compiler took the fresh word after the method's own word was
  * set, which its re-read then sees). Cost: a flip slows every older guard in its shard (1/K of them), as a per-method flip
  * already slows its own forever (nothing re-emits). Flips of guarded words are rare after boot: mctick 1-2 a run, all before
- * the join; a 262n game 9 (one after the settle), 262u 11 in its first 64 s (e31). 0 = per-method words. */
+ * the join; a 262n game 9 (one after the settle), 262u 11 in its first 64 s (e31). 0 = per-method words.
+ * Default 16 (one cache line; the initialiser in cha_shared_init): mctick on the N100's core -3.7% cycles paired in time and
+ * L1D load misses -15% (n=3, l15), on the M4's P-cores -1.4% / -2.1% median (n=4, overlapping, e32); jbox2d level; the game
+ * gate ok; 0 faults in 23 runs; S3 verify wrong=0 over 1,050 arms (e34). */
 #define CHA_SHARD_MAX 1024
 static int cha_shared = -1;
 static volatile gint32 *volatile cha_shard_cur [CHA_SHARD_MAX];
@@ -1094,7 +1097,7 @@ cha_shared_init (void)
 	pthread_mutex_lock (&cha_shard_mx);
 	if (cha_shared < 0) {
 		char *v = g_getenv ("MONO_WASM_JIT_CHA_SHARED");
-		int k = v ? atoi (v) : 0, i;
+		int k = v ? atoi (v) : 16, i;
 		g_free (v);
 		if (k < 0)
 			k = 0;
@@ -1300,11 +1303,16 @@ cha_note_overrides (MonoClass *klass, MonoMethod **vtable)
 				int sh = cha_shared_rotate (pm);
 				if (n <= 64) {
 					MonoClass *pk = pm->klass;
-					printf ("[wasm-jit s3] guarded word flipped (#%d, %lld ms): %s%s%s::%s overridden in %s%s%s%s%d\n", n,
-						(long long) mono_msec_ticks (), m_class_get_name_space (pk), *m_class_get_name_space (pk) ? "." : "",
-						m_class_get_name (pk), pm->name, m_class_get_name_space (klass),
-						*m_class_get_name_space (klass) ? "." : "", m_class_get_name (klass), sh >= 0 ? " | shared word rotated, shard " : "",
-						sh);
+					if (sh >= 0)
+						printf ("[wasm-jit s3] guarded word flipped (#%d, %lld ms): %s%s%s::%s overridden in %s%s%s | shared word rotated (K=%d), shard %d\n", n,
+							(long long) mono_msec_ticks (), m_class_get_name_space (pk), *m_class_get_name_space (pk) ? "." : "",
+							m_class_get_name (pk), pm->name, m_class_get_name_space (klass),
+							*m_class_get_name_space (klass) ? "." : "", m_class_get_name (klass), cha_shared, sh);
+					else
+						printf ("[wasm-jit s3] guarded word flipped (#%d, %lld ms): %s%s%s::%s overridden in %s%s%s\n", n,
+							(long long) mono_msec_ticks (), m_class_get_name_space (pk), *m_class_get_name_space (pk) ? "." : "",
+							m_class_get_name (pk), pm->name, m_class_get_name_space (klass),
+							*m_class_get_name_space (klass) ? "." : "", m_class_get_name (klass));
 				}
 			}
 		}
