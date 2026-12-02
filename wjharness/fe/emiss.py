@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fe/emiss.py <rundir> [<rundir> ...] [--top N] [--event l1_miss|l2_miss|all_loads] [--json] -- where an x86 run's load misses land, by DATA REGION and by the
+"""fe/emiss.py <rundir> [<rundir> ...] [--top N] [--event l1_miss|l2_miss|all_loads] [--json] [--consumers] -- where an x86 run's load misses land, by DATA REGION and by the
 x86 MEMORY OPERAND of the load that missed (j2d/run --events EM: Gracemont PEBS with data addresses; findings M93).
 
 Per run: the bench thread (j2d/counts.py's pick) inside window.json's window; every sample of an event whose name has
@@ -26,9 +26,14 @@ Per run: the bench thread (j2d/counts.py's pick) inside window.json's window; ev
 With the run's game.log holding MONO_WASM_JIT_ADDRMAP=1's `WJ_AM` lines (every runtime vtable's allocation and static block,
 every CHA word; findings M84), each linear-memory miss also gets an OWNER: vt (inside a vtable's allocation: IMT, class
 record, slots), static, cha, or obj (anything else: SGen objects and the rest of malloc), printed per form for the L1D event.
+--consumers (findings M95, lever E9): for the --event samples whose form is `hdr` (an object's first word, its vtable),
+what the code does with the loaded value: the first later instruction that reads the load's register (one register copy
+followed), classified as `cmp-imm` (an exact-vtable guard against a baked vtable), `cmp` (against a register / memory),
+`deref+D` (a load through it at displacement D: the vtable's klass, a slot, the IMT: dispatch or a type check), `call`,
+`test`, or `other`; printed with the top consumer instructions.
 Prints, per event: region x form totals a step; then for the --event one (default the L1D miss) the top functions and, for `const`, how many
 distinct 64-byte lines hold the samples (the packing question: few lines = a dense-arena lever) and the top lines."""
-import bisect, collections, glob, json, os, sys
+import bisect, collections, glob, json, os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "lib")); import paths  # noqa: E402,F401
@@ -60,6 +65,34 @@ class Dumps:
                 return j, r
         return None, -1
 
+    def consumer(self, j, r, ip):
+        """What the code does with the value the instruction at ip loads: (kind, text) of the first later instruction,
+        within 12, that reads its destination register (one register-to-register copy followed)."""
+        k = ('c', id(j), j.start[r], ip)
+        v = self.cache.get(k)
+        if v is not None:
+            return v
+        code = j.code(r); off = ip - j.start[r]
+        ins = list(MD.disasm(code[off:off + 96], ip, 14))
+        v = ('?', '?')
+        if ins and ins[0].operands and ins[0].operands[0].type == capstone.x86.X86_OP_REG:
+            want = {fam(ins[0].reg_name(ins[0].operands[0].reg))}
+            for i in ins[1:]:
+                rd, wr = i.regs_access()
+                reads = {fam(i.reg_name(x)) for x in rd}
+                if not (want & reads):
+                    if want & {fam(i.reg_name(x)) for x in wr}:
+                        break   # the register is overwritten before any use
+                    continue
+                kind = classify(i, want)
+                if kind == 'copy' and len(want) < 3:
+                    want = want | {fam(i.reg_name(i.operands[0].reg))}
+                    continue
+                v = (kind, f'{i.mnemonic} {i.op_str}')
+                break
+        self.cache[k] = v
+        return v
+
     def insn(self, j, r, ip):
         """(mnemonic + operands text, mem operand (base, index, disp) or None)"""
         k = (id(j), j.start[r], ip)
@@ -79,6 +112,35 @@ class Dumps:
 
 
 RSI = capstone.x86.X86_REG_RSI
+
+
+def fam(name):
+    """x86 register family: eax/ax/al -> rax, r11d/r11w/r11b -> r11"""
+    n = (name or '').lower()
+    m = re.match(r'^(r\d+)[dwb]?$', n)
+    if m:
+        return m.group(1)
+    base = {'eax': 'rax', 'ax': 'rax', 'al': 'rax', 'ebx': 'rbx', 'bx': 'rbx', 'bl': 'rbx', 'ecx': 'rcx', 'cx': 'rcx',
+            'cl': 'rcx', 'edx': 'rdx', 'dx': 'rdx', 'dl': 'rdx', 'esi': 'rsi', 'si': 'rsi', 'sil': 'rsi', 'edi': 'rdi',
+            'di': 'rdi', 'dil': 'rdi', 'ebp': 'rbp', 'bp': 'rbp', 'esp': 'rsp'}
+    return base.get(n, n)
+
+
+def classify(i, want):
+    """the kind of use instruction i makes of a register in `want` (a loaded vtable word)"""
+    mn = i.mnemonic
+    for o in i.operands:
+        if o.type == capstone.x86.X86_OP_MEM and (fam(i.reg_name(o.mem.index)) in want or fam(i.reg_name(o.mem.base)) in want):
+            return f'deref+{o.mem.disp:#x}'
+    if mn.startswith('cmp'):
+        return 'cmp-imm' if any(o.type == capstone.x86.X86_OP_IMM for o in i.operands) else 'cmp'
+    if mn.startswith('call'):
+        return 'call'
+    if mn.startswith('test'):
+        return 'test'
+    if mn == 'mov' and len(i.operands) == 2 and i.operands[0].type == capstone.x86.X86_OP_REG and i.operands[1].type == capstone.x86.X86_OP_REG:
+        return 'copy'
+    return 'other:' + mn
 
 
 class AddrMap:
@@ -135,7 +197,7 @@ def form_of(region, mem):
     return 'field' if disp < 4096 else 'far'
 
 
-def analyse(rundir, top, focus='L1D miss'):
+def analyse(rundir, top, focus='L1D miss', consumers=False):
     c = run_counts(rundir)
     if not c['ok']:
         return None
@@ -160,6 +222,7 @@ def analyse(rundir, top, focus='L1D miss'):
     tot = {nm: collections.Counter() for _, nm in EVKEYS}
     fn = {nm: collections.Counter() for _, nm in EVKEYS}
     lines = collections.Counter(); insns = collections.Counter(); in_lm = collections.Counter(); nsamp = collections.Counter()
+    ckind = collections.Counter(); ctext = collections.Counter(); cfn = collections.defaultdict(collections.Counter)
     for ai, ip, t, stid, _ch, _lbr, (ad, _ds) in perfread.samples(os.path.join(rundir, 'perf.data'), t0=t0, t1=t1,
                                                                    want_chain=False, want_lbr=False, want_addr=True):
         if stid != tid or ai not in evk:
@@ -184,9 +247,13 @@ def analyse(rundir, top, focus='L1D miss'):
                 owners[(f, AM.owner(ad - R.base))] += v
             if f == 'const':
                 lines[ad >> 6] += v
+            if consumers and f == 'hdr' and r >= 0:
+                kind, ctxt = D.consumer(j, r, ip)
+                kk = kind if not kind.startswith('deref') else ('deref+0 (klass)' if kind == 'deref+0x0' else kind)
+                ckind[kk] += v; ctext[(kk, re.sub(r'0x[0-9a-f]{5,}', 'IMM', ctxt))] += v; cfn[kk][name] += v
     return dict(rundir=rundir, arm=w.get('arm'), steps=steps, tot=tot, fn=fn, lines=lines, insns=insns, in_lm=in_lm,
                 nsamp=nsamp, lm=(R.base, R.lm_hi), sp_init=R.sp_init, owners=owners, focus=focus,
-                am=AM.n if AM else 0)
+                am=AM.n if AM else 0, ckind=ckind, ctext=ctext, cfn=cfn)
 
 
 def show(a, top):
@@ -231,6 +298,16 @@ def show(a, top):
     print(f"  {nm} top instructions:")
     for (f, txt), v in a['insns'].most_common(top):
         print(f"    {v/1e3:8.1f}k {v/s:5.1%}  {f:6s} {txt}")
+    ck = a.get('ckind')
+    if ck:
+        t = sum(ck.values())
+        print(f"  hdr {nm}es by what consumes the loaded word ({t/1e3:.1f}k a step):")
+        for k, v in ck.most_common(12):
+            fns = ", ".join(f"{fn.split(' ', 1)[-1][:48]} {fv/1e3:.1f}k" for fn, fv in a['cfn'][k].most_common(3))
+            print(f"    {v/1e3:8.1f}k {v/t:5.1%}  {k:18s} {fns}")
+        print("    top consumer instructions:")
+        for (k, txt), v in a['ctext'].most_common(top):
+            print(f"      {v/1e3:8.1f}k  {k:18s} {txt}")
 
 
 def main():
@@ -241,7 +318,7 @@ def main():
     js = '--json' in args
     dirs = [x for i, x in enumerate(args) if not x.startswith('--') and not (i and args[i - 1] in ('--top', '--event'))]
     for d in dirs:
-        a = analyse(d, top, focus)
+        a = analyse(d, top, focus, consumers='--consumers' in args)
         if a is None:
             print(f'{d}: not ok'); continue
         show(a, top)
