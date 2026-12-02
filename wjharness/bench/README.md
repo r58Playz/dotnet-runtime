@@ -15,6 +15,8 @@ bench/
   jbox2d/             the jbox2d fixed-work kernel: src/ (Scene + drivers), web/, build.sh
   mctick/             Minecraft 26.2's server tick: src/ (all arms), src-jvm/, src-launch/ (ours), src-teavm/,
                       teavm-patch/ (build-time bytecode patches), web/, build.sh, build-teavm.sh
+  mcgen/              Minecraft 26.2's world generation, over mctick's sources: src/ (all arms), src-jvm/, src-teavm/,
+                      build.sh
 ```
 
 ## jbox2d
@@ -90,6 +92,72 @@ Same `src/` as the JVM arms, plus:
   OSHI's `SystemInfo`, an inert `jar` file system provider. Minecraft's own classes are changed only by bytecode patches
   at build time (`PatchClasses`, which documents each), so no Mojang code is in this repository.
 * **heap**: `--max-heap 1600` MB. TeaVM's memory layout is int arithmetic and must fit in 2 GiB with the GC's tables.
+
+## mcgen
+
+### What it measures
+
+World generation as the server runs it, on one thread, as a fixed-work benchmark (findings M94).
+
+- Boot is mctick's: the 262n save, registries, `GenServer` (mctick's BenchServer), and no player.
+- Then a corridor of fresh terrain is generated in +x from chunk (2500, 0), 16 chunks wide.
+- A batch adds a loading ticket (`PLAYER_LOADING`: FULL, never ticking) to each chunk of the next column. It then runs
+  server ticks and their tasks until every chunk of the column is FULL.
+- That covers ChunkMap's whole pyramid: structure starts and references, biomes, noise, surface, carvers, features,
+  light, spawn, full, and unloading behind the corridor.
+- Untimed, after each batch: the column before last loses its tickets, the column is digested, and the band around the
+  front is marked saved, so unloading chunks are never serialized or written.
+- The per-unit figure is ms (or cycles) per FULL chunk.
+
+### Building and running
+
+- `wj bench/mcgen/build [--install] [--no-teavm]` writes `$WJ_STATE/arms/mcgen/`:
+  - `classes/`, `cp-jvm.txt`;
+  - `mcgen.jar` (Launch with `wjbench/mctick/main.txt` = Mcgen);
+  - `teavm-full/` (mctick's build-teavm.sh with `--main wjbench.mctick.Mcgen --extra-src`).
+- Run: `wj j2d/run ours|hs<N>|tvfull|clr* <dir> --bench mcgen --schedule W,16,N --window-batches A,B`.
+  - The schedule is warm-up batches, chunks a batch, batches.
+  - `--gen-status S` brings each batch only to status S (biomes, noise, surface, carvers, features, light, ...). The
+    per-chunk cost of a step is the difference between two statuses' runs over the same columns; shift `--jprop
+    mcgen.x0=` by the warm-up so every status's window covers the same columns.
+  - `--jprop mcgen.digests=true` prints a digest a batch (ours, HotSpot).
+- Protocol on the N100 proxy: `--schedule 200,16,45 --window-batches 5,45`. Ours' warm-up must outlast consolidation's
+  settle (+200-280 s there). Read window.json's `consol`.
+
+### One thread on every arm
+
+- **TeaVM** already runs every executor on its one thread.
+- **The JVM arms** (src-jvm `GenPool`):
+  - Nothing can be put into a `net.minecraft` package: **client.jar is signed**, and the JVM refuses a class whose signer
+    differs from its package's.
+  - So `max.bg.threads=1` gives Util's background ForkJoinPool one worker, and that worker is parked inside a task of its
+    own.
+  - The bench thread runs the pool's queue through `ForkJoinPool.awaitQuiescence(0)`.
+  - The IO pool keeps its threads, because worldgen joins IO futures.
+  - `IOWorker.isOldChunkAround` joins a background task once a region. `Corridor.prewarm` fills that cache before each
+    batch, on a helper thread, while the bench thread drains.
+- Two traps:
+  - `MinecraftServer.setAutoSave(false)` sets every level's `noSave`, and ChunkMap then never unloads.
+  - A ticket below FULL keeps a chunk but does not generate it. `--gen-status` requests the status through
+    `ChunkHolder.scheduleChunkGenerationTask`.
+
+### Gate: the biome checksum
+
+- `[bench] checksum` digests 4 x 4 x 4 noise-biome samples a chunk. It is equal across runs and arms at a given schedule
+  (`6790577392584263798` at 200,16,45).
+- `[mcgen] surface digest` is information only. Features that cross chunk borders land in generation order, and on the
+  JVM arms IO completions arrive at their own times, so two HotSpot runs disagree.
+
+### HotSpot and CoreCLR arms on another machine
+
+- `build.sh --libs-dir DIR` builds the JVM class path from the jars in DIR instead of the stage's cp.txt. Use it where
+  the stage names another user's home, as on the N100 proxy.
+- `j2d/permethod.py` reads per-method cycles of an `--events EM` run of a JVM or CLR arm whose perf map was moved into the
+  run directory:
+  - HotSpot: `JAVA_TOOL_OPTIONS=-XX:+UnlockDiagnosticVMOptions -XX:+DumpPerfMapAtExit`;
+  - CoreCLR: `DOTNET_PerfMapEnabled=1 DOTNET_EnableWriteXorExecute=0`, or every sample lands on CoreCLR's memfd double
+    mapping;
+  - macOS has no perf map: `-Dmcgen.codelist=<file>` writes HotSpot's compiled-method ranges.
 
 ## TeaVM
 

@@ -20,6 +20,8 @@ import java.util.List;
  *
  * System properties (ikvmcraft passes ?jprop.<k>=<v>): mctick.root (default /libsdl/ikvmcraft), mctick.version (26.2),
  * plus Mctick's own (mctick.world, mctick.work, the schedule). A missing jar is reported by name before anything runs.
+ * The class it runs is wjbench.mctick.Mctick unless the jar names another in wjbench/mctick/main.txt (mcgen.jar:
+ * wjbench.mctick.Mcgen) or mctick.main does.
  */
 public final class Launch {
     private Launch() {
@@ -50,7 +52,14 @@ public final class Launch {
         System.out.println("[mctick] launch: " + urls.size() + " class path entries under " + root);
         URLClassLoader loader = new URLClassLoader(urls.toArray(new URL[0]), ClassLoader.getPlatformClassLoader());
         Thread.currentThread().setContextClassLoader(loader);
-        Method main = Class.forName("wjbench.mctick.Mctick", true, loader).getMethod("main", String[].class);
+        String mainClass = "wjbench.mctick.Mctick";
+        try (InputStream in = Launch.class.getResourceAsStream("/wjbench/mctick/main.txt")) {
+            if (in != null) {
+                mainClass = new String(in.readAllBytes(), StandardCharsets.UTF_8).trim();
+            }
+        }
+        mainClass = System.getProperty("mctick.main", mainClass);
+        Method main = Class.forName(mainClass, true, loader).getMethod("main", String[].class);
         main.invoke(null, (Object) args);
     }
 

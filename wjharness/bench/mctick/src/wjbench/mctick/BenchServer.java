@@ -29,7 +29,7 @@ import net.minecraft.world.level.storage.LevelStorageSource;
  * answers where they differ (not dedicated, not published, the joining player owns it). View and simulation distance
  * are the 262n seed's client options (12 and 12), which the integrated server copies into its PlayerList.
  */
-final class BenchServer extends MinecraftServer {
+class BenchServer extends MinecraftServer {
     private final LocalSampleLogger sampleLogger = new LocalSampleLogger(4);
     private final int viewDistance;
     private final int simulationDistance;

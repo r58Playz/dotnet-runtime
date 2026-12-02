@@ -27,7 +27,7 @@ file leaves out.
 | IKVM (Java -> CLR) | `~/Documents/ikvm-wasm/ikvm-wasm-build/tools/ikvm/ikvm`, branch `wasm`; its natives from ikvm-wasm-build `master` (`net11-sockets` merged in) |
 | the GL stack (mesa-wink) | `~/Documents/ikvm-wasm/ikvm-wasm-build/tools/native-deps/mesa-wink`, its own repo (branch `wink`, origin `MercuryWorkshop/mesa-wink`; ikvm-wasm-build ignores it) -- see **The GL stack** |
 | measurement harness | `wjharness/` (tracked; `wjharness/wj <tool>`, reference in `wjharness/README.md`); its data in `scratchpad/` -- see **The harness** |
-| the benchmarks and the TeaVM arms | `wjharness/bench/` (`README.md` there): jbox2d and mctick (26.2's server tick) sources and builds, and the pinned TeaVM (9be5eca57, the last commit with its linear-memory wasm backend, plus `bench/teavm-patches/`). The TeaVM checkout (`$TEAVM_DIR`) is only the source of that pin |
+| the benchmarks and the TeaVM arms | `wjharness/bench/` (`README.md` there): jbox2d, mctick (26.2's server tick) and mcgen (26.2's world generation) sources and builds, and the pinned TeaVM (9be5eca57, the last commit with its linear-memory wasm backend, plus `bench/teavm-patches/`). The TeaVM checkout (`$TEAVM_DIR`) is only the source of that pin |
 | **the findings log -- read before proposing anything** | `scratchpad/notes/MINECRAFT-FINDINGS.md` (untracked) |
 | chromium / V8 source | `~/Documents/chromium/src` (v8 at `src/v8`) |
 | split DWARF for the shipped wasm | `~/Documents/ikvm-wasm/ikvmcraft/loader/obj/dotnet.native.debug.wasm` |
@@ -497,6 +497,33 @@ not the shipped defaults. TeaVM read 5.36 here against 5.77 on 2026-11-19, so co
   when it compiles. ~2-3% of instructions, more than most single levers: stratify an A/B by it, or run n >= 6.
 * The TeaVM arm is the pin plus `bench/teavm-patches` 0001-0012 (two FULL miscompiles of 26.2 among them); at FULL the
   build prints `wj: methods declared without a program: N` -- 1 is OptionalLong.isPresent, unreferenced.
+
+### mcgen (26.2's world generation as a fixed-work bench)
+
+`wjharness/bench/README.md` (mcgen) has the design; findings M94 have the numbers.
+
+What it does:
+- The server's own chunk system generates a corridor of fresh terrain, 16 chunks wide, single-threaded on every arm.
+- The per-unit figure is a FULL chunk.
+- The gate is the biome checksum. The surface digest differs between runs on the JVM arms: feature order follows IO
+  timing.
+
+Where it stands on the N100 proxy (nyatop fenced, 200,16,45 window 5-45, cycles a chunk, bench thread, build35):
+- HotSpot 25: 159 M.
+- IKVM classic on CoreCLR: 226 M (1.42x).
+- Ours with lazy linking off (instrument): 374 M.
+- Ours: 434 M (**2.73x HotSpot**, 2.4x its instructions).
+- TeaVM FULL: 417 M. **Ours is ~1.02x TeaVM**, so worldgen's target is HotSpot (user, 2026-11-30).
+- Mac P-cores: HotSpot 24.9, ours 61-66, TeaVM 68 ms/chunk.
+
+What we learned:
+- **A call-arity bail kept hot worldgen code interpreted**: CaveWorldCarver.createTunnel (19 params), NoiseRouter.mapAll's
+  15-argument constructor, and the methods that call them. `MONO_WASM_JIT_MAX_PARAMS=24` gives -3.4% cycles on the N100,
+  -7.2% on the Mac.
+- **client.jar is signed.** The JVM arms refuse any class put into a `net.minecraft` package ahead of it. That rules out
+  shadow classes and bytecode-patched Mojang classes there; mcgen's single-thread executor is built from the public API
+  instead.
+- `MinecraftServer.setAutoSave(false)` sets every level's `noSave`, and `ChunkMap.tick` never unloads while it is set.
 
 ### What the gap is made of
 

@@ -2,7 +2,10 @@
 # The mctick TeaVM arm: wjharness/bench/mctick/{src,src-teavm} through the pinned TeaVM (bench/teavm-cli) into
 # DIR/teavm-full/ (-O 3, the default) or DIR/teavm-simple/ (-O 1), each with wasm/mctick.wasm, its runtime JS,
 # mctick.html and mctick-data.zip. Called by build.sh; alone:
-#   wj bench/mctick/build-teavm [--out DIR] [--stage NAME] [-O 1|3] [-g]
+#   wj bench/mctick/build-teavm [--out DIR] [--stage NAME] [-O 1|3] [-g] [--main CLASS] [--extra-src DIR]... [--extra-patch F.java]
+#
+# --main / --extra-src / --extra-patch build another program over the same sources (bench/mcgen/build.sh: Mcgen, its
+# sources, and PatchGen run after PatchClasses with the same arguments); the page and file names stay mctick's.
 #
 # Class path order is what makes the shadows work: the bench classes (src + src-teavm, which carries mctick's TeaVM
 # replacements for LogUtils, slf4j's factories, oshi's SystemInfo and netty's logger factory) come before client.jar
@@ -10,13 +13,16 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/../../lib/env.sh"
-OUT="$WJ_STATE/arms/mctick"; STAGE=sa262n; OPT=3; DEBUG=()
+OUT="$WJ_STATE/arms/mctick"; STAGE=sa262n; OPT=3; DEBUG=(); MAIN=wjbench.mctick.Mctick; EXTRA_SRC=(); EXTRA_PATCH=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) OUT=$(wj_abspath "$2"); shift 2 ;;
     --stage) STAGE=$2; shift 2 ;;
     -O) OPT=$2; shift 2 ;;
     -g) DEBUG=(-g); shift ;;   # writes .wast and C dumps (~1 GB) beside the module; frames still print unnamed
+    --main) MAIN=$2; shift 2 ;;
+    --extra-src) EXTRA_SRC+=("$(wj_abspath "$2")"); shift 2 ;;
+    --extra-patch) EXTRA_PATCH=$(wj_abspath "$2"); shift 2 ;;
     *) echo "usage: build-teavm.sh [--out DIR] [--stage NAME] [-O 1|3]" >&2; exit 1 ;;
   esac
 done
@@ -33,12 +39,13 @@ while IFS= read -r j; do
 done < <(tr ':' '\n' < "$ST/cp.txt")
 CP="$ST/client.jar:$(IFS=:; echo "${LIBS[*]}")"
 CLS="$OUT/classes-teavm"; rm -rf "$CLS"; mkdir -p "$CLS"
-"$JDK25/bin/javac" -g -nowarn -encoding UTF-8 -cp "$CLI:$CP" -d "$CLS" $(find "$HERE/src" "$HERE/src-teavm" -name '*.java')
+"$JDK25/bin/javac" -g -nowarn -encoding UTF-8 -cp "$CLI:$CP" -d "$CLS" $(find "$HERE/src" "$HERE/src-teavm" ${EXTRA_SRC[@]+"${EXTRA_SRC[@]}"} -name '*.java')
 ( cd "$HERE/src-teavm" && find . -type f -not -name '*.java' | cp_parents "$CLS" )   # service files
 # bytecode patches to Minecraft classes (teavm-patch/PatchClasses.java says which and why), with the stage's ASM
 ASM=$(tr ':' '\n' < "$ST/cp.txt" | grep '/org/ow2/asm/asm/' | head -1)
 ASMT=$(tr ':' '\n' < "$ST/cp.txt" | grep '/org/ow2/asm/asm-tree/' | head -1)
 "$JDK25/bin/java" -cp "$ASM:$ASMT" "$HERE/teavm-patch/PatchClasses.java" "$CLS" "$ST/client.jar" "${LIBS[@]}"
+[ -n "$EXTRA_PATCH" ] && "$JDK25/bin/java" -cp "$ASM:$ASMT" "$EXTRA_PATCH" "$CLS" "$ST/client.jar" "${LIBS[@]}"
 
 # the arm's directory follows the optimization level: FULL -> teavm-full (tvfull), SIMPLE -> teavm-simple (tvsimple)
 case "$OPT" in 3) ARMDIR=teavm-full ;; 1) ARMDIR=teavm-simple ;; *) ARMDIR=teavm-o$OPT ;; esac
@@ -57,7 +64,7 @@ rm -f "$TMP/world/New World/session.lock"
 P=(-p "$CLS")
 for j in "$ST/client.jar" "${LIBS[@]}"; do P+=(-p "$j"); done
 TEAVM_JVM_OPTS="${TEAVM_JVM_OPTS:--Xmx9g -XX:+UseParallelGC}" bash "$HERE/../teavm.sh" -t wasm -O "$OPT" "${DEBUG[@]}" --wasm-use-exceptions \
-  --min-heap 512 --max-heap 1600 "${P[@]}" -d "$D/wasm" -f mctick.wasm wjbench.mctick.Mctick 2>&1 | tee "$D/teavm.log" | tail -3
+  --min-heap 512 --max-heap 1600 "${P[@]}" -d "$D/wasm" -f mctick.wasm "$MAIN" 2>&1 | tee "$D/teavm.log" | tail -3
 grep -q "^ERROR" "$D/teavm.log" && { echo "TeaVM reported $(grep -c '^ERROR' "$D/teavm.log") errors: $D/teavm.log" >&2; exit 1; }
 cp "$HERE/web/mctick.html" "$D/"
 ls -la "$D" "$D/wasm"

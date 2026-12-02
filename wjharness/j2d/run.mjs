@@ -5,6 +5,9 @@
 //           the same arms, windows and event sets over mctick's batches of ticks instead of jbox2d's steps. ours runs
 //           ?bench&jar=mctick.jar on a copy of the 262n seed (its OPFS holds 26.2 and the save), HotSpot runs
 //           $WJ_STATE/arms/mctick/cp-jvm.txt on the native stage's save, TeaVM serves $WJ_STATE/arms/mctick/teavm-full.
+//   wj j2d/run <ours|tvfull|hs<N>> <outdir> --bench mcgen ...    26.2's world generation (wjharness/bench/mcgen): mctick's
+//           arms and protocol over $WJ_STATE/arms/mcgen (wj bench/mcgen/build), ?jar=mcgen.jar for ours; the schedule is
+//           warm-up batches, chunks a batch, batches, and the per-unit figure is a chunk.
 //           --schedule W,S,N is warmup ticks, ticks per batch, batches (default 6000,100,20; window 10,20). ours runs with
 //           MONO_WASM_JIT_B4_QUIET=0 unless a --knob sets it: B4 (co-location) frames during the warm-up, the state the
 //           game's Q60 window measures; with the quiet gate a run this short never frames a group (2026-11-20: -8% cycles).
@@ -48,9 +51,19 @@ const opt = (k, d) => {   // --k V or --k=V
   return e !== undefined ? e.slice(k.length + 3) : d;
 };
 const arm = pos[0], outdir = pos[1] && resolve(pos[1]);   // absolute: the workload runs with outdir as its cwd
-const BENCH = opt("bench", "jbox2d");   // jbox2d | mctick
-const MC = BENCH === "mctick";
-if (!["jbox2d", "mctick"].includes(BENCH)) { console.error(`unknown --bench ${BENCH}`); process.exit(1); }
+const BENCH = opt("bench", "jbox2d");   // jbox2d | mctick | mcgen
+if (!["jbox2d", "mctick", "mcgen"].includes(BENCH)) { console.error(`unknown --bench ${BENCH}`); process.exit(1); }
+/* MC: a Minecraft 26.2 bench (mctick or mcgen: one launcher, one seed, one TeaVM page). MCD: its arms directory and jar
+ * name; MAIN: its main class on the JVM arms; UNIT: what a batch's per-unit figure is */
+const MC = BENCH === "mctick" || BENCH === "mcgen";
+const GEN = BENCH === "mcgen";
+const MCD = GEN ? "mcgen" : "mctick";
+const MAIN = GEN ? "wjbench.mctick.Mcgen" : "wjbench.mctick.Mctick";
+const UNIT = GEN ? "chunk" : MC ? "tick" : "step";
+/* --gen-status S (mcgen): bring each batch to chunk status S instead of full (biomes, noise, surface, carvers, features,
+ * light, ...): the 4th program argument on every arm; per-step cost is the difference between two statuses' runs */
+const GEN_STATUS = GEN ? opt("gen-status") : undefined;
+
 const TEAVM_DIRS = {   // served root of each TeaVM arm (all linear-memory wasm, WasmFixedWorkBenchmarkStarter)
   tvfull: () => join(ARMS(), "j2d", "teavm-full"),       // wj bench/jbox2d/build: optimization FULL, any schedule (?args)
   tvsimple: () => join(ARMS(), "j2d", "teavm-simple"),   // the same at SIMPLE
@@ -62,9 +75,9 @@ const TEAVM_DIRS = {   // served root of each TeaVM arm (all linear-memory wasm,
 const TEAVM_ARGS = new Set(["tvfull", "tvsimple"]);    // the arms that take the schedule at run time
 if (MC) {   // mctick's TeaVM builds (wj bench/mctick/build-teavm [-O 1]); the jbox2d-only arms are refused below
   for (const k of Object.keys(TEAVM_DIRS)) delete TEAVM_DIRS[k];
-  TEAVM_DIRS.tvfull = () => join(ARMS(), "mctick", "teavm-full");       // optimization FULL
-  TEAVM_DIRS.tvsimple = () => join(ARMS(), "mctick", "teavm-simple");   // SIMPLE: no inlining, devirtualization or ADVANCED passes
-  TEAVM_DIRS.tvsplit = () => join(ARMS(), "mctick", "teavm-split");     // FULL, one module per executed function (bench/mctick/split-teavm.py)
+  TEAVM_DIRS.tvfull = () => join(ARMS(), MCD, "teavm-full");       // optimization FULL
+  TEAVM_DIRS.tvsimple = () => join(ARMS(), MCD, "teavm-simple");   // SIMPLE: no inlining, devirtualization or ADVANCED passes
+  TEAVM_DIRS.tvsplit = () => join(ARMS(), MCD, "teavm-split");     // FULL, one module per executed function (bench/mctick/split-teavm.py)
 }
 /* CheerpJ (2026-11-04): cj<V> = CheerpJ's default engine (its JIT emits JavaScript), cjgc<V> = the experimental WasmGC
  * engine (cheerpjInit({wasmGC:true}), JIT emits wasm), on Java V (8/11/17/21/25). j2d/cheerpj/index.html loads the
@@ -97,8 +110,9 @@ const JITDUMP = !args.includes("--no-jitdump");
  * mid-window -- so a steady-state comparison runs 600,200,60 and reads batches 41..60. HotSpot gets the schedule as
  * the jar's positional args, ours as Java system properties bench.* (?jprop.*, read by IkvmBenchmarkStarter), TeaVM
  * by picking a build with that many batches (its schedule is compiled in). */
-const SCHED = (opt("schedule", MC ? "6000,100,20" : "600,200,12")).split(",").map(Number);
-const [WA, WB] = (opt("window-batches", MC ? "10,20" : "1,12")).split(",").map(Number);
+const SCHED = (opt("schedule", GEN ? "60,16,30" : MC ? "6000,100,20" : "600,200,12")).split(",").map(Number);
+const [WA, WB] = (opt("window-batches", GEN ? "5,30" : MC ? "10,20" : "1,12")).split(",").map(Number);
+const PROG_ARGS = [...SCHED.map(String), ...(GEN_STATUS ? [GEN_STATUS] : [])];   // the program's own arguments
 const STOP_AFTER = Number(opt("stop-after", WB));
 const DUMPS = args.includes("--dumps");             // ours: dumpWasmJit() at batch 1 and batch 12, so the LAST dump is the window
 const PERF_EXTRA = (opt("perf-extra", "") || "").split(/\s+/).filter(Boolean);   // e.g. "-g" for fp call chains
@@ -276,14 +290,14 @@ function onLine(text) {
   const t = mono();
   log.write(`${t.toFixed(6)}\t${text}\n`);
   if (DONE_RX && DONE_RX.test(text)) done = true;
-  if (/\[bench\]|\[mctick\]/.test(text)) lastProgress = Date.now();
+  if (/\[bench\]|\[mctick\]|\[mcgen\]/.test(text)) lastProgress = Date.now();
   const fc = classifyLine(text.replace(/^\[\d\d:\d\d:\d\d\] \[[^\]]*\]: /, ""));
   if (fc) {
     if (!faultWall) faultWall = Date.now();
     if (faults.length < 8) faults.push({ ...fc, line: text.slice(0, 300) });
     if (fc.sev === TERMINAL) failed = failed || `fault ${fc.cls}: ${fc.key}`;
   }
-  if (MC && /\[mctick\] FAILED/.test(text)) failed = failed || `${faults.length ? `fault ${faults[0].cls}: ${faults[0].key}; ` : ""}${text.slice(text.indexOf("[mctick]"), 200)}`;
+  if (MC && /\[(mctick|mcgen)\] FAILED/.test(text)) failed = failed || `${faults.length ? `fault ${faults[0].cls}: ${faults[0].key}; ` : ""}${text.slice(text.search(/\[(mctick|mcgen)\]/), 200)}`;
   /* consolidation's ungated settle line: when the layout the window measures was fixed (window.json `consol`) */
   const cm = !consol && text.match(/\[wasm-jit consol\] settled at \+([\d.]+)s \((\d+) windows(, by the CONSOL_DEADLINE_S deadline)?\): plan of (\d+) groups/);
   if (cm) consol = { wall_ms: Date.now(), at_s: Number(cm[1]), by_deadline: Boolean(cm[3]), groups: Number(cm[4]) };
@@ -299,7 +313,7 @@ function onLine(text) {
     if (DUMPS && (Number(m[1]) === WA || Number(m[1]) === WB)) dumpQueue.push(Number(m[1]));
     if ((SET === "EM" || SET === "EL") && (Number(m[1]) === WA || Number(m[1]) === WB)) snapMaps(Number(m[1]) === WA ? "benchStart" : "benchEnd");
   }
-  m = text.match(/\[bench\] mean ([\d.]+) ms\/(step|tick)/); if (m) mean = Number(m[1]);
+  m = text.match(/\[bench\] mean ([\d.]+) ms\/(step|tick|chunk)/); if (m) mean = Number(m[1]);
   m = text.match(/\[bench\] checksum (-?\d+)/); if (m) { checksum = m[1]; done = true; }
   if (/LOAD FAILED/.test(text)) failed = text;
   if (MC && /\[mctick\] DISCONNECTED/.test(text)) failed = failed || text;
@@ -370,8 +384,8 @@ function stopXct () { if (xct?.p && !xct.stopping) { xct.stopping = true; try { 
 let server = null, cmd, env = { ...process.env }, url = null;
 const HS = /^hs\d+$/.test(arm);
 if (HS && MC) {
-  const cpFile = join(ARMS(), "mctick", "cp-jvm.txt");   // wj bench/mctick/build
-  if (!existsSync(cpFile)) { console.error(`no ${cpFile}: run wj bench/mctick/build`); process.exit(1); }
+  const cpFile = join(ARMS(), MCD, "cp-jvm.txt");   // wj bench/mctick/build, wj bench/mcgen/build
+  if (!existsSync(cpFile)) { console.error(`no ${cpFile}: run wj bench/${MCD}/build`); process.exit(1); }
   const javaHome = need(`JAVA_HOME_${arm.slice(2)}`, `the ${arm} arm`);
   const agent = join(ARMS(), "jvmti", "libj2dagent.so");
   const save = join(cfg("WJ_STATE"), "native", opt("stage", "sa262n"), "template", "saves", "New World");
@@ -379,17 +393,18 @@ if (HS && MC) {
     ...(ATTR && SET === "A" ? ["-XX:+UnlockDiagnosticVMOptions", "-XX:+DebugNonSafepoints",
       `-agentpath:${agent}=${join(outdir, "j2dagent.txt")}`] : []),
     `-Dmctick.world=${save}`, `-Dmctick.work=${join(outdir, "work")}`,
-    "-cp", readFileSync(cpFile, "utf8").trim(), "wjbench.mctick.Mctick", ...SCHED.map(String)];
+    ...args.flatMap((x, i) => x === "--jprop" ? [`-D${args[i + 1]}`] : []),
+    "-cp", readFileSync(cpFile, "utf8").trim(), MAIN, ...PROG_ARGS];
 } else if (CLR) {
-  const cpFile = join(ARMS(), "mctick", "cp-jvm.txt");
-  if (!existsSync(cpFile)) { console.error(`no ${cpFile}: run wj bench/mctick/build`); process.exit(1); }
+  const cpFile = join(ARMS(), MCD, "cp-jvm.txt");
+  if (!existsSync(cpFile)) { console.error(`no ${cpFile}: run wj bench/${MCD}/build`); process.exit(1); }
   const envFile = join(ARMS(), CLR), java = join(dirname(envFile), "jre", "bin", "java");
   if (!existsSync(envFile) || !existsSync(java)) { console.error(`no ${envFile} or ${java}: see native/mcnative.sh --ikvm`); process.exit(1); }
   const save = join(cfg("WJ_STATE"), "native", opt("stage", "sa262n"), "template", "saves", "New World");
   const q = (x) => `'${String(x).replace(/'/g, "'\\''")}'`;
   cmd = [...pinPrefix(CPUS), "bash", "-c", `. ${q(envFile)} && exec ${q(java)} -Xmx4g ${q(`-Dmctick.world=${save}`)} `
-    + `${q(`-Dmctick.work=${join(outdir, "work")}`)} -cp ${q(readFileSync(cpFile, "utf8").trim())} wjbench.mctick.Mctick `
-    + SCHED.join(" ")];
+    + `${q(`-Dmctick.work=${join(outdir, "work")}`)} -cp ${q(readFileSync(cpFile, "utf8").trim())} ${MAIN} `
+    + PROG_ARGS.join(" ")];
 } else if (HS) {
   const jar = join(ARMS(), "j2d", "bench.jar");   // wj bench/jbox2d/build (its classes are byte-identical to ikvmcraft's public/bench.jar)
   if (!existsSync(jar)) { console.error(`no ${jar}: run wj bench/jbox2d/build`); process.exit(1); }
@@ -407,10 +422,13 @@ if (HS && MC) {
     // --base: another ikvmcraft dev server, e.g. rvcmp/jdk8's :5022 serving a saved IKVM flavor
     url = `${(opt("base") || serveUrl()).replace(/\/$/, "")}/?bench` + (ATTR ? "&wj.MONO_WASM_JIT_ORIGIN=1&wj.MONO_WASM_JIT_CAPTURE=1" : "")
       + args.flatMap((x, i) => x === "--knob" ? [`&wj.${args[i + 1]}`] : []).join("")   // --knob K=V (ours)
+      + args.flatMap((x, i) => x === "--jprop" ? [`&jprop.${args[i + 1]}`] : []).join("")   // --jprop K=V: a Java system property (ours; -D on the JVM arms)
       + (MC && !args.some((x, i) => x === "--knob" && /^MONO_WASM_JIT_B4_QUIET=/.test(args[i + 1] || "")) ? "&wj.MONO_WASM_JIT_B4_QUIET=0" : "")
-      + (MC ? `&jar=mctick.jar&jprop.mctick.world=${encodeURIComponent("/libsdl/minecraft/saves/New World")}`
+      + (MC ? `&jar=${MCD}.jar&jprop.mctick.world=${encodeURIComponent("/libsdl/minecraft/saves/New World")}`
           + `&jprop.mctick.work=${encodeURIComponent("/tmp/mctick")}&jprop.mctick.noexit=true`
-          + `&jprop.mctick.warmup=${SCHED[0]}&jprop.mctick.batchTicks=${SCHED[1]}&jprop.mctick.batches=${SCHED[2]}`
+          + (GEN ? `&jprop.mcgen.warmup=${SCHED[0]}&jprop.mcgen.chunks=${SCHED[1]}&jprop.mcgen.batches=${SCHED[2]}`
+            : `&jprop.mctick.warmup=${SCHED[0]}&jprop.mctick.batchTicks=${SCHED[1]}&jprop.mctick.batches=${SCHED[2]}`)
+          + (GEN_STATUS ? `&jprop.mcgen.status=${GEN_STATUS}` : "")
         : (opt("schedule") ? `&jprop.bench.warmup=${SCHED[0]}&jprop.bench.batchSteps=${SCHED[1]}&jprop.bench.batches=${SCHED[2]}` : "")
           + (opt("jar") ? `&jar=${encodeURIComponent(opt("jar"))}` : ""));   // --jar FILE: another jar from public/ (ours)
   } else {
@@ -419,7 +437,7 @@ if (HS && MC) {
       { stdio: "ignore" });
     url = CJ ? `http://localhost:${port}/index.html?v=${CJ[2]}&gc=${CJ[1] ? 1 : 0}&loader=${opt("cj-loader", "5.0")}`
         + (opt("schedule") ? `&args=${SCHED.join(",")}` : "")
-      : MC ? `http://localhost:${port}/mctick.html?args=${SCHED.join(",")}`
+      : MC ? `http://localhost:${port}/mctick.html?args=${PROG_ARGS.join(",")}`
       : `http://localhost:${port}/teavm-wasm-fixed.html` + (TEAVM_ARGS.has(arm) && opt("schedule") ? `?args=${SCHED.join(",")}` : "");
     await sleep(800);
   }
@@ -605,9 +623,9 @@ if (XCPROF && xct?.out && existsSync(xct.out) && existsSync(join(outdir, "perf.m
 writeFileSync(join(outdir, "window.json"), JSON.stringify(win, null, 1) + "\n");
 const dumps = existsSync(outdir) ? readdirSync(outdir).filter((f) => /^jit-\d+\.dump$/.test(f)) : [];
 const sz = existsSync(join(outdir, "perf.data")) ? statSync(join(outdir, "perf.data")).size : 0;
-console.log(`${arm} ${SET}: ${ok ? "ok" : "FAILED"} checksum ${checksum} mean ${mean} window ${win.window_ms_per_step?.toFixed(4)} ms/${MC ? "tick" : "step"}`
+console.log(`${arm} ${SET}: ${ok ? "ok" : "FAILED"} checksum ${checksum} mean ${mean} window ${win.window_ms_per_step?.toFixed(4)} ms/${UNIT}`
   + ` (${win.window ? (win.window[1] - win.window[0]).toFixed(2) : "?"} s) perf.data ${(sz / 1e6).toFixed(1)} MB, ${dumps.length} jitdump(s)`
-  + (win.xct?.per ? ` | ${(win.xct.per.instructions / 1e6).toFixed(3)} M ins ${(win.xct.per.cycles / 1e6).toFixed(3)} M cyc /${MC ? "tick" : "step"} IPC ${win.xct.per.ipc?.toFixed(2)}` : win.xct?.error ? ` | xctrace: ${win.xct.error.slice(0, 120)}` : "")
+  + (win.xct?.per ? ` | ${(win.xct.per.instructions / 1e6).toFixed(3)} M ins ${(win.xct.per.cycles / 1e6).toFixed(3)} M cyc /${UNIT} IPC ${win.xct.per.ipc?.toFixed(2)}` : win.xct?.error ? ` | xctrace: ${win.xct.error.slice(0, 120)}` : "")
   + (win.consol ? ` | consol +${win.consol.at_s}s${win.consol.by_deadline ? " (deadline)" : ""} ${win.consol.groups} groups`
     + (win.consol.before_window === false || win.consol.before_demote === false ? " AFTER THE WINDOW OPENED / THE DEMOTION: layout still framing" : "") : "")
   + (failed ? ` FAILED: ${failed}` : ""));
