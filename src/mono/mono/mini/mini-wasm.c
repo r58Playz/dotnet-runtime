@@ -876,6 +876,26 @@ int mono_wasm_jit_cha_novt = 1;
  * taking the fallback callvirt, which prices the fallback apart from the check. Wrong the moment a class overrides; exists to
  * price the guards (findings M84, option 2's ceiling). 0 = guarded. */
 int mono_wasm_jit_cha_trust = 0;
+/* MONO_WASM_JIT_CHA_MISS_MID, a bit mask: a CHA-guarded inline whose word reads set does not go straight to the callvirt.
+ *   1  the miss path loads the receiver's vtable and runs the inlined body when klass->vtable [slot] is still the target
+ *      (R311's method-identity check; class-virtual bases only);
+ *   2  before that, the guarded method's OWN word (under CHA_SHARED the guard read its shard's): still 0, the set shard
+ *      word was another method's flip and the body is right for every receiver, for one constant-address load.
+ * A word only ever goes 0 -> 1 and nothing re-emits, so without either a late override -- or, under CHA_SHARED, a late
+ * override of ANY method in the shard -- sends every receiver of every older guard on that word to the call for good. On
+ * 26.2's world generation ImposterProtoChunk loads ~40 s in, after the hot methods' tier-2 compiles, and flips ten guarded
+ * words (ProtoChunk.getBlockState, ChunkAccess.getSections, ...), which set 7-10 of the 16 shards (findings, "mcgen's CHA
+ * flips"). With MONO_WASM_JIT_STATS the miss path counts the receivers its slot check rescues (`[wasm-jit s3] ...
+ * missmid=<sites> rescued=<calls>`). 0 = the miss takes the callvirt.
+ * Trap: the miss block takes the guard's branch, so it must be wasm_cold (method-to-ir.c), or every CHA guard loses its
+ * unlikely-branch hint -- mctick +5.1% cycles on the N100's core without it (g22).
+ * Default 3, mcgen against 0 (within-binary, one checksum): N100's core -2.8% cycles (396.8 vs 408.2 M a chunk, n=2, g23) and
+ * -6.3% (391.3 vs 417.8, n=2, g22, before the cold mark); Mac P-cores -6.5% (52.77 vs 56.45 ms/chunk, n=2, e44). Level:
+ * mctick on the N100 (46.00 vs 46.05 M cycles a tick, n=4, g23) and the Mac (e44), jbox2d on the Mac (e44). The census
+ * rescued 747 M receivers in one mcgen run with mode 1, wrong=0 (e40). Per-method words (CHA_SHARED=0) and wider shard
+ * arrays rescue more mcgen but cost mctick 6-12% of its L1D load misses on Gracemont (findings g23, g24). */
+int mono_wasm_jit_cha_miss_mid = 3;
+gint32 mono_wasm_jit_cha_rescued;
 
 /* MONO_WASM_JIT_IDHASH, a bit mask (2026-11-17): a virtual call to System.Object::GetHashCode (1) or ::Equals(object) (2)
  * that no profile or receiver class predicts gets System.Object's own method as its guarded-inline target, behind the
@@ -1602,6 +1622,7 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_recv_class, "MONO_WASM_JIT_RECV_CLASS", 0, 31)
 	WJ_T2_KNOB (mono_wasm_jit_cha_novt, "MONO_WASM_JIT_CHA_NOVT", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_cha_trust, "MONO_WASM_JIT_CHA_TRUST", 0, 2)
+	WJ_T2_KNOB (mono_wasm_jit_cha_miss_mid, "MONO_WASM_JIT_CHA_MISS_MID", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_idhash, "MONO_WASM_JIT_IDHASH", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_pred_verify, "MONO_WASM_JIT_PRED_VERIFY", 0, 2)
 	WJ_T2_KNOB (mono_wasm_jit_prof_serial, "MONO_WASM_JIT_PROF_SERIAL", 0, 1)

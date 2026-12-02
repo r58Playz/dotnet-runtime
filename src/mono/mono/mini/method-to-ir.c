@@ -108,7 +108,8 @@ gpointer mono_wasm_jit_prof_ancestor (MonoCompile *cfg, MonoMethod *base);   /* 
  * for a frame whose IL never writes an argument, so a load of the argument anywhere in the frame reads the value the
  * frame was entered with. Nothing here trusts MonoInst.klass: a stack merge types its temporary from the first branch. */
 extern int mono_wasm_jit_recv_class;
-extern int mono_wasm_jit_cha_novt, mono_wasm_jit_cha_trust;
+extern int mono_wasm_jit_cha_novt, mono_wasm_jit_cha_trust, mono_wasm_jit_cha_miss_mid;
+extern gint32 *mono_class_cha_word (MonoMethod *m);   /* class-init.h: a method's own CHA word */
 extern int mono_wasm_jit_idhash;   /* MONO_WASM_JIT_IDHASH (knob comment in mini-wasm.c) */
 extern gboolean mono_wasm_jit_recv_compatible (MonoClass *k, MonoMethod *target);
 
@@ -9559,6 +9560,7 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 		 * site cannot inherit a stale one. */
 		gboolean gi_active = FALSE, gi_late_refused = FALSE;
 		MonoBasicBlock *gi_fallback_bb = NULL, *gi_end_bb = NULL;
+		MonoBasicBlock *gi_cm_miss_bb = NULL;   /* CHA_MISS_MID's miss block, marked cold with the fallback */
 		MonoInst *gi_ret_var = NULL;
 #endif
 
@@ -10810,6 +10812,7 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 
 					NEW_BBLOCK (cfg, gi_fallback_bb);
 					NEW_BBLOCK (cfg, gi_end_bb);
+					gi_cm_miss_bb = NULL;
 					/* Merge the two arms through a LOCAL, not a raw vreg move: the return may be a
 					 * vtype, a long or a float, and a temp store/load handles every one of those the
 					 * same way the rest of this file's diamonds do. */
@@ -10872,8 +10875,29 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						/* plan2x S3: CHA GUARD -- one load of the base's word; the vtable load above stays as the
 						 * null check. */
 						int gi_areg = alloc_preg (cfg), gi_wreg = alloc_ireg (cfg);
+						/* MONO_WASM_JIT_CHA_MISS_MID & 1 (mini-wasm.c): a set word sends the receiver to the method-identity
+						 * check below, not straight to the callvirt. Every CHA target here is a class-virtual base's slot
+						 * occupant (S3 & 1 and & 16: the base itself; RECV_CLASS & 1: the known class's method, in the
+						 * base's slot), so klass->vtable [base slot] == gi_target is exactly "this receiver dispatches to
+						 * the inlined body". */
+						int gi_cm_slot = ((mono_wasm_jit_cha_miss_mid & 1) && mono_wasm_jit_cha_trust == 0) ? mono_wasm_jit_mid_slot (cmethod) : -1;
+						/* CHA_MISS_MID & 2: first the guarded method's OWN word (gi_cha is its shard's under CHA_SHARED): 0
+						 * means no loaded class overrides it, so a set shard word was another method's flip and the body is
+						 * right for every receiver -- one constant-address load instead of the receiver's header chain. The
+						 * guard was taken for gi_st under RECV_CLASS (the one place gi_recv and gi_cha are both set), else
+						 * for cmethod. With per-method words the guard already read that word. */
+						gint32 *gi_cm_own = ((mono_wasm_jit_cha_miss_mid & 2) && mono_wasm_jit_cha_trust == 0)
+							? mono_class_cha_word (gi_recv ? gi_st : cmethod) : NULL;
+						MonoBasicBlock *gi_cm_bb = NULL, *gi_cm_hot = NULL;
+						if (gi_cm_own == gi_cha)
+							gi_cm_own = NULL;
+						if ((gi_cm_slot >= 0 || gi_cm_own) && gi_target) {
+							NEW_BBLOCK (cfg, gi_cm_bb);
+							NEW_BBLOCK (cfg, gi_cm_hot);
+							gi_cm_miss_bb = gi_cm_bb;
+						}
 						if (mono_wasm_jit_cha_trust != 1) {   /* MONO_WASM_JIT_CHA_TRUST: an instrument (mini-wasm.c) */
-						MonoBasicBlock *gi_cha_miss = gi_fallback_bb;
+						MonoBasicBlock *gi_cha_miss = gi_cm_bb ? gi_cm_bb : gi_fallback_bb;
 						if (mono_wasm_jit_cha_trust == 2) {
 							/* 2: the guard stays, its miss traps -- the fallback callvirt leaves the method */
 							MonoBasicBlock *gi_cont;
@@ -10894,6 +10918,52 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ICOMPARE_IMM, -1, gi_wreg, 0);
 						MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_IBNE_UN, gi_cha_miss);
 						}
+						}
+						if (gi_cm_bb) {
+							/* the word read 0: straight to the body; set: gi_cm_bb -- the method's own word (& 2), then the slot
+							 * check (& 1) -- then the body or the callvirt */
+							MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_BR, gi_cm_hot);
+							MONO_START_BB (cfg, gi_cm_bb);
+							if (gi_cm_own) {
+								int cm_oa = alloc_preg (cfg), cm_ow = alloc_ireg (cfg);
+								MONO_EMIT_NEW_PCONST (cfg, cm_oa, gi_cm_own);
+								MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADI4_MEMBASE, cm_ow, cm_oa, 0);
+								MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ICOMPARE_IMM, -1, cm_ow, 0);
+								MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_IBEQ, gi_cm_hot);
+							}
+							if (gi_cm_slot < 0) {
+								MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_BR, gi_fallback_bb);
+							} else {
+							int cm_vt = alloc_preg (cfg), cm_k = alloc_preg (cfg), cm_mv = alloc_preg (cfg), cm_m = alloc_preg (cfg);
+							/* `this` is null-checked above (CHA_NOVT's compare or the faulting vtable load) */
+							MONO_EMIT_NEW_LOAD_MEMBASE (cfg, cm_vt, gi_this->dreg, MONO_STRUCT_OFFSET (MonoObject, vtable));
+							{ int moff = 0;
+#ifdef HOST_BROWSER
+							  extern int mono_wasm_class_record_methods_off (void);
+							  moff = mono_wasm_class_record_methods_off ();   /* CLASS_RECORD & 32, as the R311 guard below */
+#endif
+							  if (moff) {
+								MONO_EMIT_NEW_BIALU_IMM (cfg, OP_PADD_IMM, cm_k, cm_vt, moff);
+								MONO_EMIT_NEW_LOAD_MEMBASE (cfg, cm_mv, cm_k, 0);
+							  } else {
+								extern int mono_wasm_jit_class_vtable_off (void);
+								MONO_EMIT_NEW_LOAD_MEMBASE (cfg, cm_k, cm_vt, MONO_STRUCT_OFFSET (MonoVTable, klass));
+								MONO_EMIT_NEW_LOAD_MEMBASE (cfg, cm_mv, cm_k, mono_wasm_jit_class_vtable_off ());
+							  } }
+							MONO_EMIT_NEW_LOAD_MEMBASE (cfg, cm_m, cm_mv, gi_cm_slot * TARGET_SIZEOF_VOID_P);
+							MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, cm_m, (gssize) gi_target);
+							MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_PBNE_UN, gi_fallback_bb);
+							if (G_UNLIKELY (mono_wasm_jit_stats)) {   /* a receiver the slot check sent to the body */
+								extern gint32 mono_wasm_jit_cha_rescued;
+								int cm_ca = alloc_preg (cfg), cm_cv = alloc_ireg (cfg);
+								MONO_EMIT_NEW_PCONST (cfg, cm_ca, &mono_wasm_jit_cha_rescued);
+								MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADI4_MEMBASE, cm_cv, cm_ca, 0);
+								MONO_EMIT_NEW_BIALU_IMM (cfg, OP_IADD_IMM, cm_cv, cm_cv, 1);
+								MONO_EMIT_NEW_STORE_MEMBASE (cfg, OP_STOREI4_MEMBASE_REG, cm_ca, 0, cm_cv);
+							}
+							}
+							MONO_START_BB (cfg, gi_cm_hot);
+							wj_gi_count (WJC_S3_GI_MISSMID);
 						}
 						if (gi_recv && (mono_wasm_jit_recv_class & 8))
 							WJ_RECV_VERIFY (TRUE);
@@ -11000,6 +11070,11 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						/* plan v3 L8: the fallback is what the guard misses. Marked only here, where the inline landed: a
 						 * late refusal above makes the fallback the only path. */
 						gi_fallback_bb->wasm_cold = 1;
+						/* CHA_MISS_MID: the guard's miss now lands in this block, so it carries the hint the fallback did.
+						 * Without it every CHA guard loses its unlikely-branch hint: mctick +5.1% cycles on the N100's core
+						 * (g22), level with it (g23) */
+						if (gi_cm_miss_bb)
+							gi_cm_miss_bb->wasm_cold = 1;
 						mono_wasm_jit_count (WJC_GI_COLD_MARKED);
 						wj_site_gi_note (cfg, ip, 'I');
 						wj_gi_count (WJC_GI_EMITTED);
@@ -11678,6 +11753,7 @@ call_end:
 				gi_ret_var = NULL;
 				gi_fallback_bb = NULL;
 				gi_end_bb = NULL;
+				gi_cm_miss_bb = NULL;
 			}
 #endif
 

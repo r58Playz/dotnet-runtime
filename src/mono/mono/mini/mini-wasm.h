@@ -1373,6 +1373,7 @@ enum {
 	WJC_S3_ARM_EMITTED,        /* ... a CHA-guarded direct-call arm emitted (the action) */
 	WJC_S3_VERIFY_SITES,       /* ... CHA arms carrying the verify check (S3 & 4) */
 	WJC_S3_GI_STATIC,          /* ... an R329 static GI prediction whose identity guard the CHA word replaced */
+	WJC_S3_GI_MISSMID,         /* ... a CHA-guarded inline whose word miss goes to the miss block (CHA_MISS_MID: own word & 2, slot check & 1) */
 	WJC_S4_SEEN,               /* plan2x S4: loads examined by the applying pass */
 	WJC_S4_REWRITTEN,          /* ... of those, rewritten into a move (the action) */
 	WJC_T2_STRICT_TRY,         /* plan2x S0b: strict tier-2 retries after a T2_MAX_BODY failure (ungated) */
