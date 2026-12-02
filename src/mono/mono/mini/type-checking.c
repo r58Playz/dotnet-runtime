@@ -799,6 +799,8 @@ typedef struct WjCastSite {
 	char *cls, *meth, *target;
 	gint32 il;                 /* IL offset in the compiled method, -1 inside an inlinee */
 	guint8 tier, isinst, why, origin, erased, iface, sealed_, array;
+	guint8 md, md_n, md_p, md_c;   /* a multidef source (wj_cc_md_class): its class + 1 (0: not multidef), and its own
+	                                * definitions: all, those that prove the target, those in cold blocks */
 	guint16 depth;
 	volatile gint32 count;
 } WjCastSite;
@@ -897,6 +899,86 @@ wj_cc_arg_type (MonoCompile *cfg, int i)
 		i--;
 	}
 	return (i >= 0 && i < sig->param_count) ? sig->params [i] : NULL;
+}
+
+/* Census only, sizing a lever not built: a cast whose source has several definitions -- typically a guarded inline's
+ * merge of its inlined arm and its fallback call -- and whether the check could move into the fallback. Per definition:
+ * WJ_MD_ALL it proves the target (its static class, as for STATIC; a null constant; or a multi-definition value all of
+ * whose definitions do), WJ_MD_SINK only definitions in cold blocks (bb->wasm_cold: a guarded inline's fallback) fail
+ * to, here or in a nested merge, WJ_MD_OPEN otherwise. A lower bound: an allocation's class is not seen. */
+enum { WJ_MD_OPEN, WJ_MD_SINK, WJ_MD_ALL };
+static int wj_cc_md_class (MonoCompile *cfg, MonoClass *klass, int v, guint8 *ndef, MonoInst **def, int nv, int depth,
+                           int *nd, int *np, int *nc);
+
+static int
+wj_cc_def_class (MonoCompile *cfg, MonoClass *klass, MonoInst *k, guint8 *ndef, MonoInst **def, int nv, int depth)
+{
+	MonoClass *src = NULL;
+	MonoType *at = NULL;
+	if (k->opcode == OP_MOVE && k->sreg1 >= 0 && k->sreg1 < nv) {
+		int v = wj_cc_root (k->sreg1, ndef, def, nv);
+		if (v < 0 || v >= nv)
+			return WJ_MD_OPEN;
+		if (ndef [v] > 1)
+			return wj_cc_md_class (cfg, klass, v, ndef, def, nv, depth + 1, NULL, NULL, NULL);
+		if (ndef [v] == 0) {
+			int argi = wj_cc_arg_index (cfg, v);
+			at = argi >= 0 ? wj_cc_arg_type (cfg, argi) : NULL;
+			k = NULL;
+		} else {
+			k = def [v];
+		}
+	}
+	if (k && k->opcode == OP_PCONST && !k->inst_p0)
+		return WJ_MD_ALL;   /* null passes either check */
+	if (k && (k->opcode == OP_CASTCLASS || k->opcode == OP_ISINST)) {
+		src = k->klass;
+	} else if (k && MONO_IS_CALL (k)) {
+		MonoMethodSignature *cs = ((MonoCallInst *) k)->signature;
+		if (cs && cs->ret && MONO_TYPE_IS_REFERENCE (cs->ret))
+			src = mono_class_from_mono_type_internal (cs->ret);
+	} else if (k) {
+		MonoClassField *fl = (MonoClassField *) g_hash_table_lookup (wj_cc_erased, k);
+		if (fl && MONO_TYPE_IS_REFERENCE (fl->type))
+			src = mono_class_from_mono_type_internal (fl->type);
+	} else if (at && MONO_TYPE_IS_REFERENCE (at)) {
+		src = mono_class_from_mono_type_internal (at);
+	}
+	return (src && src != mono_defaults.object_class && wj_cc_proves (klass, src)) ? WJ_MD_ALL : WJ_MD_OPEN;
+}
+
+static int
+wj_cc_md_class (MonoCompile *cfg, MonoClass *klass, int v, guint8 *ndef, MonoInst **def, int nv, int depth,
+                int *nd, int *np, int *nc)
+{
+	MonoBasicBlock *bb;
+	MonoInst *k;
+	int res = WJ_MD_ALL, seen = 0;
+	if (depth > 4 || !klass)
+		return WJ_MD_OPEN;
+	for (bb = cfg->bb_entry; bb; bb = bb->next_bb) {
+		MONO_BB_FOR_EACH_INS (bb, k) {
+			int c;
+			if (k->dreg != v || k->opcode == OP_NOP)
+				continue;
+			seen++;
+			c = wj_cc_def_class (cfg, klass, k, ndef, def, nv, depth);
+			if (nd) {
+				if (*nd < 255) (*nd)++;
+				if (c == WJ_MD_ALL && *np < 255) (*np)++;
+				if (bb->wasm_cold && *nc < 255) (*nc)++;
+			}
+			if (c == WJ_MD_ALL)
+				continue;
+			if (bb->wasm_cold || c == WJ_MD_SINK) {
+				if (res == WJ_MD_ALL)
+					res = WJ_MD_SINK;
+				continue;
+			}
+			res = WJ_MD_OPEN;
+		}
+	}
+	return seen ? res : WJ_MD_OPEN;
 }
 
 /* Classify every castclass / isinst of the compile into wj_cc_why; with CENSUS, also a site record (and its counter
@@ -1074,6 +1156,11 @@ wj_cast_census_classify (MonoCompile *cfg, gboolean census)
 			s->erased = at && wj_cc_type_erased (at);
 		} else if (!d) {
 			s->origin = WJ_CO_MULTIDEF;
+			if (census && klass && v >= 0 && v < nv && ndef [v] > 1) {
+				int nd = 0, np = 0, nc = 0;
+				s->md = (guint8) (wj_cc_md_class (cfg, klass, v, ndef, def, nv, 0, &nd, &np, &nc) + 1);
+				s->md_n = (guint8) nd; s->md_p = (guint8) np; s->md_c = (guint8) nc;
+			}
 		} else if (MONO_IS_CALL (d)) {
 			s->origin = WJ_CO_CALL;
 			s->erased = ((MonoCallInst *) d)->signature && wj_cc_type_erased (((MonoCallInst *) d)->signature->ret);
@@ -1145,10 +1232,12 @@ mono_wasm_jit_cast_census_dump (void)
 	static int seq;
 	static const char *whyn [] = { "open", "static", "dominated", "reload", "final" };
 	static const char *orgn [] = { "other", "arg", "call", "load", "cast", "multidef" };
+	static const char *mdn [] = { "-", "open", "sink", "all" };
 	WjCastSite *s;
-	gint64 tot = 0, by [5][2];
+	gint64 tot = 0, by [5][2], md [4];
 	int lines = 0;
 	memset (by, 0, sizeof (by));
+	memset (md, 0, sizeof (md));
 	++seq;
 	for (s = wj_cc_sites; s; s = s->next) {
 		gint32 n = s->count;
@@ -1156,14 +1245,18 @@ mono_wasm_jit_cast_census_dump (void)
 			continue;
 		s->count = 0;
 		tot += n; by [s->why][s->erased ? 1 : 0] += n;
+		if (s->why == WJ_CC_OPEN && s->md < 4)
+			md [s->md] += n;
 		lines++;
-		printf ("WASM_JIT_CAST\t%d\t%d\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s:%s\n", seq, n, whyn [s->why], orgn [s->origin],
-			s->erased, s->isinst, s->iface, s->sealed_, s->array, s->depth, s->tier, s->il, s->target, s->cls, s->meth);
+		/* the last field, md=<class>:<definitions>/<proving>/<cold>, is v4's (multidef sources only) */
+		printf ("WASM_JIT_CAST\t%d\t%d\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s:%s\tmd=%s:%d/%d/%d\n", seq, n, whyn [s->why], orgn [s->origin],
+			s->erased, s->isinst, s->iface, s->sealed_, s->array, s->depth, s->tier, s->il, s->target, s->cls, s->meth,
+			mdn [s->md < 4 ? s->md : 0], s->md_n, s->md_p, s->md_c);
 	}
-	printf ("[wasm-jit cast-census v3] dump %d: %d sites ran, %lld checks; static %lld (erased %lld), dominated %lld (%lld), reload %lld (%lld), final %lld (%lld), open %lld (%lld)\n",
+	printf ("[wasm-jit cast-census v4] dump %d: %d sites ran, %lld checks; static %lld (erased %lld), dominated %lld (%lld), reload %lld (%lld), final %lld (%lld), open %lld (%lld); open multidef: every definition proves %lld, only cold definitions fail %lld, open %lld\n",
 		seq, lines, (long long) tot, (long long) (by [1][0] + by [1][1]), (long long) by [1][1], (long long) (by [2][0] + by [2][1]),
 		(long long) by [2][1], (long long) (by [3][0] + by [3][1]), (long long) by [3][1], (long long) (by [4][0] + by [4][1]), (long long) by [4][1],
-		(long long) (by [0][0] + by [0][1]), (long long) by [0][1]);
+		(long long) (by [0][0] + by [0][1]), (long long) by [0][1], (long long) md [3], (long long) md [2], (long long) md [1]);
 }
 #endif
 
