@@ -1854,8 +1854,11 @@ int mono_wasm_jit_select = 31;
  * mono_wasm_jit_arraycopy first, which copies when both arrays have the same vtable (a vector: same type, so every element
  * is storable) and the bounds hold -- memmove, or the bulk ref copy + card marks -- and returns 0 otherwise, so IKVM's own
  * code throws or store-checks. IKVM's is AOT'd C#: per element a loop check, two frame stores and a card mark (jbox2d's
- * TimSort: 3.5% of the step, M14). 0 = off. */
-int mono_wasm_jit_arraycopy_on = 0;
+ * TimSort: 3.5% of the step, M14). 0 = off. Default 1 since 2026-12-01, promoted with IKVM_STATIC_FINAL_CONST and
+ * S2_HOT_LIMIT=240 as one combination (findings M95: on the N100 proxy jbox2d -1.4% cycles, mctick -1.9%, mcgen level, n=4
+ * / 2 / 2 disjoint; M4 P-cores jbox2d level, mctick -1.7%; game gate and an 8-run mctick fault gate clean; measured
+ * together, not apart -- their single reads did not add). */
+int mono_wasm_jit_arraycopy_on = 1;
 /* MONO_WASM_JIT_ILOFS_DEDUPE: an EH-record method's block skips its IL-offset store when every predecessor has the same
  * offset and region and reaches it by a plain edge, so the record already holds it (60% of getBlockState's executed
  * IL-offset stores repeat, findings note 2026-11-18 evening). Exclusions at the emitter (E: the il_offsets loop); R353
@@ -1936,7 +1939,10 @@ int mono_wasm_jit_max_params = 24;
 int mono_wasm_jit_s2 = 3;   /* b4 census (2026-10-01, server tick, P-cores): -2.2% cycles, -7% calls on top of S0 (R387) */
 int mono_wasm_jit_s2_min = 64;          /* MONO_WASM_JIT_S2_MIN: root entries before its counts are trusted */
 int mono_wasm_jit_s2_hot_pct = 25;      /* MONO_WASM_JIT_S2_HOT_PCT: hot at >= this many calls per 100 root entries */
-int mono_wasm_jit_s2_hot_limit = 200;   /* MONO_WASM_JIT_S2_HOT_LIMIT: IL-byte limit at a hot site */
+/* MONO_WASM_JIT_S2_HOT_LIMIT: IL-byte limit at a hot site. 240 since 2026-12-01 (was 200): jbox2d's MathUtils.sinLUT is 206
+ * IL bytes (findings M90); promoted with ARRAYCOPY and IKVM_STATIC_FINAL_CONST as one combination (MONO_WASM_JIT_ARRAYCOPY
+ * has the numbers). */
+int mono_wasm_jit_s2_hot_limit = 240;
 int mono_wasm_jit_s2_hot_cost = 800;    /* MONO_WASM_JIT_S2_HOT_COST: inline_method's cost cap at a hot site */
 int mono_wasm_jit_s2_budget = 3000;     /* MONO_WASM_JIT_S2_BUDGET: IL bytes per root admitted above the static limit */
 int mono_wasm_jit_s2_cold = 1;          /* MONO_WASM_JIT_S2_COLD: 1 = never inline a site that never executed */
