@@ -4551,8 +4551,10 @@ wj_print_bail_sig (const char *site, MonoMethod *callee, MonoMethodSignature *si
 		return;
 	}
 	if (arg < -1 || arg >= (int) sig->param_count) {
-		printf (" [sig site=%s callee=%s part=arity hasthis=%d params=%d]", site ? site : "?",
-			cn ? cn : "<indirect>", sig->hasthis ? 1 : 0, (int) sig->param_count);
+		{ extern int mono_wasm_jit_max_params;
+		  /* the limit the bail hit: wasm params are this + args + the frame-base argument (MONO_WASM_JIT_MAX_PARAMS) */
+		  printf (" [sig site=%s callee=%s part=arity hasthis=%d params=%d, arity limit %d]", site ? site : "?",
+			cn ? cn : "<indirect>", sig->hasthis ? 1 : 0, (int) sig->param_count, mono_wasm_jit_max_params); }
 		g_free (cn);
 		return;
 	}

@@ -1406,7 +1406,7 @@ mono_wasm_jit_auto_init (void)
 	  if ((v = g_getenv ("MONO_WASM_JIT_VOLATILE_LOAD")) && *v) mono_wasm_jit_volatile_load = atoi (v);
 	  if ((v = g_getenv ("MONO_WASM_JIT_MAX_PARAMS")) && *v) {
 		int n = atoi (v);
-		mono_wasm_jit_max_params = (n >= 16 && n <= WASM_FUNCTYPE_MAX_PARAMS) ? n : 16;
+		if (n >= 16 && n <= WASM_FUNCTYPE_MAX_PARAMS) mono_wasm_jit_max_params = n;   /* out of range: the default stands */
 	  } }
 	{ extern int mono_wasm_jit_f4; const char *f4 = g_getenv ("MONO_WASM_JIT_F4"); if (f4 && *f4) mono_wasm_jit_f4 = atoi (f4); }
 	{ extern int mono_wasm_jit_f9; const char *f9 = g_getenv ("MONO_WASM_JIT_F9"); if (f9 && *f9) mono_wasm_jit_f9 = atoi (f9); }
@@ -1917,9 +1917,15 @@ int mono_wasm_jit_b4_ic = 20;
  * (findings note "plan v3 M1 + call profile v2 implemented"; not split by knob on 262n). */
 int mono_wasm_jit_volatile_load = 1;
 /* MONO_WASM_JIT_MAX_PARAMS: the largest wasm functype a JIT body or call site may use (this, args and the frame-base
- * argument). 16 (default) is the old fixed limit; up to WASM_FUNCTYPE_MAX_PARAMS (24): args spill into the per-thread
- * scratch at 8 bytes a slot below the result slot at 192, and the residual path passes > 16 through many_args. */
-int mono_wasm_jit_max_params = 16;
+ * argument), from 16 (the old fixed limit) up to WASM_FUNCTYPE_MAX_PARAMS (24): args spill into the per-thread scratch at
+ * 8 bytes a slot below the result slot at 192, and the residual path passes > 16 through many_args. A method that calls
+ * or is anything wider bails `call nargs` / `callee nargs+sp` and stays in the interpreter for good -- on 26.2's world
+ * generation CaveWorldCarver.createTunnel (19 params), CanyonWorldCarver.doCarve, the carvers that call them,
+ * NoiseRouter.mapAll (a 15-argument constructor) and a jigsaw lambda factory: 14% of the bench thread through interpreted
+ * frames, 5.7% at 24. Default 24 since 2026-12-01 (findings M94/M95): mcgen -3.4% cycles on the N100 proxy (nyatop,
+ * n=2 vs 4, disjoint), -7.2% on the M4's P-cores (n=2 vs 4, disjoint); jbox2d and mctick level on both; game gate and an
+ * 8-run mctick fault gate clean. */
+int mono_wasm_jit_max_params = 24;
 /* MONO_WASM_JIT_S2 (plan2x S2), a bit mask:
  *   1  tier-1 bodies count their entries and every managed call site, into process-wide records keyed by identities
  *      (mini-wasm-ir.inc, WjS2Rec). One load/add/store per site and per entry, in tier-1 code only;
