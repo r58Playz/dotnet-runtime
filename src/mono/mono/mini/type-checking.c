@@ -1016,6 +1016,18 @@ wj_cast_census_classify (MonoCompile *cfg, gboolean census)
 	}
 	if (!casts->len)
 		goto out;
+	{
+		/* An argument of the compiled method also holds its incoming value, which no instruction defines: one starg must
+		 * not make it single-definition, or wj_cc_root follows the store and a cast of the INCOMING value is proved by
+		 * the stored one's class (STATIC / DOMINATED dropped a check that could fail). */
+		MonoMethodSignature *msig = mono_method_signature_internal (cfg->method);
+		int na = msig->param_count + (msig->hasthis ? 1 : 0);
+		for (i = 0; cfg->args && i < na; ++i) {
+			int a = cfg->args [i] ? cfg->args [i]->dreg : -1;
+			if (a >= 0 && a < nv && ndef [a] > 0 && ndef [a] < 255)
+				ndef [a]++;
+		}
+	}
 	/* dominators over block_num (< num_bblocks before mono_bb_ordering), iterated to a fixed point; capped */
 	words = (nb + 63) / 64;
 	if (nb > 0 && nb <= 4096) {

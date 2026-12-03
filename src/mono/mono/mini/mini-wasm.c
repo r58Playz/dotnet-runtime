@@ -1518,7 +1518,9 @@ mono_wasm_jit_auto_init (void)
 	{ extern int mono_wasm_jit_inline_calls_limit; const char *v = g_getenv ("MONO_WASM_JIT_INLINE_CALLS_LIMIT"); if (v && *v) { int n = atoi (v); if (n > 0 && n <= 1000) mono_wasm_jit_inline_calls_limit = n; } }
 	{ extern int mono_wasm_jit_inline_calls_cost; const char *v = g_getenv ("MONO_WASM_JIT_INLINE_CALLS_COST"); if (v && *v) { int n = atoi (v); if (n > 0 && n <= 100000) mono_wasm_jit_inline_calls_cost = n; } }
 	{ extern int mono_wasm_jit_inline_calls_depth; const char *v = g_getenv ("MONO_WASM_JIT_INLINE_CALLS_DEPTH"); if (v && *v) { int n = atoi (v); if (n > 0 && n <= 32) mono_wasm_jit_inline_calls_depth = n; } }
-#define WJ_T2_KNOB(var, name, lo, hi) { extern int var; const char *v = g_getenv (name); if (v && *v) { int n = atoi (v); if (n >= (lo) && n <= (hi)) var = n; } }
+/* a value outside [lo, hi] keeps the default, and says so: the harness logs `env override` for whatever it set */
+#define WJ_T2_KNOB(var, name, lo, hi) { extern int var; const char *v = g_getenv (name); if (v && *v) { int n = atoi (v); \
+	if (n >= (lo) && n <= (hi)) var = n; else printf ("[wasm-jit knob] %s=%s outside [%d, %d], the default %d kept\n", name, v, (int) (lo), (int) (hi), var); } }
 	WJ_T2_KNOB (mono_wasm_jit_t2, "MONO_WASM_JIT_T2", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_t2_sample_ms, "MONO_WASM_JIT_T2_SAMPLE_MS", 1, 1000)
 	WJ_T2_KNOB (mono_wasm_jit_t2_threshold, "MONO_WASM_JIT_T2_THRESHOLD", 1, 1000000)
