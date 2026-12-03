@@ -1551,6 +1551,10 @@ enum {
 	WJC_T2_BYTES_CAPPED,         /* MONO_WASM_JIT_T2_BYTES_BUDGET: tier-2 promotions refused, the byte budget spent */
 	WJC_CAST_ELIM_STATIC,        /* MONO_WASM_JIT_CAST_ELIM: checks removed (or verified, bit 4) as STATIC, compile time */
 	WJC_CAST_ELIM_DOMINATED,     /* ... as DOMINATED */
+	WJC_CAST_ELIM_MULTI,         /* ... as MULTI (bit 8: every definition of a multi-definition source proves the class) */
+	WJC_CAST_ELIM_SINK,          /* ... as SINK (bit 16, an instrument: only definitions in cold blocks fail to) */
+	WJC_CAST_SINK_MOVED,         /* ... bit 32: SINK checks moved into their cold blocks (the original became a move) */
+	WJC_CAST_SINK_CHECKS,        /* ... the checks bit 32 inserted there (one per failing cold definition) */
 	WJC_INLINE_TRIVIAL_DEPTH,    /* MONO_WASM_JIT_INLINE_TRIVIAL: callees past the depth cap admitted as trivial (stats) */
 	WJC_NEWARR_INLINE_SITES,     /* MONO_WASM_JIT_NEWARR_INLINE: newarr sites given the inline TLAB bump (compile time) */
 	WJC_CLASSREC_DISPLAY_SITES,  /* MONO_WASM_JIT_CLASS_RECORD bit 1: class checks lowered to one display load (compile time) */

@@ -1140,13 +1140,24 @@ int mono_wasm_jit_cast_census = 0;
  * whether or not the census itself is on): 1 = a castclass / isinst whose source's static class proves it (STATIC)
  * becomes a move; 2 = one proven by a dominating castclass of the same single-definition value (DOMINATED) likewise;
  * 4 = verify: those checks stay, preceded by an isinst of the same class whose failure on a non-null value adds to
- * WJC_CAST_ELIM_BAD's run-time word (must read 0). RELOAD and FINAL are census categories only: a racing writer can
- * change a re-read field between two reads, so they are not eliminated. mctick census, 2026-11-20/21: static 7.8-8.7%,
- * dominated 0.6-0.7% of ~950 k checks a tick. M4 (2026-11-22, findings M3): promoted in a bundle with CLASS_RECORD=3, CAST_ELIM=3, NEWARR_INLINE, INLINE_TRIVIAL=16,
- * ATOMIC_I8, INLINE_CAST_DISCOUNT and IKVM's ATOMIC_INLINE / GETCLASS_INLINE / CAST_MEMO, measured together, not
- * apart: mctick 19.59 -> 18.64 M cycles a tick (-4.8%, n=3 a side, both orders, disjoint), jbox2d 1.93 -> 1.83 M
- * cycles a step (n=1). Verify modes on mctick read 0. 0 = off. */
-int mono_wasm_jit_cast_elim = 3;
+ * WJC_CAST_ELIM_BAD's run-time word (must read 0); 8 = a source with several definitions every one of which proves the
+ * class (MULTI: its static class as for STATIC, a null constant, or a multi-definition value that proves in turn; an
+ * argument's incoming value counts, cycles through loops are the greatest fixpoint) likewise; 16 = AN INSTRUMENT, NEVER A
+ * CONFIGURATION: a check whose only failing definitions sit in cold blocks (SINK: a guarded inline's fallback) is dropped
+ * too -- unsound when the fallback returns another class, there to price moving the check into the fallback (with 4 it
+ * is verified instead); 32 = a SINK castclass gets its check right after each failing definition in a cold block, where
+ * nothing observable lies between that definition and the check (type-checking.c wj_md_sink walks the way), and becomes a
+ * move; isinst is never moved. RELOAD and FINAL are census categories only: a racing writer can change a re-read field
+ * between two reads, so they are not eliminated.
+ * Default 43 (1 | 2 | 8 | 32) since 2026-12-03 (findings e49-e61, g26-g28). Under lazy linking mcgen runs 2.5x eager's checks
+ * (IKVM's casts of erased values); per chunk MULTI covers ~0.8 M and the sink ~1.1 M of ~10 M. Against 3, within one binary:
+ * mcgen on the N100's core -3.1% and -1.2% cycles in two batches (n=2 each), on the M4 -3.5% (n=3, overlapping); mctick
+ * -1.7% / +0.1% (N100, n=2 / n=3) and +1.0% (M4, overlapping); jbox2d level on both. MULTI alone is level. Verify modes
+ * (bit 4) read 0 on mcgen, mctick and two 262n game sessions; the game gate and 20 game runs, the fault gate 8 / 8 (one
+ * sgen fault in the 20, at the background rate). M4 (2026-11-22, findings M3): 3 was promoted in a bundle with
+ * CLASS_RECORD=3, NEWARR_INLINE, INLINE_TRIVIAL=16, ATOMIC_I8, INLINE_CAST_DISCOUNT and IKVM's ATOMIC_INLINE /
+ * GETCLASS_INLINE / CAST_MEMO: mctick 19.59 -> 18.64 M cycles a tick (-4.8%, n=3 a side, disjoint). 0 = off. */
+int mono_wasm_jit_cast_elim = 43;
 gint32 mono_wasm_jit_cast_elim_bad;   /* bumped by verify-mode code (bit 4), read by the stats dump */
 const char mono_wasm_jit_cast_note_tag [] = "wj-cast-note";
 
@@ -1613,7 +1624,7 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_nce_flow, "MONO_WASM_JIT_NCE_FLOW", 0, 7)
 	WJ_T2_KNOB (mono_wasm_jit_cast_diag, "MONO_WASM_JIT_CAST_DIAG", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_cast_census, "MONO_WASM_JIT_CAST_CENSUS", 0, 1)
-	WJ_T2_KNOB (mono_wasm_jit_cast_elim, "MONO_WASM_JIT_CAST_ELIM", 0, 7)
+	WJ_T2_KNOB (mono_wasm_jit_cast_elim, "MONO_WASM_JIT_CAST_ELIM", 0, 63)
 	WJ_T2_KNOB (mono_wasm_jit_pin_cold, "MONO_WASM_JIT_PIN_COLD", 0, 7)
 	WJ_T2_KNOB (mono_wasm_jit_hash_inline, "MONO_WASM_JIT_HASH_INLINE", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_select, "MONO_WASM_JIT_SELECT", 0, 127)
