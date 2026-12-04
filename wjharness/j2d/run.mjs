@@ -524,6 +524,7 @@ if (HS || CLR) {
       }
       await sleep(50);
     }
+    if (DUMPS && dumps === 0 && done) dumpQueue.push("end");   // a --jar run prints no batch lines: dump once at its end
     while (dumpQueue.length) {
       const b = dumpQueue.shift();
       const r = await conn.send("Runtime.evaluate", { expression: "globalThis.dumpWasmJit ? (globalThis.dumpWasmJit(), 1) : 0", returnByValue: true }, sid);
