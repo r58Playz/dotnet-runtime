@@ -126,6 +126,18 @@ int mono_wasm_jit_thresh = 500;   /* SHIPPED DEFAULT. Tuned on Minecraft 1.16.1 
  * side, -3.7% cycles, -4.2% instructions, peak VmData -402 MiB, every row non-overlapping (R466); 213 B a site. Its rare
  * stub LinkError (R459) is repaired and counted (`[wasm-jit vslow] repair=`). 0 = every route inline, as before. */
 int mono_wasm_jit_vsite_compact = 1;
+/* MONO_WASM_JIT_VSLOW_F9FILL: a compact site's way-0 miss that the stub answers by method identity
+ * (mono_wasm_jit_vslow_resolve, interp.c) also fills the F9 cache (wj_mcache_put): (receiver vtable, base) -> way 0's f-slot,
+ * so the site's inline F9 probe takes that receiver class next time without entering the stub. Only a resolver publish
+ * filled F9 before, and identity answers 97.7% of the stub's entries: mctick, e81 (M4 P-cores, build56, one run): 1.50 M
+ * entries in a 900-tick window, none of them in the real F9, 89% of them in ROLES' shadow 512-entry cache filled this way.
+ * The entry is what the identity check proved: the receiver's class holds way 0's method in base's vtable slot, and way 0's
+ * f-slot was admitted on this pthread, whose F9 it is. 0 = no fill. `[wasm-jit vslow] ... f9 fills by identity` counts.
+ * Default since 2026-12-04: mctick's stub entries -89% (e82, ROLES, 900-tick window); mctick -4.1% ms/tick on the M4's P-cores
+ * (e82, n=4, one run overlapping) and -2.5% cycles on the N100's core (g40, n=3, one run overlapping; L1D misses -5%, disjoint);
+ * jbox2d level on both (e82 -0.8%, g40 n=2); mcgen level on the N100 (g40, n=2); game smoke 262n / 262u / mcsr ok (e82). */
+int mono_wasm_jit_vslow_f9fill = 1;
+gint32 mono_wasm_jit_vslow_f9fills;
 /* MONO_WASM_JIT_AOT_DENY (plan typed-spindle J3's within-binary arm): methods the runtime treats as having NO AOT body
  * although the image carries one -- mono_interp_jit_call_supported (transform.c) answers FALSE for them, and it is the
  * one predicate the interpreter's code_type, the emitter's inline-AOT and AOT-IC paths and the lazy pool all ask, so a
@@ -1588,6 +1600,7 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_newarr_inline, "MONO_WASM_JIT_NEWARR_INLINE", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_img_dispatch, "MONO_WASM_JIT_IMG_DISPATCH", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_reframe_ms, "MONO_WASM_JIT_REFRAME_MS", 0, 3600000)
+	WJ_T2_KNOB (mono_wasm_jit_vslow_f9fill, "MONO_WASM_JIT_VSLOW_F9FILL", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_b4_once, "MONO_WASM_JIT_B4_ONCE", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_consol, "MONO_WASM_JIT_CONSOL", 0, 100)
 	WJ_T2_KNOB (mono_wasm_jit_consol_windows, "MONO_WASM_JIT_CONSOL_WINDOWS", 1, 100)
@@ -1955,7 +1968,12 @@ int mono_wasm_jit_b4_ic = 20;
 /* MONO_WASM_JIT_VOLATILE_LOAD=1: a SEQ barrier followed (past null checks and constants) by a load mono flagged
  * MONO_INST_VOLATILE -- IKVM's Java volatile read, which it brackets as Thread.MemoryBarrier(); volatile. ldfld -- emits no
  * fence, and the load becomes a seq-cst wasm atomic load (a plain mov on x64). Only 1-, 2- and 4-byte loads at a naturally
- * aligned offset; others keep the fence. 0 = the fence, as before.
+ * aligned offset; others keep the fence. 0 = the fence, as before. 3 = as 1, but the store-reach scan (below) passes a store
+ * mono did not flag volatile and visits each block once, in a budget of 256 blocks against 1's 16 visits
+ * (wj_vol_store_reaches, mini-wasm-ir.inc, has the argument): at 1, LevelChunk.getBlockState's PalettedContainer.data read
+ * keeps its fence behind the plain stores and guard diamonds of its tier-2 inlines, and the instruction after that
+ * `mfence` is the method's hottest on the N100's core (g39: 0.42 M cycles a tick, 0.11 more in tickChunk's copy).
+ * 4 = 3 passing VOLATILE stores too: UNSOUND, the positive control of runs/2026-12-04-vsb (a store-buffer litmus test).
  * The read-side fence is also the StoreLoad fence of any Java volatile store before it that has none of its own, and two
  * kinds do not: (a) IKVM merges a store's trailing barrier into the next barrier of the same straight-line IL
  * (CodeEmitter.RemoveRedundantMemoryBarriers) -- wj_vol_store_reaches keeps every fence a store reaches without an
@@ -1973,10 +1991,16 @@ int mono_wasm_jit_b4_ic = 20;
  * into C#, passes a wrapper or icall mono added, and stops only at a call into Java (R2, wj_vol_store_reaches); and only
  * a Java root converts (R3, wj_vol_java_method). [wasm-jit volatile] conv must equal used, lost must be 0.
  * 262c memwalk gate (2026-11-22, runs/2026-11-22-v3/MW): 10 of 10 runs at 1 stepped (5 of 5 controls). mctick: -1.3 M
- * cycles a tick (n=3, overlapping). Default since then, in the M1 set: 262n Q60 with GI_SHARE=70 + INLINE_COLD_CALL=1 + GI_COLD=1 + VOLATILE_LOAD=1 on the then
+ * cycles a tick (n=3, overlapping). 1 was the default from then, in the M1 set: 262n Q60 with GI_SHARE=70 + INLINE_COLD_CALL=1 + GI_COLD=1 + VOLATILE_LOAD=1 on the then
  * defaults (2026-11-22, n=3 a side, disjoint): server-tick cycles 79.19 -> 73.88 M (-6.7%), instructions -2.8%, calls -9%
- * (findings note "plan v3 M1 + call profile v2 implemented"; not split by knob on 262n). */
-int mono_wasm_jit_volatile_load = 1;
+ * (findings note "plan v3 M1 + call profile v2 implemented"; not split by knob on 262n).
+ * 3 is the default since 2026-12-04. Its positive control is a store-buffer litmus test (runs/2026-12-04-vsb, Main's static
+ * volatiles with a plain store between each thread's volatile store and load, M4): 0 forbidden outcomes in 2 x 2.46 M + 2 x 24.6 M
+ * rounds at 3, 0 at 1, and 75 k / 220 k / 17.0 M at 4. mctick converts 677 barriers against 1's 529, none out of budget (e83).
+ * Gates (e83, as a knob): 262n x2, 262u x2, mcsr, 262c verdict ok, 8 / 8 mctick fault runs; mctick and jbox2d level on the M4.
+ * On the N100's core, over F9FILL (g41 / g41b, cycles, --events E): mcgen -3.9% (n=2 a side, disjoint, equal instructions),
+ * mctick -2.2% (n=4 / 3, overlapping; L1D misses -1.3%), jbox2d level (n=4 / 3 of one tier-2 landing, within 0.1%). */
+int mono_wasm_jit_volatile_load = 3;
 /* MONO_WASM_JIT_MAX_PARAMS: the largest wasm functype a JIT body or call site may use (this, args and the frame-base
  * argument), from 16 (the old fixed limit) up to WASM_FUNCTYPE_MAX_PARAMS (24): args spill into the per-thread scratch at
  * 8 bytes a slot below the result slot at 192, and the residual path passes > 16 through many_args. A method that calls

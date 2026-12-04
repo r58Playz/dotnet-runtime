@@ -2562,10 +2562,24 @@ wj_vol_java_method (MonoMethod *m)
  *     (Volatile.Write) whose StoreLoad is exactly the barrier being scanned from, IKVM having merged the store's
  *     trailing barrier (EmitUnsafeVolatileSetImpl emits one since R1) into it: the fence stays.
  * Conservative: a block with predecessors is followed into each of them, and running out of the budget answers TRUE.
- * Each ending is counted (WJC_VOL_SCAN_*; a multi-predecessor scan counts every path's). */
+ * Each ending is counted (WJC_VOL_SCAN_*; a multi-predecessor scan counts every path's).
+ *
+ * `seen` (MONO_WASM_JIT_VOLATILE_LOAD=3, else NULL): the blocks scanned whole, keyed by pointer (block_num is not below
+ * num_bblocks for every block by emission time: a bitset by number refused 14 scans of vsb's 2026-12-04 run), so each block is scanned at most once (without it a chain of guard diamonds is walked once per path and runs out
+ * of the budget: M6), and a store mono did not flag MONO_INST_VOLATILE is passed over (WJC_VOL_SCAN_PLAIN). That is the
+ * Java memory model's rule: only a volatile store needs a StoreLoad fence before a later volatile load (JSR-133 cookbook:
+ * a normal store followed by a volatile load needs no barrier), and every store with volatile semantics reaches this IR
+ * flagged or as something else this scan stops at -- `volatile.` stfld / stsfld / stind keep the prefix in the store's
+ * flags (method-to-ir.c `store->flags |= ins_flag`, memory-access.c mini_emit_memory_store), cprop's _IMM rewrite is in
+ * place, and Volatile.Write and Interlocked are seq-cst wasm atomics or calls. Two stores lose the prefix and are
+ * stopped at regardless: a float Volatile.Write (OP_ATOMIC_STORE_R4 / R8, lowered as a plain store) and a static of a
+ * COLLECTIBLE class (stsfld's mini_emit_memory_store (..., 0)): IKVM defines Java classes in Run assemblies, never
+ * collectible, and its RunAndCollect module holds dynamic methods, which have no statics. OP_MEMCPY / OP_MEMSET stop it
+ * too. */
 static gboolean
-wj_vol_store_reaches (MonoBasicBlock *bb, MonoInst *from, int *budget)
+wj_vol_store_reaches (MonoBasicBlock *bb, MonoInst *from, int *budget, GHashTable *seen)
 {
+	extern int mono_wasm_jit_volatile_load;
 	MonoInst *n;
 	int i;
 	if (--*budget < 0) {
@@ -2597,17 +2611,30 @@ wj_vol_store_reaches (MonoBasicBlock *bb, MonoInst *from, int *budget)
 		case OP_ATOMIC_ADD_I4: case OP_ATOMIC_ADD_I8:
 			wj_count (WJC_VOL_SCAN_FENCE);
 			return FALSE;   /* a seq-cst read-modify-write: a locked instruction on x64 */
-		case OP_STORE_MEMINDEX: case OP_STOREI1_MEMINDEX: case OP_STOREI2_MEMINDEX: case OP_STOREI4_MEMINDEX:
-		case OP_STOREI8_MEMINDEX: case OP_STORER4_MEMINDEX: case OP_STORER8_MEMINDEX:
-		case OP_MEMCPY: case OP_MEMSET:
-			wj_count (WJC_VOL_SCAN_STORE);
-			return TRUE;
-		default:
-			if (MONO_IS_STORE_MEMBASE (n)) {
+		case OP_ATOMIC_STORE_R4: case OP_ATOMIC_STORE_R8:
+			if (seen) {   /* a plain store underneath (no float atomics in wasm): never passed */
 				wj_count (WJC_VOL_SCAN_STORE);
 				return TRUE;
 			}
 			break;
+		case OP_MEMCPY: case OP_MEMSET:
+			wj_count (WJC_VOL_SCAN_STORE);
+			return TRUE;
+		case OP_STORE_MEMINDEX: case OP_STOREI1_MEMINDEX: case OP_STOREI2_MEMINDEX: case OP_STOREI4_MEMINDEX:
+		case OP_STOREI8_MEMINDEX: case OP_STORER4_MEMINDEX: case OP_STORER8_MEMINDEX:
+			goto store;
+		default:
+			if (MONO_IS_STORE_MEMBASE (n))
+				goto store;
+			break;
+		store:
+			/* 4 is the positive control's UNSOUND instrument (runs/2026-12-04-vsb): it passes volatile stores too */
+			if (seen && (!(n->flags & MONO_INST_VOLATILE) || mono_wasm_jit_volatile_load == 4)) {
+				wj_count (WJC_VOL_SCAN_PLAIN);
+				break;
+			}
+			wj_count (WJC_VOL_SCAN_STORE);
+			return TRUE;
 		}
 	}
 	if (bb->in_count == 0) {
@@ -2616,18 +2643,36 @@ wj_vol_store_reaches (MonoBasicBlock *bb, MonoInst *from, int *budget)
 	}
 	for (i = 0; i < bb->in_count; ++i) {
 		MonoBasicBlock *p = bb->in_bb [i];
-		if (p == bb || wj_vol_store_reaches (p, p->last_ins, budget))
+		if (seen) {
+			/* The scan's own block is not marked when it starts (only the part before the barrier was read): reached
+			 * again through a back edge, it is scanned whole, its tail after the barrier included. */
+			if (g_hash_table_contains (seen, p))
+				continue;
+			g_hash_table_add (seen, p);
+			if (wj_vol_store_reaches (p, p->last_ins, budget, seen))
+				return TRUE;
+		} else if (p == bb || wj_vol_store_reaches (p, p->last_ins, budget, NULL))
 			return TRUE;
 	}
 	return FALSE;
 }
 
 static MonoInst *
-wj_volatile_load_after (MonoBasicBlock *bb, MonoInst *bar)
+wj_volatile_load_after (MonoCompile *cfg, MonoBasicBlock *bb, MonoInst *bar)
 {
+	extern int mono_wasm_jit_volatile_load;
 	MonoInst *n;
 	int budget = 16;
-	if (wj_vol_store_reaches (bb, bar->prev, &budget))
+	gboolean reaches;
+	GHashTable *seen = NULL;
+	if (mono_wasm_jit_volatile_load >= 3) {   /* each block once, so a budget of blocks */
+		budget = 256;
+		seen = g_hash_table_new (NULL, NULL);
+	}
+	reaches = wj_vol_store_reaches (bb, bar->prev, &budget, seen);
+	if (seen)
+		g_hash_table_destroy (seen);
+	if (reaches)
 		return NULL;
 	for (n = bar->next; n; n = n->next) {
 		switch (n->opcode) {

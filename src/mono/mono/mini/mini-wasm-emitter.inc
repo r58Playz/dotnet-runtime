@@ -6640,7 +6640,7 @@ co_ranges_done:
 					/* only in Java IKVM compiled (plan v3 L2 R3): other .NET code may put a release-only store, a call
 					 * into Java and its own Thread.MemoryBarrier () in front of a volatile read */
 					if (mono_wasm_jit_volatile_load && wj_vol_java_method (cfg->method) &&
-					    (wj_vol_atomic = wj_volatile_load_after (bb, ins))) {
+					    (wj_vol_atomic = wj_volatile_load_after (cfg, bb, ins))) {
 						wj_vol_conv_here++;   /* WJC_VOL_ATOMIC_CONV at done: (ungated: _CONV == _USED is the soundness check) */
 						if (G_UNLIKELY (mono_wasm_jit_roles_on)) mono_atomic_inc_i64 (&wj_lev_static [WJL_VOLATILE_ATOMIC]);
 					} else {

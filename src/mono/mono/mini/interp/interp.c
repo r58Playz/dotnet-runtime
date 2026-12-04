@@ -10148,7 +10148,13 @@ mono_wasm_jit_vslow_resolve (MonoObject *this_obj, gpointer desc, guint8 *scratc
 		f0 = (guint32) (e [0].key_fslot >> 32);
 		if (d->mid_slot >= 0 && mono_wasm_jit_ic_mid && f0 && e [0].target &&
 		    m_class_get_vtable (vt->klass) [d->mid_slot] == e [0].target) {
+			extern int mono_wasm_jit_vslow_f9fill;
+			extern gint32 mono_wasm_jit_vslow_f9fills;
 			if (G_UNLIKELY (mono_wasm_jit_roles_on)) { wj_role_bump (WJR_VS_MID); wj_role_sh_fill (vt, d->base); }
+			if (mono_wasm_jit_vslow_f9fill) {   /* MONO_WASM_JIT_VSLOW_F9FILL (mini-wasm.c) */
+				wj_mcache_put (vt, d->base, (gint32) f0);
+				mono_wasm_jit_vslow_f9fills++;
+			}
 			return (int) f0;
 		}
 	}
