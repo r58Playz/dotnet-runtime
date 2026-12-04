@@ -14166,6 +14166,14 @@ field_access_end:
 				addr = mini_emit_ldelema_1_ins (cfg, klass, sp [0], sp [1], TRUE, FALSE);
 				EMIT_NEW_LOAD_MEMBASE_TYPE (cfg, ins, m_class_get_byval_arg (klass), addr->dreg, 0);
 			}
+#ifdef HOST_BROWSER
+			{ extern int mono_wasm_jit_cast_census, mono_wasm_jit_cast_elim;
+			  extern void mono_wasm_jit_cast_census_note_elem (MonoCompile *cfg, MonoInst *load, MonoInst *arr);
+			  /* CAST_ELIM bit 64: the element's class is its array's element class (type-checking.c) */
+			  if (G_UNLIKELY (mono_wasm_jit_cast_census || mono_wasm_jit_cast_elim) && COMPILE_WASM (cfg) && ins->type == STACK_OBJ &&
+			      !mini_is_gsharedvt_variable_klass (klass))
+				mono_wasm_jit_cast_census_note_elem (cfg, ins, sp [0]); }
+#endif
 			*sp++ = ins;
 			break;
 		}

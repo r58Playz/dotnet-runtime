@@ -513,6 +513,13 @@ emit_unsafe_intrinsics (MonoCompile *cfg, MonoMethod *cmethod, MonoMethodSignatu
 			EMIT_NEW_UNALU (cfg, ins, OP_MOVE, dreg, args [0]->dreg);
 			ins->type = STACK_OBJ;
 			ins->klass = mono_class_from_mono_type_internal (ctx->method_inst->type_argv [0]);
+#ifdef HOST_BROWSER
+			{ extern int mono_wasm_jit_cast_census, mono_wasm_jit_cast_elim;
+			  extern void mono_wasm_jit_cast_census_note_as (MonoCompile *cfg, MonoInst *mov, MonoClass *k);
+			  /* CAST_ELIM bit 64: IKVM_LAZY_VERIFY_STORES's read of an erased field is a T (type-checking.c) */
+			  if (G_UNLIKELY (mono_wasm_jit_cast_census || mono_wasm_jit_cast_elim) && COMPILE_WASM (cfg) && MONO_TYPE_IS_REFERENCE (t))
+				mono_wasm_jit_cast_census_note_as (cfg, ins, ins->klass); }
+#endif
 			return ins;
 		}
 	} else if (!strcmp (cmethod->name, "AsPointer")) {

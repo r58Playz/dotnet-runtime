@@ -4906,6 +4906,13 @@ wj_word_alloc (void)
 	}
 	return &wj_word_chunks [ck][i % WJ_WORD_CHUNK];
 }
+/* type-checking.c (MONO_WASM_JIT_CAST_IC): a site's cache word, from the same process-wide arena */
+gint32 *mono_wasm_jit_word_alloc (void);
+gint32 *
+mono_wasm_jit_word_alloc (void)
+{
+	return wj_word_alloc ();
+}
 
 /* Max distinct call_indirect callee functypes per JITted method (T0/T1 are the 2 base types; these are
  * the extras). Raised 32->128: big hot methods (class_1309:method_6091 LivingEntity, class_922:method_4054

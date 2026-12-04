@@ -1147,9 +1147,23 @@ int mono_wasm_jit_cast_census = 0;
  * too -- unsound when the fallback returns another class, there to price moving the check into the fallback (with 4 it
  * is verified instead); 32 = a SINK castclass gets its check right after each failing definition in a cold block, where
  * nothing observable lies between that definition and the check (type-checking.c wj_md_sink walks the way), and becomes a
- * move; isinst is never moved. RELOAD and FINAL are census categories only: a racing writer can change a re-read field
- * between two reads, so they are not eliminated.
- * Default 43 (1 | 2 | 8 | 32) since 2026-12-03 (findings e49-e61, g26-g28). Under lazy linking mcgen runs 2.5x eager's checks
+ * move; isinst is never moved; 64 = the classes above also come from an array element (its array's element class: array
+ * stores are checked) and from an Unsafe.As<T> in Java code IKVM compiled (IKVM_LAZY_VERIFY_STORES's read of an erased
+ * field, whose stores were checked against T), where the walk passed through to the field's erased type before; 128 = a
+ * multi-definition source whose definitions that do not prove the class (an argument's incoming value included) cannot
+ * reach the cast (a forward walk that stops at every definition; methods with clauses refused) counts as MULTI: IKVM's
+ * generation 2 casts an erased parameter at entry, stores it back, and casts it again at each use. RELOAD
+ * and FINAL are census categories only: a racing writer can change a re-read field between two reads, so they are not
+ * eliminated.
+ * Default 235 (1 | 2 | 8 | 32 | 64 | 128) since 2026-12-04 (findings e68-e76, g34, g36): against 43, within one binary, as
+ * the bundle with CAST_IC=3 below, jbox2d on the N100's core -1.9% cycles (R440, n=4 a side, disjoint: 2.614 -> 2.565 M a
+ * step; 70 k -> 38 k type checks a step, the DynamicTree casts of array elements, VERIFY_STORES reads and an erased
+ * parameter re-cast at each use), mcgen level (bits) and -1.8% with CAST_IC, mctick level (bits; its remaining checks are
+ * generic-erasure casts Java requires) and -1.6% with CAST_IC; on the M4 jbox2d -1.7% (n=4, disjoint), mctick -2.0%
+ * (n=2). Verify (bit 4) read 0 on all three benches; the game gate, 262u x6 and the fault gate 8 / 8 clean. Bit 128's
+ * walks are bounded per compile: unbounded, a 5,049-block client method (LayerDefinitions.createRoots) classified for
+ * over 20 s inside a GC-unsafe compile and timed out a stop-the-world at 262u boot (e72-e76).
+ * 43 (1 | 2 | 8 | 32) from 2026-12-03 (findings e49-e61, g26-g28). Under lazy linking mcgen runs 2.5x eager's checks
  * (IKVM's casts of erased values); per chunk MULTI covers ~0.8 M and the sink ~1.1 M of ~10 M. Against 3, within one binary:
  * mcgen on the N100's core -3.1% and -1.2% cycles in two batches (n=2 each), on the M4 -3.5% (n=3, overlapping); mctick
  * -1.7% / +0.1% (N100, n=2 / n=3) and +1.0% (M4, overlapping); jbox2d level on both. MULTI alone is level. Verify modes
@@ -1157,7 +1171,16 @@ int mono_wasm_jit_cast_census = 0;
  * sgen fault in the 20, at the background rate). M4 (2026-11-22, findings M3): 3 was promoted in a bundle with
  * CLASS_RECORD=3, NEWARR_INLINE, INLINE_TRIVIAL=16, ATOMIC_I8, INLINE_CAST_DISCOUNT and IKVM's ATOMIC_INLINE /
  * GETCLASS_INLINE / CAST_MEMO: mctick 19.59 -> 18.64 M cycles a tick (-4.8%, n=3 a side, disjoint). 0 = off. */
-int mono_wasm_jit_cast_elim = 43;
+int mono_wasm_jit_cast_elim = 235;
+/* MONO_WASM_JIT_CAST_IC (type-checking.c wj_cast_ic_probe): a tier-2 check against an INTERFACE first compares the object's
+ * vtable with a per-site word holding the last vtable that passed, and on a match skips mono's test (the vtable's
+ * max_interface_id, its interface bitmap pointer, a byte of the bitmap: three dependent loads into per-class metadata);
+ * a miss runs that test and stores the vtable after a pass. 1 = castclass, 2 = isinst. jbox2d's TimSort casts every
+ * compared element to Comparable (System.IComparable), 12.8 k a step (findings e68). Default 3 since 2026-12-04: mctick on
+ * the N100's core -1.6% cycles and -6% L1D misses (n=2 a side, both runs below both: the interface checks' metadata loads
+ * missed there), jbox2d level, mcgen -1.8% with CAST_ELIM 235 (findings g34, g36); positive control runs/2026-12-03-cic
+ * (a non-implementing class after the word holds an implementing one: ClassCastException / false, as HotSpot). 0 = off. */
+int mono_wasm_jit_cast_ic = 3;
 gint32 mono_wasm_jit_cast_elim_bad;   /* bumped by verify-mode code (bit 4), read by the stats dump */
 const char mono_wasm_jit_cast_note_tag [] = "wj-cast-note";
 
@@ -1624,7 +1647,8 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_nce_flow, "MONO_WASM_JIT_NCE_FLOW", 0, 7)
 	WJ_T2_KNOB (mono_wasm_jit_cast_diag, "MONO_WASM_JIT_CAST_DIAG", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_cast_census, "MONO_WASM_JIT_CAST_CENSUS", 0, 1)
-	WJ_T2_KNOB (mono_wasm_jit_cast_elim, "MONO_WASM_JIT_CAST_ELIM", 0, 63)
+	WJ_T2_KNOB (mono_wasm_jit_cast_elim, "MONO_WASM_JIT_CAST_ELIM", 0, 255)
+	WJ_T2_KNOB (mono_wasm_jit_cast_ic, "MONO_WASM_JIT_CAST_IC", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_pin_cold, "MONO_WASM_JIT_PIN_COLD", 0, 7)
 	WJ_T2_KNOB (mono_wasm_jit_hash_inline, "MONO_WASM_JIT_HASH_INLINE", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_select, "MONO_WASM_JIT_SELECT", 0, 127)

@@ -637,6 +637,15 @@ mono_wasm_jit_dump_stats (void)
 			mono_wasm_jit_cast_elim, WJC_(WJC_CAST_ELIM_STATIC), WJC_(WJC_CAST_ELIM_DOMINATED), WJC_(WJC_CAST_ELIM_MULTI),
 			WJC_(WJC_CAST_ELIM_SINK), WJC_(WJC_CAST_SINK_MOVED), WJC_(WJC_CAST_SINK_CHECKS), (int) mono_wasm_jit_cast_elim_bad,
 			mono_wasm_jit_inline_trivial, WJC_(WJC_INLINE_TRIVIAL_DEPTH), mono_wasm_jit_newarr_inline, WJC_(WJC_NEWARR_INLINE_SITES));
+		{ extern gint32 mono_wasm_jit_cast_elem_noted, mono_wasm_jit_cast_as_noted, mono_wasm_jit_cast_elem_used, mono_wasm_jit_cast_as_used;
+		  extern gint32 mono_wasm_jit_cast_reach_proved, mono_wasm_jit_cast_ic_sites, mono_wasm_jit_cast_movechk_proved;
+		  extern gint32 mono_wasm_jit_cast_reach_budget_out;
+		  extern int mono_wasm_jit_cast_ic;
+		  printf ("[wasm-jit cast-elim] bit 64 elem_as: element loads noted %d used %d, Unsafe.As noted %d used %d | bit 128 reach: proved %d, dominated moves %d, reach budget out %d | cast_ic=%d interface sites=%d\n",
+			(int) mono_wasm_jit_cast_elem_noted, (int) mono_wasm_jit_cast_elem_used, (int) mono_wasm_jit_cast_as_noted,
+			(int) mono_wasm_jit_cast_as_used, (int) mono_wasm_jit_cast_reach_proved, (int) mono_wasm_jit_cast_movechk_proved,
+			(int) mono_wasm_jit_cast_reach_budget_out,
+			mono_wasm_jit_cast_ic, (int) mono_wasm_jit_cast_ic_sites); }
 		{ extern gint32 mono_wasm_jit_cast_sink_refused [11]; int r;
 		  printf ("[wasm-jit cast-sink] refused by reason (type-checking.c wj_md_sink, path walk):");
 		  for (r = 0; r < 11; ++r) printf (" %d", (int) mono_wasm_jit_cast_sink_refused [r]);

@@ -11,6 +11,7 @@
 #include "ir-emit.h"
 #include <mono/metadata/abi-details.h>
 #include <mono/metadata/class-abi-details.h>
+#include <mono/utils/mono-time.h>
 
 
 #define is_complex_isinst(klass) (mono_class_is_interface (klass) || m_class_get_rank (klass) || mono_class_is_nullable (klass) || mono_class_is_sealed (klass) || m_class_get_byval_arg (klass)->type == MONO_TYPE_VAR || m_class_get_byval_arg (klass)->type == MONO_TYPE_MVAR)
@@ -190,6 +191,43 @@ wj_array_exact_vtable (MonoCompile *cfg, MonoClass *klass)
 	if (vt)
 		mono_wasm_jit_counters [WJC_CLASSREC_ARRAY_SITES]++;
 	return vt;
+}
+#endif
+
+#ifdef HOST_BROWSER
+/* MONO_WASM_JIT_CAST_IC (mini-wasm.c has the knob): a tier-2 interface check's cache word, or NULL. BIT is the check's kind
+ * (1 castclass, 2 isinst). */
+extern int mono_wasm_jit_cast_ic;
+extern gint32 *mono_wasm_jit_word_alloc (void);
+gint32 mono_wasm_jit_cast_ic_sites;   /* `[wasm-jit cast-elim] ... cast_ic sites=` */
+static gint32 *
+wj_cast_ic_word (MonoCompile *cfg, int bit)
+{
+	gint32 *w;
+	if (!COMPILE_WASM (cfg) || cfg->compile_aot || !(mono_wasm_jit_cast_ic & bit) || cfg->wasm_jit_tier < 2)
+		return NULL;
+	if ((w = mono_wasm_jit_word_alloc ()))
+		mono_atomic_inc_i32 (&mono_wasm_jit_cast_ic_sites);
+	return w;
+}
+
+/* compare the object's vtable (VTABLE_REG) with the site's word W, the last vtable that passed: equal goes to HIT; else
+ * the new current block, cold, runs the full check. WA gets the word's address for the store after a pass. A word only
+ * ever holds a vtable that passed this check, and a vtable's answer never changes, so a racing reader is sound. */
+static void
+wj_cast_ic_probe (MonoCompile *cfg, gint32 *w, int vtable_reg, MonoBasicBlock *hit, int *wa)
+{
+	MonoBasicBlock *miss_bb;
+	int cw = alloc_preg (cfg);
+	*wa = alloc_preg (cfg);
+	NEW_BBLOCK (cfg, miss_bb);
+	MONO_EMIT_NEW_PCONST (cfg, *wa, w);
+	MONO_EMIT_NEW_LOAD_MEMBASE (cfg, cw, *wa, 0);
+	MONO_EMIT_NEW_BIALU (cfg, OP_COMPARE, -1, vtable_reg, cw);
+	MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_PBNE_UN, miss_bb);
+	MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_BR, hit);
+	MONO_START_BB (cfg, miss_bb);
+	miss_bb->wasm_cold = 1;   /* the probe's branch carries the unlikely hint, as a guarded inline's fallback does */
 }
 #endif
 
@@ -514,6 +552,15 @@ handle_castclass (MonoCompile *cfg, MonoClass *klass, MonoInst *src, int context
 			//Check if it's a rank zero array and emit fallback casting
 			emit_special_array_iface_check (cfg, src, klass, tmp_reg, NULL, is_null_bb, context_used);
 		} else {
+#ifdef HOST_BROWSER
+			gint32 *icw = context_used ? NULL : wj_cast_ic_word (cfg, 1);
+			if (icw) {
+				int wa;
+				wj_cast_ic_probe (cfg, icw, tmp_reg, is_null_bb, &wa);
+				mini_emit_iface_cast (cfg, tmp_reg, klass, NULL, NULL);   /* throws on a failure */
+				MONO_EMIT_NEW_STORE_MEMBASE (cfg, OP_STORE_MEMBASE_REG, wa, 0, tmp_reg);
+			} else
+#endif
 			mini_emit_iface_cast (cfg, tmp_reg, klass, NULL, NULL);
 			MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_BR, is_null_bb);
 		}
@@ -606,6 +653,20 @@ handle_isinst (MonoCompile *cfg, MonoClass *klass, MonoInst *src, int context_us
 
 		NEW_BBLOCK (cfg, interface_fail_bb);
 
+#ifdef HOST_BROWSER
+		gint32 *icw = context_used ? NULL : wj_cast_ic_word (cfg, 2);
+		if (icw) {
+			MonoBasicBlock *pass_bb;
+			int wa;
+			NEW_BBLOCK (cfg, pass_bb);
+			wj_cast_ic_probe (cfg, icw, vtable_reg, is_null_bb, &wa);
+			mini_emit_iface_cast (cfg, vtable_reg, klass, interface_fail_bb, pass_bb);
+			MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_BR, interface_fail_bb);
+			MONO_START_BB (cfg, pass_bb);
+			MONO_EMIT_NEW_STORE_MEMBASE (cfg, OP_STORE_MEMBASE_REG, wa, 0, vtable_reg);
+			MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_BR, is_null_bb);
+		} else
+#endif
 		mini_emit_iface_cast (cfg, vtable_reg, klass, interface_fail_bb, is_null_bb);
 		MONO_START_BB (cfg, interface_fail_bb);
 
@@ -803,6 +864,7 @@ typedef struct WjCastSite {
 	                                * definitions: all, those that prove the target, those in cold blocks */
 	guint8 sink_why, sink_cat;     /* a SINK check bit 32 left: wj_md_sink's reason + 1, and the blocking instruction's kind */
 	guint16 sink_op;               /* ... and its opcode */
+	gint16 md_fail;                /* an open multidef: its first failing definition's opcode, -2 the incoming argument, -1 none */
 	guint16 depth;
 	volatile gint32 count;
 } WjCastSite;
@@ -812,6 +874,11 @@ static __thread MonoMethod *wj_cc_method;
 static __thread GHashTable *wj_cc_erased;   /* MonoInst * pushed by an ldfld / ldsfld -> its MonoClassField, this compile */
 static __thread GHashTable *wj_cc_site;     /* OP_CASTCLASS / OP_ISINST -> WjCastSite, this compile */
 static __thread GHashTable *wj_cc_why;      /* OP_CASTCLASS / OP_ISINST -> its category + 1, this compile (census or L0) */
+static __thread GHashTable *wj_cc_elem;     /* bit 64: an ldelem's load of a reference -> its array's vreg + 1, this compile */
+static __thread GHashTable *wj_cc_as;       /* bit 64: an Unsafe.As<T> move in Java code IKVM compiled -> T, this compile */
+/* bit 64's liveness (`[wasm-jit cast-elim] ... elem_as`): element loads and Unsafe.As moves recorded, and the times
+ * wj_md_def_class gave a class from each (a lookup, not a removed check: the static / multi / sunk counts are those) */
+gint32 mono_wasm_jit_cast_elem_noted, mono_wasm_jit_cast_as_noted, mono_wasm_jit_cast_elem_used, mono_wasm_jit_cast_as_used;
 extern int mono_wasm_jit_cast_elim;
 extern gint32 mono_wasm_jit_cast_elim_bad;
 
@@ -841,6 +908,8 @@ wj_cc_reset (MonoCompile *cfg)
 	if (wj_cc_erased) g_hash_table_remove_all (wj_cc_erased); else wj_cc_erased = g_hash_table_new (NULL, NULL);
 	if (wj_cc_site) g_hash_table_remove_all (wj_cc_site); else wj_cc_site = g_hash_table_new (NULL, NULL);
 	if (wj_cc_why) g_hash_table_remove_all (wj_cc_why); else wj_cc_why = g_hash_table_new (NULL, NULL);
+	if (wj_cc_elem) g_hash_table_remove_all (wj_cc_elem); else wj_cc_elem = g_hash_table_new (NULL, NULL);
+	if (wj_cc_as) g_hash_table_remove_all (wj_cc_as); else wj_cc_as = g_hash_table_new (NULL, NULL);
 }
 
 /* method-to-ir.c, field_access_end: VAL is what an ldfld / ldsfld of a field of type FTYPE pushed. MonoInst.klass is
@@ -854,6 +923,48 @@ mono_wasm_jit_cast_census_note_field (MonoCompile *cfg, MonoInst *val, MonoClass
 		return;
 	wj_cc_reset (cfg);
 	g_hash_table_insert (wj_cc_erased, val, field);
+}
+
+/* method-to-ir.c, an ldelem of a reference: LOAD is the element's load, ARR the array on the IL stack. CAST_ELIM bit 64
+ * gives the element its array's element class: every store into an array is checked (stelem.ref, Java's aastore), and a
+ * value whose static class is T[] holds a T[] or an S[] with S below T, so its element is null or a T. */
+void mono_wasm_jit_cast_census_note_elem (MonoCompile *cfg, MonoInst *load, MonoInst *arr);
+void
+mono_wasm_jit_cast_census_note_elem (MonoCompile *cfg, MonoInst *load, MonoInst *arr)
+{
+	if (!load || !arr || arr->dreg < 0)
+		return;
+	wj_cc_reset (cfg);
+	g_hash_table_insert (wj_cc_elem, load, GINT_TO_POINTER (arr->dreg + 1));
+	mono_atomic_inc_i32 (&mono_wasm_jit_cast_elem_noted);
+}
+
+/* intrinsics.c, Unsafe.As<T>(object): MOV is the move mono emits for it. Recorded only in Java code IKVM compiled (a
+ * dynamic image, IKVM.Java, ikvmc_*; cfg->current_method, so an inlinee is judged by its own image), where IKVM emits it
+ * for one thing: IKVM_LAZY_VERIFY_STORES's read of an erased field, every store into which was proved or checked against
+ * T (IKVM's compiler.cs EmitRetypedFieldCast), so the read is null or a T. CAST_ELIM bit 64 takes T as the move's class
+ * where the walk would otherwise pass through it to the field's erased type, `object`. */
+void mono_wasm_jit_cast_census_note_as (MonoCompile *cfg, MonoInst *mov, MonoClass *k);
+void
+mono_wasm_jit_cast_census_note_as (MonoCompile *cfg, MonoInst *mov, MonoClass *k)
+{
+	MonoMethod *m = cfg->current_method;
+	MonoImage *img = (m && m->klass) ? m_class_get_image (m->klass) : NULL;
+	const char *an;
+	if (!mov || !k || !img)
+		return;
+	an = img->assembly_name;
+	if (!image_is_dynamic (img) && !(an && (!strcmp (an, "IKVM.Java") || !strncmp (an, "ikvmc_", 6))))
+		return;
+	wj_cc_reset (cfg);
+	g_hash_table_insert (wj_cc_as, mov, k);
+	mono_atomic_inc_i32 (&mono_wasm_jit_cast_as_noted);
+}
+
+static MonoClass *
+wj_cc_as_class (MonoInst *ins)
+{
+	return ((mono_wasm_jit_cast_elim & 64) && wj_cc_as && ins) ? (MonoClass *) g_hash_table_lookup (wj_cc_as, ins) : NULL;
 }
 
 typedef struct { MonoInst *ins; MonoBasicBlock *bb; int pos; int root; } WjCcCast;
@@ -876,7 +987,8 @@ static int
 wj_cc_root (int v, guint8 *ndef, MonoInst **def, int nv)
 {
 	int k;
-	for (k = 0; k < 16 && v >= 0 && v < nv && ndef [v] == 1 && def [v] && def [v]->opcode == OP_MOVE && def [v]->sreg1 >= 0; ++k)
+	for (k = 0; k < 16 && v >= 0 && v < nv && ndef [v] == 1 && def [v] && def [v]->opcode == OP_MOVE && def [v]->sreg1 >= 0 &&
+	            !wj_cc_as_class (def [v]); ++k)   /* bit 64: an Unsafe.As move is a definition with a class of its own */
 		v = def [v]->sreg1;
 	return v;
 }
@@ -924,6 +1036,15 @@ typedef struct {
 	MonoBasicBlock **dbb;
 	guint8 *mark;              /* 1 on the walk's stack, 2 excluded (written where the lists cannot see it) */
 	int budget;                /* vregs a walk may still visit */
+	/* bit 128's dominated moves (wj_md_move_checked): the compile's casts with their roots, the dominator sets, and the
+	 * single-definition tables wj_cc_root walks; NULL until the classification has them */
+	GArray *casts;
+	guint64 *dom;
+	int words;
+	guint8 *ndef;
+	MonoInst **def;
+	int *cast_head, *cast_next;   /* castclass sites by root: head [root] -> first index in casts, next [i] the following */
+	gint64 reach_work;            /* instructions wj_md_reaches may still visit in this compile */
 } WjCcMd;
 
 static gboolean
@@ -985,6 +1106,7 @@ static void
 wj_md_free (WjCcMd *m)
 {
 	g_free (m->off); g_free (m->dins); g_free (m->dbb); g_free (m->mark);
+	g_free (m->cast_head); g_free (m->cast_next);
 	memset (m, 0, sizeof (*m));
 }
 
@@ -995,13 +1117,92 @@ wj_md_proves (MonoClass *klass, MonoClass *src)
 }
 
 static int wj_md_vreg (WjCcMd *m, MonoClass *klass, int v, int depth, int *nd, int *np, int *nc);
+static MonoClass *wj_md_vclass (WjCcMd *m, int v, int depth);
+static gboolean wj_md_move_checked (WjCcMd *m, MonoClass *klass, MonoInst *k, MonoBasicBlock *kb);
 
-/* one definition K: what it proves about KLASS */
-static int
-wj_md_def (WjCcMd *m, MonoClass *klass, MonoInst *k, int depth)
+/* bit 64: the static class one definition K gives its value -- a cast's, a call's return, a recorded field's, an
+ * Unsafe.As's, or (an ldelem's element) the element class of its array's static class; a move gives its source's. NULL
+ * when none is known. */
+static MonoClass *
+wj_md_def_class (WjCcMd *m, MonoInst *k, int depth)
 {
+	MonoClass *c;
+	gpointer arr;
+	if ((c = wj_cc_as_class (k))) {
+		mono_atomic_inc_i32 (&mono_wasm_jit_cast_as_used);
+		return c;
+	}
 	if (k->opcode == OP_MOVE)
-		return wj_md_vreg (m, klass, k->sreg1, depth + 1, NULL, NULL, NULL);
+		return wj_md_vclass (m, k->sreg1, depth + 1);
+	if (k->opcode == OP_CASTCLASS || k->opcode == OP_ISINST)
+		return k->klass;
+	if (MONO_IS_CALL (k)) {
+		MonoMethodSignature *cs = ((MonoCallInst *) k)->signature;
+		return (cs && cs->ret && MONO_TYPE_IS_REFERENCE (cs->ret)) ? mono_class_from_mono_type_internal (cs->ret) : NULL;
+	}
+	{
+		MonoClassField *fl = (MonoClassField *) g_hash_table_lookup (wj_cc_erased, k);
+		if (fl)
+			return MONO_TYPE_IS_REFERENCE (fl->type) ? mono_class_from_mono_type_internal (fl->type) : NULL;
+	}
+	if ((mono_wasm_jit_cast_elim & 64) && wj_cc_elem && (arr = g_hash_table_lookup (wj_cc_elem, k))) {
+		MonoClass *ac = wj_md_vclass (m, GPOINTER_TO_INT (arr) - 1, depth + 1), *ec;
+		if (!ac || m_class_get_rank (ac) != 1)
+			return NULL;
+		ec = m_class_get_element_class (ac);
+		if (!ec || m_class_is_valuetype (ec))
+			return NULL;
+		mono_atomic_inc_i32 (&mono_wasm_jit_cast_elem_used);
+		return ec;
+	}
+	return NULL;
+}
+
+/* bit 64: the static class of V when every definition reaching it (an argument's incoming value included) gives the
+ * same one; NULL otherwise, for a value written where the lists cannot see it, on the walk's own stack, or past the
+ * budget. */
+static MonoClass *
+wj_md_vclass (WjCcMd *m, int v, int depth)
+{
+	MonoClass *res = NULL;
+	int i, argi;
+	gboolean fail = FALSE;
+	if (v < 0 || v >= m->nv || depth > 16 || --m->budget < 0 || (m->mark [v] & 3))
+		return NULL;
+	m->mark [v] |= 1;
+	argi = wj_cc_arg_index (m->cfg, v);
+	if (argi >= 0) {
+		MonoType *at = wj_cc_arg_type (m->cfg, argi);
+		if (at && MONO_TYPE_IS_REFERENCE (at))
+			res = mono_class_from_mono_type_internal (at);
+		else
+			fail = TRUE;
+	}
+	for (i = m->off [v]; !fail && i < m->off [v + 1]; ++i) {
+		MonoClass *c = wj_md_def_class (m, m->dins [i], depth);
+		if (!c || (res && c != res))
+			fail = TRUE;
+		res = c;
+	}
+	m->mark [v] &= ~1;
+	return fail ? NULL : res;
+}
+
+/* one definition K (in block KB, NULL if unknown): what it proves about KLASS */
+static int
+wj_md_def (WjCcMd *m, MonoClass *klass, MonoInst *k, MonoBasicBlock *kb, int depth)
+{
+	MonoClass *ac;
+	if ((ac = wj_cc_as_class (k))) {
+		mono_atomic_inc_i32 (&mono_wasm_jit_cast_as_used);
+		return wj_md_proves (klass, ac);
+	}
+	if (k->opcode == OP_MOVE) {
+		int r = wj_md_vreg (m, klass, k->sreg1, depth + 1, NULL, NULL, NULL);
+		if (r != WJ_MD_ALL && kb && m->budget > 0 && (mono_wasm_jit_cast_elim & 128) && wj_md_move_checked (m, klass, k, kb))
+			return WJ_MD_ALL;
+		return r;
+	}
 	if (k->opcode == OP_PCONST && !k->inst_p0)
 		return WJ_MD_ALL;   /* null passes either check */
 	if (k->opcode == OP_CASTCLASS || k->opcode == OP_ISINST)
@@ -1012,8 +1213,10 @@ wj_md_def (WjCcMd *m, MonoClass *klass, MonoInst *k, int depth)
 	}
 	{
 		MonoClassField *fl = (MonoClassField *) g_hash_table_lookup (wj_cc_erased, k);
-		return (fl && MONO_TYPE_IS_REFERENCE (fl->type)) ? wj_md_proves (klass, mono_class_from_mono_type_internal (fl->type)) : WJ_MD_OPEN;
+		if (fl || !(mono_wasm_jit_cast_elim & 64))
+			return (fl && MONO_TYPE_IS_REFERENCE (fl->type)) ? wj_md_proves (klass, mono_class_from_mono_type_internal (fl->type)) : WJ_MD_OPEN;
 	}
+	return wj_md_proves (klass, wj_md_def_class (m, k, depth));   /* bit 64: an array element */
 }
 
 /* every definition of V; ND / NP / NC (the census's, top level only) count them, those proving, those in cold blocks */
@@ -1036,7 +1239,7 @@ wj_md_vreg (WjCcMd *m, MonoClass *klass, int v, int depth, int *nd, int *np, int
 			res = WJ_MD_OPEN;
 	}
 	for (i = m->off [v]; i < m->off [v + 1]; ++i) {
-		int c = wj_md_def (m, klass, m->dins [i], depth);
+		int c = wj_md_def (m, klass, m->dins [i], m->dbb [i], depth);
 		gboolean cold = m->dbb [i]->wasm_cold;
 		n++;
 		if (nd) {
@@ -1052,6 +1255,8 @@ wj_md_vreg (WjCcMd *m, MonoClass *klass, int v, int depth, int *nd, int *np, int
 			continue;
 		}
 		res = WJ_MD_OPEN;
+		if (!nd)
+			break;   /* below the top level nothing counts the rest: OPEN is final (a local with thousands of definitions) */
 	}
 	m->mark [v] &= ~1;
 	return n ? res : WJ_MD_OPEN;
@@ -1179,7 +1384,7 @@ wj_md_sink (WjCcMd *m, WjCcCast *c, int v, MonoClass *klass)
 		MonoBasicBlock *b = m->dbb [i];
 		int why;
 		m->budget = 256;
-		if (wj_md_def (m, klass, d, 0) == WJ_MD_ALL)
+		if (wj_md_def (m, klass, d, b, 0) == WJ_MD_ALL)
 			continue;
 		if (!b->wasm_cold || b == c->bb)
 			return wj_md_sink_refuse (m, c, 5, d, b);
@@ -1206,6 +1411,147 @@ wj_md_sink (WjCcMd *m, WjCcCast *c, int v, MonoClass *klass)
 	return TRUE;
 }
 
+/* CAST_ELIM bit 128: a move K (in KB) of a value that a dominating castclass already checked against a class proving KLASS.
+ * The moved value's root (through single-definition moves) must be written once, or be an argument written nowhere, so
+ * the value the castclass checked is the one moved. IKVM's generation 2 checks an erased parameter once at entry
+ * (`ldarg; castclass T; pop`), copies the raw argument into an object-typed Java local, and casts that local at every use;
+ * the local's other definition is its zero init (jbox2d's DynamicTree.balance). */
+gint32 mono_wasm_jit_cast_movechk_proved;
+static gboolean
+wj_md_move_checked (WjCcMd *m, MonoClass *klass, MonoInst *k, MonoBasicBlock *kb)
+{
+	int u, i, kpos = -1, pos;
+	MonoInst *x;
+	if (!m->casts || !m->ndef || !m->def || k->sreg1 < 0 || k->sreg1 >= m->nv)
+		return FALSE;
+	u = wj_cc_root (k->sreg1, m->ndef, m->def, m->nv);
+	if (u < 0 || u >= m->nv || (m->mark [u] & 2))
+		return FALSE;
+	if (!((m->ndef [u] == 1 && m->def [u]) || (m->ndef [u] == 0 && wj_cc_arg_index (m->cfg, u) >= 0)))
+		return FALSE;
+	for (i = m->cast_head ? m->cast_head [u] : -1; i >= 0; i = m->cast_next [i]) {
+		WjCcCast *p = &g_array_index (m->casts, WjCcCast, i);
+		gboolean dom;
+		if (p->ins->opcode != OP_CASTCLASS || p->root != u || !p->ins->klass || !wj_cc_proves (klass, p->ins->klass))
+			continue;
+		if (p->bb == kb) {
+			if (kpos < 0) {
+				pos = 0;
+				MONO_BB_FOR_EACH_INS (kb, x) {
+					if (x == k) { kpos = pos; break; }
+					pos++;
+				}
+			}
+			dom = kpos >= 0 && p->pos < kpos;
+		} else {
+			dom = m->dom && ((m->dom [(gsize) kb->block_num * m->words + p->bb->block_num / 64] >> (p->bb->block_num % 64)) & 1);
+		}
+		if (dom) {
+			mono_atomic_inc_i32 (&mono_wasm_jit_cast_movechk_proved);
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+/* compile-time budget outs (the stats line's `reach budget out`): a walk that ran out answered "reaches" */
+gint32 mono_wasm_jit_cast_reach_budget_out;
+
+/* CAST_ELIM bit 128: does the value V hold at instruction R (in block RB) come from definition E (in block EB), or from
+ * V's incoming argument value when E is NULL? A forward walk from just after E (from the entry block's start for the
+ * argument) along successors that stops at every definition of V; TRUE when R is reached first, or when unsure (the
+ * budget, a method with clauses: a handler entry has no explicit edge). */
+static gboolean
+wj_md_reaches (WjCcMd *m, int v, MonoInst *e, MonoBasicBlock *eb, MonoInst *r, MonoBasicBlock *rb)
+{
+	MonoCompile *cfg = m->cfg;
+	MonoBasicBlock **work, *bb;
+	guint8 *seen;
+	int nb = cfg->num_bblocks, n = 0, steps = 0, i;
+	gboolean res = FALSE;
+	MonoInst *ins;
+	if ((cfg->header && cfg->header->num_clauses) || nb <= 0 || nb > 4096 || !rb || (e && !eb))
+		return TRUE;
+	/* the rest of E's own block */
+	bb = e ? eb : cfg->bb_entry;
+	ins = e ? e->next : bb->code;
+	for (; ins; ins = ins->next) {
+		if (--m->reach_work < 0) {
+			mono_atomic_inc_i32 (&mono_wasm_jit_cast_reach_budget_out);
+			return TRUE;
+		}
+		if (ins == r)
+			return TRUE;
+		if (wj_md_defines (ins, m->nv) && ins->dreg == v)
+			return FALSE;
+	}
+	work = g_new (MonoBasicBlock *, nb + 1);
+	seen = g_new0 (guint8, nb);
+	for (i = 0; i < bb->out_count; ++i)
+		if (bb->out_bb [i]->block_num < nb && !seen [bb->out_bb [i]->block_num]) {
+			seen [bb->out_bb [i]->block_num] = 1;
+			work [n++] = bb->out_bb [i];
+		}
+	while (n > 0) {
+		gboolean killed = FALSE;
+		bb = work [--n];
+		if (++steps > 4096) { res = TRUE; break; }
+		MONO_BB_FOR_EACH_INS (bb, ins) {
+			if (--m->reach_work < 0) { mono_atomic_inc_i32 (&mono_wasm_jit_cast_reach_budget_out); res = TRUE; break; }
+			if (ins == r) { res = TRUE; break; }
+			if (wj_md_defines (ins, m->nv) && ins->dreg == v) { killed = TRUE; break; }
+		}
+		if (res)
+			break;
+		if (killed)
+			continue;
+		for (i = 0; i < bb->out_count; ++i) {
+			MonoBasicBlock *s2 = bb->out_bb [i];
+			if (s2->block_num >= nb) { res = TRUE; break; }
+			if (!seen [s2->block_num]) { seen [s2->block_num] = 1; work [n++] = s2; }
+		}
+		if (res)
+			break;
+	}
+	g_free (work); g_free (seen);
+	return res;
+}
+
+/* bit 128: a cast of V (read by R in RB) whose every definition that does not prove KLASS -- the incoming argument value
+ * included -- cannot reach R: the definitions that do reach it all prove it. The multi-definition walk is
+ * flow-insensitive; IKVM's generation 2 casts an erased parameter at entry and stores it back, then casts it again at
+ * each use (jbox2d's DynamicTree.balance), so the argument's incoming value is a definition that never reaches a use.
+ * *FAILOP gets the first failing definition's opcode (-2: the incoming argument) for the census. */
+gint32 mono_wasm_jit_cast_reach_proved;
+static gboolean
+wj_md_reach_proves (WjCcMd *m, MonoClass *klass, int v, MonoInst *r, MonoBasicBlock *rb, gint16 *failop)
+{
+	int i, argi;
+	gboolean all = TRUE;
+	if (!klass || v < 0 || v >= m->nv || (m->mark [v] & 2))
+		return FALSE;
+	if (m->off [v + 1] - m->off [v] > 64)
+		return FALSE;   /* per cast and per definition: bounded (LayerDefinitions.createRoots, findings e75) */
+	argi = wj_cc_arg_index (m->cfg, v);
+	if (argi >= 0) {
+		MonoType *at = wj_cc_arg_type (m->cfg, argi);
+		if (!(at && MONO_TYPE_IS_REFERENCE (at) && wj_md_proves (klass, mono_class_from_mono_type_internal (at)) == WJ_MD_ALL)) {
+			if (failop && *failop == -1) *failop = -2;
+			if (!(mono_wasm_jit_cast_elim & 128) || wj_md_reaches (m, v, NULL, NULL, r, rb))
+				all = FALSE;
+		}
+	}
+	for (i = m->off [v]; i < m->off [v + 1]; ++i) {
+		m->budget = 256;
+		if (wj_md_def (m, klass, m->dins [i], m->dbb [i], 0) == WJ_MD_ALL)
+			continue;
+		if (failop && *failop == -1) *failop = (gint16) m->dins [i]->opcode;
+		if (!(mono_wasm_jit_cast_elim & 128) || wj_md_reaches (m, v, m->dins [i], m->dbb [i], r, rb))
+			all = FALSE;
+	}
+	return all && (mono_wasm_jit_cast_elim & 128);
+}
+
 /* Classify every castclass / isinst of the compile into wj_cc_why; with CENSUS, also a site record (and its counter
  * address) per cast. */
 static void
@@ -1221,7 +1567,7 @@ wj_cast_census_classify (MonoCompile *cfg, gboolean census)
 	MonoClass *object_class = mono_defaults.object_class;
 	const char *mcls = m_class_get_name (cfg->method->klass), *mns = m_class_get_name_space (cfg->method->klass);
 	WjCcMd md;
-	gboolean want_md = census || (mono_wasm_jit_cast_elim & (8 | 16 | 32));
+	gboolean want_md = census || (mono_wasm_jit_cast_elim & (8 | 16 | 32 | 64));
 
 	memset (&md, 0, sizeof (md));
 	wj_cc_reset (cfg);
@@ -1297,6 +1643,25 @@ wj_cast_census_classify (MonoCompile *cfg, gboolean census)
 		WjCcCast *c = &g_array_index (casts, WjCcCast, i);
 		c->root = wj_cc_root (c->ins->sreg1, ndef, def, nv);
 	}
+	if (want_md) {
+		md.casts = casts; md.dom = dom; md.words = words; md.ndef = ndef; md.def = def;
+		/* bit 128's work is per cast and per definition: index the castclass sites by root, and bound the reaching walks
+		 * per compile (a compile runs GC-unsafe: a quadratic one held a GC stop-the-world past mono's 20 s limit at 262u
+		 * boot, findings e74) */
+		md.cast_head = g_new (int, nv);
+		md.cast_next = g_new (int, casts->len + 1);
+		for (i = 0; i < nv; ++i)
+			md.cast_head [i] = -1;
+		for (i = (int) casts->len - 1; i >= 0; --i) {
+			WjCcCast *c = &g_array_index (casts, WjCcCast, i);
+			md.cast_next [i] = -1;
+			if (c->ins->opcode == OP_CASTCLASS && c->root >= 0 && c->root < nv) {
+				md.cast_next [i] = md.cast_head [c->root];
+				md.cast_head [c->root] = i;
+			}
+		}
+		md.reach_work = 4000000;
+	}
 
 	for (i = 0; i < (int) casts->len; ++i) {
 		WjCcCast *c = &g_array_index (casts, WjCcCast, i);
@@ -1313,6 +1678,7 @@ wj_cast_census_classify (MonoCompile *cfg, gboolean census)
 		MonoType *at = argi >= 0 ? wj_cc_arg_type (cfg, argi) : NULL;
 
 		memset (&site_tmp, 0, sizeof (site_tmp));
+		site_tmp.md_fail = -1;
 
 		if (d && (d->opcode == OP_CASTCLASS || d->opcode == OP_ISINST)) {
 			src = d->klass;
@@ -1324,6 +1690,10 @@ wj_cast_census_classify (MonoCompile *cfg, gboolean census)
 			MonoClassField *fl = (MonoClassField *) g_hash_table_lookup (wj_cc_erased, d);
 			if (fl && MONO_TYPE_IS_REFERENCE (fl->type))
 				src = mono_class_from_mono_type_internal (fl->type);
+			else if (!fl && (mono_wasm_jit_cast_elim & 64) && !indirect) {
+				md.budget = 256;   /* bit 64: an Unsafe.As move, or an array element */
+				src = wj_md_def_class (&md, d, 0);
+			}
 		} else if (at && MONO_TYPE_IS_REFERENCE (at)) {
 			src = mono_class_from_mono_type_internal (at);
 		}
@@ -1405,6 +1775,26 @@ wj_cast_census_classify (MonoCompile *cfg, gboolean census)
 				mc = wj_md_vreg (&md, klass, v, 0, &nd, &np, &nc);
 				s->md = (guint8) (mc + 1);
 				s->md_n = (guint8) nd; s->md_p = (guint8) np; s->md_c = (guint8) nc;
+				s->md_fail = -1;
+				if (mc == WJ_MD_OPEN) {
+					/* the read of V: the cast itself, or the first move of its single-definition chain */
+					MonoInst *r = c->ins;
+					MonoBasicBlock *rb = c->bb;
+					int u = c->ins->sreg1, k2, bi;
+					for (k2 = 0; k2 < 16 && u != v && u >= 0 && u < nv && ndef [u] == 1 && def [u]; ++k2) {
+						r = def [u];
+						u = def [u]->sreg1;
+					}
+					if (r != c->ins) {   /* the move's block: from the definition lists */
+						rb = NULL;
+						for (bi = md.off [r->dreg]; bi < md.off [r->dreg + 1]; ++bi)
+							if (md.dins [bi] == r) { rb = md.dbb [bi]; break; }
+					}
+					if (u == v && rb && wj_md_reach_proves (&md, klass, v, r, rb, &s->md_fail)) {
+						mc = WJ_MD_ALL;
+						mono_atomic_inc_i32 (&mono_wasm_jit_cast_reach_proved);
+					}
+				}
 				if (mc == WJ_MD_ALL)
 					s->why = WJ_CC_MULTI;
 				else if (mc == WJ_MD_SINK)
@@ -1457,6 +1847,8 @@ wj_cast_census_classify (MonoCompile *cfg, gboolean census)
 out:
 	wj_md_free (&md);
 	g_hash_table_remove_all (wj_cc_erased);   /* consumed: a later compile at a reused address must not see them */
+	g_hash_table_remove_all (wj_cc_elem);
+	g_hash_table_remove_all (wj_cc_as);
 	g_free (dom); g_free (tmp); g_free (ndef); g_free (def);
 	g_array_free (casts, TRUE);
 }
@@ -1504,9 +1896,9 @@ mono_wasm_jit_cast_census_dump (void)
 		lines++;
 		/* the last fields are v4's: md=<class>:<definitions>/<proving>/<cold> (multidef sources only), then for a SINK check
 		 * bit 32 left, sinkno=<wj_md_sink reason>:<blocking kind>:<opcode> */
-		printf ("WASM_JIT_CAST\t%d\t%d\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s:%s\tmd=%s:%d/%d/%d\tsinkno=%d:%d:%d\n", seq, n, whyn [s->why], orgn [s->origin],
+		printf ("WASM_JIT_CAST\t%d\t%d\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s:%s\tmd=%s:%d/%d/%d\tsinkno=%d:%d:%d\tmdfail=%d\n", seq, n, whyn [s->why], orgn [s->origin],
 			s->erased, s->isinst, s->iface, s->sealed_, s->array, s->depth, s->tier, s->il, s->target, s->cls, s->meth,
-			mdn [s->md < 4 ? s->md : 0], s->md_n, s->md_p, s->md_c, s->sink_why ? s->sink_why - 1 : -1, s->sink_cat, s->sink_op);
+			mdn [s->md < 4 ? s->md : 0], s->md_n, s->md_p, s->md_c, s->sink_why ? s->sink_why - 1 : -1, s->sink_cat, s->sink_op, (int) s->md_fail);
 	}
 	printf ("[wasm-jit cast-census v4] dump %d: %d sites ran, %lld checks; static %lld (erased %lld), dominated %lld (%lld), reload %lld (%lld), final %lld (%lld), multi %lld, sink %lld, open %lld (%lld); open multidef: every definition proves %lld, only cold definitions fail %lld, open %lld\n",
 		seq, lines, (long long) tot, (long long) (by [1][0] + by [1][1]), (long long) by [1][1], (long long) (by [2][0] + by [2][1]),
@@ -1600,8 +1992,14 @@ mono_decompose_typechecks (MonoCompile *cfg)
 	(void) elim;
 #ifdef HOST_BROWSER
 	if (G_UNLIKELY (mono_wasm_jit_cast_census || mono_wasm_jit_cast_elim) && COMPILE_WASM (cfg)) {
+		gint64 t0 = mono_100ns_ticks (), dt;
 		wj_cast_census_classify (cfg, mono_wasm_jit_cast_census != 0);
 		elim = mono_wasm_jit_cast_elim;
+		/* a compile runs GC-unsafe, so a slow classification holds up a stop-the-world (findings e74): ungated, rare */
+		dt = (mono_100ns_ticks () - t0) / 10;   /* us */
+		if (G_UNLIKELY (dt > 1000000))
+			printf ("[wasm-jit cast-elim] slow classification: %lld ms for %s.%s (%d blocks, %d vregs, knob %d)\n", (long long) (dt / 1000),
+				m_class_get_name (cfg->method->klass), cfg->method->name, cfg->num_bblocks, cfg->next_vreg, mono_wasm_jit_cast_elim);
 	}
 #endif
 	for (MonoBasicBlock *bb = cfg->bb_entry; bb; bb = bb->next_bb) {
