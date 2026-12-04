@@ -116,6 +116,18 @@ const RULES = [
     rx: /\bno object of size \d+/,
     key: () => "no object of size",
   },
+  {
+    cls: "gc-suspend-timeout", sev: TERMINAL,
+    /* A stop-the-world waited past mono's 20 s for a thread to reach a safepoint, and mono g_errors
+     * (mono-threads.c `mono_threads_wait_pending_operations`). The thread that never parked was running
+     * GC-unsafe C for that long: on 2026-12-03 a 20 s JIT compile of LayerDefinitions.createRoots (the cast
+     * analysis, unbounded) on the 262u pack, at boot, under a ThreadPool relink drain allocating. Unmatched,
+     * the run read as `env` (the stall classifier saw a quiet net bridge) and the regression was nearly
+     * discarded as somebody else's. */
+    rx: /suspend_thread suspend took \d+ ms, which is more than the allowed/,
+    not: /MONO_WASM: forcing abort/,
+    key: () => "suspend over the allowed",
+  },
 
   {
     cls: "ikvm-finish-failed", sev: FAULT,
@@ -475,6 +487,7 @@ const CASES = [
   ["Uncaught (in promise) TypeError: cannot read", "unhandled-rejection", "TypeError"],
   ["** ERROR:mini-wasm.c:100: assertion failed: (x != NULL)", "glib-assert", "mini-wasm.c:100"],
   ['[t628c5980][MONO:] no object of size 3234331096d', "gc-corrupt", "no object of size"],
+  ['[89253:10345107:1203/214932.869702:INFO:CONSOLE:3] "[MONO] suspend_thread suspend took 20021 ms, which is more than the allowed 20000 ms', "gc-suspend-timeout", "suspend over the allowed"],
   ['"[IKVM finish-failed] net.minecraft.class_1950: System.TypeLoadException: VTable setup of type net.minecraft.class_1950 failed", source: https://localhost:5021/src/dotnet/log.ts (13)', "ikvm-finish-failed", "TypeLoadException: VTable setup of type T failed"],
   ["java.lang.ClassCastException: cannot be cast to net.minecraft.class_2", "managed-fault", null],
   ["Uncaught (in promise) RuntimeError: function signature mismatch", "wasm-trap", "function signature mismatch"],
