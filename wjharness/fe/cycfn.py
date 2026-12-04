@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fe/cycfn.py <rundir> [<rundir> ...] [--vs <rundir>[,<rundir> ...]] [--top N] [--full] -- cycles a step by FUNCTION on the
+"""fe/cycfn.py <rundir> [<rundir> ...] [--vs <rundir>[,<rundir> ...]] [--top N] [--full | --tier] -- cycles a step by FUNCTION on the
 bench thread inside window.json's window, from a `j2d/run --events EM` capture that kept its jitdump (the EM set samples
 `cycles`, period 8000009, not PEBS: a sample may skid to a later instruction, so read functions, not instructions).
 
@@ -12,7 +12,11 @@ tiers merge, and then cut to `Class:method` (the return type and the parameter l
 signature carries erased types (`object modopt(__<Unloadable>...)`) where eager linking has the real ones, so the full
 names of one method differ between the two arms. Overloads merge; `--full` keeps whole names. A sample outside every
 record is `native` (V8 builtins, chromium, mono's C: unsymbolised here). A method present in one arm only is real
-information (generation-1 dispatch stubs exist only under lazy linking), not a mismatch."""
+information (generation-1 dispatch stubs exist only under lazy linking), not a mismatch.
+
+--tier keys every sample by the code's tier instead: `liftoff` / `turbofan` (a jitdump record with V8's suffix), `other jit`
+(a record without one: JS, V8's own stubs) or `native`. Liftoff code in the window is wasm a worker has not tiered up yet,
+or a module instantiated late (a re-frame, a late tier-2 publication)."""
 import collections, glob, json, os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -23,6 +27,8 @@ from counts import run_counts  # noqa: E402
 
 SUFFIX = re.compile(r'-\d+-(turbofan|liftoff)$')
 FULL = False
+TIER = False
+TIERED = re.compile(r'-\d+-(turbofan|liftoff)$')
 
 
 def method_key(name):
@@ -61,7 +67,11 @@ def per_run(d):
         for j in idx:
             r = j.at(ip, int(t))
             if r >= 0:
-                name = method_key(SUFFIX.sub('', j.name(r)))
+                if TIER:
+                    m = TIERED.search(j.name(r))
+                    name = m.group(1) if m else 'other jit'
+                else:
+                    name = method_key(SUFFIX.sub('', j.name(r)))
                 break
         fn[name] += cyc[ai] / steps
     return fn
@@ -86,9 +96,10 @@ def arm(dirs):
 
 
 def main():
-    global FULL
+    global FULL, TIER
     a = sys.argv[1:]
     FULL = '--full' in a
+    TIER = '--tier' in a
     top = int(a[a.index('--top') + 1]) if '--top' in a else 40
     vs = []
     if '--vs' in a:
