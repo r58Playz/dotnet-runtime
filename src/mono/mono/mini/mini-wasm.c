@@ -2314,16 +2314,21 @@ int mono_wasm_jit_newarr_inline = 1;
  * the first B4 group of >= 32 members framed becomes the image. Needs MONO_WASM_JIT_CLASS_RECORD bit 1 or 8 (the
  * per-class index array hangs off the record). 0 = neither: the emitted bytes are today's. */
 int mono_wasm_jit_img_dispatch = 0;
-/* MONO_WASM_JIT_REFRAME_MS: a member's re-emission (a tier-2 promotion, an IKVM body swap) re-frames its whole group
- * (mono_wasm_jit_refresh_batch), and a group framed by a large B4 plan is up to 2048 members and megabytes: re-framed per
- * member, the image was a GC stall of 1.1 s and a re-compile on every worker each time, and a run whose groups re-framed
- * that way executed 2.2x the instructions (mctick, 2026-11-21, runs/2026-11-21-m census and lay-12). So in a group of at
- * least 32 members, a member re-emitted within this many ms of the group's framing is deferred -- its new body stays
- * registered on its descriptor, its old code keeps running in the group -- and the re-emission drainer re-frames the
- * group once when the interval has passed (mono_wasm_jit_b4_step), taking every deferred member. 0 = re-frame at once,
- * as before. B4 groups reach this since B4_MAX became 64 (b4_step frames up to 2 x B4_MAX), and every MONO_WASM_JIT_CONSOL
- * group can. */
-int mono_wasm_jit_reframe_ms = 60000;
+/* MONO_WASM_JIT_REFRAME_MS: a member's re-emission re-frames its whole group (mono_wasm_jit_refresh_batch), and a group
+ * framed by a large B4 plan is up to 2048 members and megabytes: re-framed per member, the image was a GC stall of 1.1 s
+ * and a re-compile on every worker each time, and a run whose groups re-framed that way executed 2.2x the instructions
+ * (mctick, 2026-11-21, runs/2026-11-21-m census and lay-12). So in a group of at least 32 members, a member re-emitted
+ * within this many ms of the group's framing is deferred -- its new body stays registered on its descriptor, its old code
+ * keeps running in the group -- and the re-emission drainer re-frames the group once when the interval has passed
+ * (mono_wasm_jit_b4_step), taking every deferred member. An IKVM body swap is never deferred (interp.c, the reemit_required
+ * test before mono_wasm_jit_refresh_batch): only profile-driven re-emissions wait, and the code they replace is correct.
+ * 0 = re-frame at once, as before. B4 groups reach this since B4_MAX became 64 (b4_step frames up to 2 x B4_MAX), and every
+ * MONO_WASM_JIT_CONSOL group can.
+ * An hour since 2026-12-04, with CONSOL_MAX / CONSOL_BYTES at 1024 / 4 MB (below): at 60 s the 1,024-member groups
+ * re-framed every minute on the thread that adopts them, 347-355 ms each on the N100's core, and a freshly framed group
+ * runs V8's baseline code until tier-up (g35: mctick +2.4% cycles against 256 / 2 MB). Held for the hour, nothing re-frames
+ * in a bench run, and promotions after the settle keep their group's code. */
+int mono_wasm_jit_reframe_ms = 3600000;
 /* MONO_WASM_JIT_CONSOL=<pct> (plan v3, findings M70/M71): one-shot hot-set consolidation. B4 frames nothing until the tier
  * SETTLES -- over the last MONO_WASM_JIT_CONSOL_WINDOWS windows of MONO_WASM_JIT_CONSOL_WIN tier-2-body samples together, the
  * edge-carrying tier grew by at most that many times <pct> percent and the registry by that many times 0.5% (an aggregate:
@@ -2366,13 +2371,17 @@ int mono_wasm_jit_consol_small_reg = 1500;
  * and in game on the E-cores too (262n +374 s, findings M90); only the bench, which has no render thread, needs it. The settle
  * line says when the deadline, not the test, fired. */
 int mono_wasm_jit_consol_deadline_s = 600;
-/* CONSOL_MAX / CONSOL_BYTES (findings M93): with B4_IC=20 the plan reaches IC targets, and 256 / 2 MB groups keep 95% of the
- * edge weight inside a group against 89-93% at 128 / 512 KB. Larger groups cost at re-frame, which runs on the thread that
- * adopts the group: a 1,024-member group (1024 / 4 MB) re-framed once a run for ~180 ms on the M4's P-cores (inside the timing
- * window in 3 of 4 runs, e29) and every 60 s for ~175 ms on 4 Gracemont cores, where tier 2 keeps promoting members (l10);
- * 256 members re-frame in 7-16 ms. */
-int mono_wasm_jit_consol_max = 256;
-int mono_wasm_jit_consol_bytes = 2097152;
+/* CONSOL_MAX / CONSOL_BYTES (findings M93, g35-g38, e78): with B4_IC=20 the plan reaches IC targets. On mctick 1,024 / 4 MB
+ * plans 56-68 groups of 1,258-1,314 members with 100% of the edge weight inside a group, against 83-87 groups of 1,054-1,098
+ * and 95-96% at 256 / 2 MB (89-93% at 128 / 512 KB). Fewer instances are fewer cold per-instance V8 lines at module entry
+ * (instance memory start, code pointer table): mctick's L1D misses -5% on the N100's core. With re-frames held off
+ * (REFRAME_MS, above), against 256 / 2 MB: mctick -4.7% cycles on the N100 (g37, n=3 a side, disjoint) and -4.4% (g38, n=3,
+ * one pair overlapping), -4.5% ms/tick on the M4's P-cores (e78, n=2); jbox2d level on both; mcgen level on the N100 (g38,
+ * -0.7% cycles, n=2, L1D misses -6%: 46 groups against 75-77); the game gate clean (e78).
+ * Larger groups cost at re-frame, which runs on the thread that adopts the group: ~180 ms for a 1,024-member group on the M4's
+ * P-cores (e29), 347-355 ms on the N100's core (g35), against 7-16 ms at 256. */
+int mono_wasm_jit_consol_max = 1024;
+int mono_wasm_jit_consol_bytes = 4194304;
 int mono_wasm_jit_consol_once = 1;
 /* MONO_WASM_JIT_B4_ONCE=1: after the first B4 plan's groups are framed, no further plan (deferred re-frames still run), and
  * modules assembled from then on carry no B4 edge counters (mono_wasm_jit_b4_final). A layout that keeps changing in a

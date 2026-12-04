@@ -2400,10 +2400,11 @@ mono_wasm_jit_b4_step (void)
 			for (q = 0; q < wj_b4_npend; ++q)
 				nm += wj_b4_pend [q].n;
 			wj_consol_phase = 1;
-			printf ("[wasm-jit consol] settled at +%.1fs (%d windows%s): plan of %d groups, %d members, internal %.1f%% of the edge weight (cap %d / %d, admit walk %d; registry %d, small-tier bound %d)\n",
+			extern int mono_wasm_jit_reframe_ms;
+			printf ("[wasm-jit consol] settled at +%.1fs (%d windows%s): plan of %d groups, %d members, internal %.1f%% of the edge weight (cap %d / %d, re-frames held %d ms, admit walk %d; registry %d, small-tier bound %d)\n",
 				(double) wj_consol_at_ms / 1000.0, wj_consol_nwin, wj_consol_by_deadline ? ", by the CONSOL_DEADLINE_S deadline" : "", wj_b4_npend, nm,
 				total ? 100.0 * (double) inside / (double) total : 0.0, mono_wasm_jit_b4_max, mono_wasm_jit_b4_bytes,
-				mono_wasm_jit_admit_walk, (int) wj_reg_n, mono_wasm_jit_consol_small_reg);
+				mono_wasm_jit_reframe_ms, mono_wasm_jit_admit_walk, (int) wj_reg_n, mono_wasm_jit_consol_small_reg);
 		}
 		/* the hottest per_plan groups only: the budget is spread over the run, not spent by the first plans */
 		if (!consol_plan && wj_b4_npend > mono_wasm_jit_b4_per_plan) {
