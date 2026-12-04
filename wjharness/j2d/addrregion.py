@@ -20,7 +20,8 @@ Regions:
   v8-ptrtable     [anon:v8-pointer-table]
   native-stack    the anonymous mapping that holds the thread's spill/reload addresses (V8's frames)
   partition_alloc / anon / <file> / unmapped
-Identification of linear memory: the rw-p [anon:v8-sandbox] mapping whose size is nearest heapMb (>= 256 MiB). It is
+Identification of linear memory: the rw-p [anon:v8-sandbox] mapping whose size is nearest heapMb (>= 256 MiB, or
+$WJ_LM_MIN_MB). It is
 VERIFIED from the samples (calibrate): the share of body heap loads (tag op:*, x86 heap LOAD) that fall inside it is
 reported, and a low share means the pick is wrong."""
 import bisect, collections, glob, json, os, re, struct, sys
@@ -91,9 +92,12 @@ class Regions:
             heap_mb = json.load(open(os.path.join(rundir, 'phases.json')))['window'].get('heapMb')
         except Exception:
             pass
-        cands = [v for v in self.vmas if v[3] == '[anon:v8-sandbox]' and v[2].startswith('rw') and v[1] - v[0] >= 256 << 20]
+        # WJ_LM_MIN_MB: a smaller floor for an arm whose whole memory is small (TeaVM's jbox2d heap is under 256 MiB);
+        # the calibration share below still says whether the pick is right
+        min_mb = int(os.environ.get('WJ_LM_MIN_MB', '256'))
+        cands = [v for v in self.vmas if v[3] == '[anon:v8-sandbox]' and v[2].startswith('rw') and v[1] - v[0] >= min_mb << 20]
         if not cands:
-            raise SystemExit(f'{mp}: no rw [anon:v8-sandbox] mapping >= 256 MiB to call linear memory')
+            raise SystemExit(f'{mp}: no rw [anon:v8-sandbox] mapping >= {min_mb} MiB to call linear memory (WJ_LM_MIN_MB)')
         tgt = (heap_mb or 0) * 1048576
         lm = min(cands, key=lambda v: abs((v[1] - v[0]) - tgt)) if heap_mb else max(cands, key=lambda v: v[1] - v[0])
         self.heap_mb = heap_mb
