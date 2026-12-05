@@ -1382,6 +1382,7 @@ enum {
 	WJC_S2_GI_COLD,            /* ... tier-2 GI gate: the site never executed (hot arm + fallback): refused */
 	WJC_S2_GI_RAISED,          /* ... tier-2 GI gate: hot, and the GI size limit raised for it */
 	WJC_S2_GI_UNKNOWN,         /* ... tier-2 GI gate: no trusted count (the GI size limit stands) */
+	WJC_S2_GI_CHA_CTX,         /* MONO_WASM_JIT_S2 & 8: a CHA-guarded inline passed its frequency as its inlinee's S2 context */
 	WJC_ADOPT_SKIP,            /* W1 C0: an install the old generation test would have skipped (R399's class: module not here); ungated */
 	WJC_ADOPT_REINST,          /* W1 C0: an instantiation the old test would have repeated (same module already here); ungated */
 	/* H3 (R401): a compile whose method's body was swapped after the compile took its epoch snapshot is stale -- it may
@@ -1629,6 +1630,8 @@ enum {
 	WJC_WALK_GC_POLLS,           /* MONO_WASM_JIT_WALK_POLL_MS: GC-safe passes inside admission walks (M78) */
 	WJC_SELECT_CHAINS,           /* MONO_WASM_JIT_SELECT & 32: branch-chain links folded into one branch (compile time) */
 	WJC_VOL_SCAN_PLAIN,          /* MONO_WASM_JIT_VOLATILE_LOAD=3: stores the store-reach scan passed (not flagged volatile) */
+	WJC_VSITE_W0FIRST_SITES,     /* MONO_WASM_JIT_VSITE_W0FIRST: compact sites emitted with the empty-way-0 branch to the stub */
+	WJC_PIC_W0_FILL,             /* wj_vcall_pic_publish filled an EMPTY way 0: a site's first publish on a pthread */
 	WJC_MAX
 };
 

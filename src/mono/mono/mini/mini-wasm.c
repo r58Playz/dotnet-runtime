@@ -138,6 +138,17 @@ int mono_wasm_jit_vsite_compact = 1;
  * jbox2d level on both (e82 -0.8%, g40 n=2); mcgen level on the N100 (g40, n=2); game smoke 262n / 262u / mcsr ok (e82). */
 int mono_wasm_jit_vslow_f9fill = 1;
 gint32 mono_wasm_jit_vslow_f9fills;
+/* MONO_WASM_JIT_VSITE_W0FIRST: a compact site whose way 0 is still EMPTY on this pthread sends its miss to the stub instead
+ * of its inline F9 probe. F9 holds what any site's publish put there, so once one site has published (receiver class, base),
+ * every other site calling that pair took F9 on its first miss and on every call after it: its way 0 never filled, and its
+ * first miss never reached wj_vcall_pic_publish, the profile's only observation point after JIT -- so tier 2 found no record
+ * and inlined nothing (e87, mctick: 26.5 M of the window's 180.7 M interface calls, ProfilerFiller.push / pop into the empty
+ * InactiveProfiler bodies, all 'no record'; mcgen's Beardifier -> ListItr.next, findings g18). Through the stub the resolver
+ * publishes: way 0 fills (every later call is a way-0 hit), and the record's one observation is what GI_COLD predicts from.
+ * Costs a test of the way-0 word the inline check already loaded, on the way-0 miss path only. 0 = F9 first, as before.
+ * Stays 0: with MONO_WASM_JIT_S2=7 it is M4 mctick -3.4% (e92, disjoint) but on the N100 proxy mctick +4.0% / +1.7% / +0.7%
+ * cycles and mcgen -3.7% (g45 / g46, n=2 each), and on the N100 the bypass mostly did not occur (g46 census). */
+int mono_wasm_jit_vsite_w0first = 0;
 /* MONO_WASM_JIT_AOT_DENY (plan typed-spindle J3's within-binary arm): methods the runtime treats as having NO AOT body
  * although the image carries one -- mono_interp_jit_call_supported (transform.c) answers FALSE for them, and it is the
  * one predicate the interpreter's code_type, the emitter's inline-AOT and AOT-IC paths and the lazy pool all ask, so a
@@ -1573,7 +1584,7 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_t2_max, "MONO_WASM_JIT_T2_MAX", 0, 100000)
 	WJ_T2_KNOB (mono_wasm_jit_t2_bytes_budget, "MONO_WASM_JIT_T2_BYTES_BUDGET", 0, 4096)
 	WJ_T2_KNOB (mono_wasm_jit_t2_count, "MONO_WASM_JIT_T2_COUNT", 0, 100000000)
-	WJ_T2_KNOB (mono_wasm_jit_s2, "MONO_WASM_JIT_S2", 0, 7)
+	WJ_T2_KNOB (mono_wasm_jit_s2, "MONO_WASM_JIT_S2", 0, 15)
 	WJ_T2_KNOB (mono_wasm_jit_s2_min, "MONO_WASM_JIT_S2_MIN", 1, 100000000)
 	WJ_T2_KNOB (mono_wasm_jit_s2_hot_pct, "MONO_WASM_JIT_S2_HOT_PCT", 1, 100000)
 	WJ_T2_KNOB (mono_wasm_jit_s2_hot_limit, "MONO_WASM_JIT_S2_HOT_LIMIT", 1, 2000)
@@ -1601,6 +1612,7 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_img_dispatch, "MONO_WASM_JIT_IMG_DISPATCH", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_reframe_ms, "MONO_WASM_JIT_REFRAME_MS", 0, 3600000)
 	WJ_T2_KNOB (mono_wasm_jit_vslow_f9fill, "MONO_WASM_JIT_VSLOW_F9FILL", 0, 1)
+	WJ_T2_KNOB (mono_wasm_jit_vsite_w0first, "MONO_WASM_JIT_VSITE_W0FIRST", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_b4_once, "MONO_WASM_JIT_B4_ONCE", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_consol, "MONO_WASM_JIT_CONSOL", 0, 100)
 	WJ_T2_KNOB (mono_wasm_jit_consol_windows, "MONO_WASM_JIT_CONSOL_WINDOWS", 1, 100)
@@ -2017,7 +2029,12 @@ int mono_wasm_jit_max_params = 24;
  *   2  tier 2's ordinary inliner reads them: a site that never executed while its root ran is not inlined, and a hot
  *      one gets MONO_WASM_JIT_S2_HOT_LIMIT IL bytes instead of the static limit. Needs bit 1.
  *   4  the same for GUARDED-INLINE sites: tier 1 also counts a guarded inline's hot arm (its fallback call is counted
- *      by bit 1), and tier 2's GI size gate reads hot arm + fallback. Needs bits 1 and 2. */
+ *      by bit 1), and tier 2's GI size gate reads hot arm + fallback. Needs bits 1 and 2. The gate skips CHA-guarded
+ *      inlines (R396), which therefore pass no frequency to the sites nested in them;
+ *   8  a CHA-guarded inline passes its frequency (hot arm + fallback, when non-zero) as the S2 context of the sites nested
+ *      in it, and nothing else: no cold refusal and no raise for the inline itself. Needs bits 1, 2 and 4. e91 (mctick, S2=7):
+ *      ~34 k of ~70 k tier-2 S2 reads still "unknown"; e93 (M4 P-cores, with VSITE_W0FIRST): 15 against 7 cuts unknown 32.6 ->
+ *      25.0 k and raises 1.2 -> 2.0 k, and moves nothing (mctick +0.5%, jbox2d -0.9%, window calls +2%). Off. */
 int mono_wasm_jit_s2 = 3;   /* b4 census (2026-10-01, server tick, P-cores): -2.2% cycles, -7% calls on top of S0 (R387) */
 int mono_wasm_jit_s2_min = 64;          /* MONO_WASM_JIT_S2_MIN: root entries before its counts are trusted */
 int mono_wasm_jit_s2_hot_pct = 25;      /* MONO_WASM_JIT_S2_HOT_PCT: hot at >= this many calls per 100 root entries */

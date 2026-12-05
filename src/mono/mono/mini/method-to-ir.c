@@ -5891,6 +5891,19 @@ mono_method_check_inlining_limit (MonoCompile *cfg, MonoMethod *method, int limi
 				limit = mono_wasm_jit_s2_hot_limit;
 				cfg->wasm_s2_gate_hot = TRUE;
 			}
+		} else if (COMPILE_WASM (cfg) && (mono_wasm_jit_s2 & 14) == 14 && cfg->wasm_jit_tier >= 2 && limit_override > 0 && cfg->wasm_gi_cha_site) {
+			/* MONO_WASM_JIT_S2 & 8 (mini-wasm.c): a CHA-guarded inline -- the gate above skips it -- passes its frequency
+			 * to inline_method as its inlinee's S2 context, and nothing else: the limit stands, a cold site is not
+			 * refused. A zero or unknown frequency passes none (the sites under it read "unknown", as before). */
+			extern double mono_wasm_jit_s2_gi_site_freq (MonoCompile *cfg);
+			double gf = mono_wasm_jit_s2_gi_site_freq (cfg);
+			if (gf > 0) {
+				cfg->wasm_s2_gate_ip = cfg->ip;
+				cfg->wasm_s2_gate_callee = method;
+				cfg->wasm_s2_gate_f = gf;
+				cfg->wasm_s2_gate_hot = FALSE;
+				wj_gi_count (WJC_S2_GI_CHA_CTX);
+			}
 		}
 		if (COMPILE_WASM (cfg) && (mono_wasm_jit_s2 & 2) && cfg->wasm_jit_tier >= 2 && limit_override <= 0) {
 			double f = mono_wasm_jit_s2_site_freq (cfg);

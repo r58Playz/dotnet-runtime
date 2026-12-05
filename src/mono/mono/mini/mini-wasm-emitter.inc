@@ -10039,6 +10039,17 @@ vcall_nullchk_done:
 										wj_emit_fast_count (&body, WJC_FAST_VIC_W0);
 										wasm_op (&body, WASM_OP_BR); wasm_uleb (&body, 1);   /* -> $chit */
 									wasm_op (&body, WASM_OP_END);
+									{ extern int mono_wasm_jit_vsite_w0first;
+									  /* MONO_WASM_JIT_VSITE_W0FIRST (mini-wasm.c): way 0 never filled on this pthread -> the stub, whose
+									   * resolver publishes way 0 and the profile's observation; F9 only behind a filled way 0. The same
+									   * depth as the F9 miss's branch below: $cslow. */
+									  if (mono_wasm_jit_vsite_w0first) {
+										wj_count (WJC_VSITE_W0FIRST_SITES);
+										wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) vc_ic_idx);
+										wasm_op (&body, WASM_OP_I64_EQZ);
+										WJ_HINT2 (0, WJC_BRANCH_HINT_IC);
+										wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 1 + l0d);   /* -> $cslow */
+									  } }
 									/* plan2x F9 (vtable, base) -> f-slot, inline as in the full form: s1's route mix (typed-spindle,
 									 * 2026-10-04) put F9 + ways 1..N at 15.6% of executed virtual dispatch, too much to send to a call.
 									 * Ways 1..N, method identity, the AOT IC and the cold miss go to the stub. */

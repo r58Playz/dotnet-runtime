@@ -3976,6 +3976,8 @@ wj_vcall_pic_publish (gpointer ic, MonoVTable *vt, MonoMethod *target, gint32 fs
 		if (!p [k].key_fslot) { victim = k; least = 0; break; }
 		if (p [k].hits < least) { least = p [k].hits; victim = k; }
 	}
+	if (G_UNLIKELY (mono_wasm_jit_stats) && victim == 0 && !p [0].key_fslot)
+		mono_wasm_jit_count (WJC_PIC_W0_FILL);   /* MONO_WASM_JIT_VSITE_W0FIRST's census: a site's first fill here */
 	p [victim].target = target;
 	p [victim].hits = 1;
 	p [victim].mid_vt = NULL;   /* plan2x F4: a new method, so no vtable is known to resolve to it yet */
