@@ -2038,10 +2038,13 @@ int mono_wasm_jit_max_params = 24;
 int mono_wasm_jit_s2 = 3;   /* b4 census (2026-10-01, server tick, P-cores): -2.2% cycles, -7% calls on top of S0 (R387) */
 int mono_wasm_jit_s2_min = 64;          /* MONO_WASM_JIT_S2_MIN: root entries before its counts are trusted */
 int mono_wasm_jit_s2_hot_pct = 25;      /* MONO_WASM_JIT_S2_HOT_PCT: hot at >= this many calls per 100 root entries */
-/* MONO_WASM_JIT_S2_HOT_LIMIT: IL-byte limit at a hot site. 240 since 2026-12-01 (was 200): jbox2d's MathUtils.sinLUT is 206
- * IL bytes (findings M90); promoted with ARRAYCOPY and IKVM_STATIC_FINAL_CONST as one combination (MONO_WASM_JIT_ARRAYCOPY
- * has the numbers). */
-int mono_wasm_jit_s2_hot_limit = 240;
+/* MONO_WASM_JIT_S2_HOT_LIMIT: IL-byte limit at a hot site. 280 since 2026-12-04; 240 from 2026-12-01 (jbox2d's
+ * MathUtils.sinLUT is 206 IL bytes, findings M90; promoted with ARRAYCOPY and IKVM_STATIC_FINAL_CONST as one combination,
+ * MONO_WASM_JIT_ARRAYCOPY has the numbers); 200 before. 280 against 240 on the N100 proxy (Gracemont, cycles under perf E):
+ * jbox2d -2.7% (g47, n=6 a side; -3.9% / -1.1% within each tier-2 landing; AABB.combine inlines), mcgen -2.5% (g49, n=2,
+ * disjoint), mctick -0.9% (g49, n=3, overlapping). The M4's P-cores read jbox2d -0.4% (e95). Gates (e101, M4): 262n x2,
+ * 262u x2 and mcsr ok with 0 GC suspend timeouts; 8 / 8 mctick runs clean. */
+int mono_wasm_jit_s2_hot_limit = 280;
 int mono_wasm_jit_s2_hot_cost = 800;    /* MONO_WASM_JIT_S2_HOT_COST: inline_method's cost cap at a hot site */
 int mono_wasm_jit_s2_budget = 3000;     /* MONO_WASM_JIT_S2_BUDGET: IL bytes per root admitted above the static limit */
 int mono_wasm_jit_s2_cold = 1;          /* MONO_WASM_JIT_S2_COLD: 1 = never inline a site that never executed */
