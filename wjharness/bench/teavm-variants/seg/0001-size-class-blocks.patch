@@ -1,0 +1,634 @@
+Variant "seg" (wjharness tvseg): sgen's major-heap layout on TeaVM's linear-memory GC, to test whether size-class
+segregation is what costs mctick its L1D misses against TeaVM (findings: g42's +240 k heap-data misses a tick).
+Objects up to 8 KB are bump-allocated in 64 KB blocks, one size class per block (23 classes growing ~1.25-1.5x, like
+sgen marksweep's block_obj_sizes); larger objects take TeaVM's own chunk path, which also carves the blocks. The class
+choice and the bump are inline in GC.alloc, so an allocation makes the calls stock TeaVM's makes (Allocator.allocate ->
+GC.alloc) and only a block refill calls out. Before every heap walk each block's unused tail becomes a free chunk, and
+every collection leaves each class without a block, so mark / sweep / defragment see TeaVM's usual object-and-free-chunk
+heap. Defragment (every collection) slides survivors in address order, so a block's survivors stay grouped. Prints
+`[wj-seg] collection N, full before it F, size-class blocks carved M` at the first three collections and every 64th;
+variant "gccount" prints the same line with stock allocation (its arm is the same-tree control). Changes generated
+code: GC.alloc.
+
+diff --git a/core/src/main/java/org/teavm/runtime/GC.java b/core/src/main/java/org/teavm/runtime/GC.java
+index eb06695c6..525435a62 100644
+--- a/core/src/main/java/org/teavm/runtime/GC.java
++++ b/core/src/main/java/org/teavm/runtime/GC.java
+@@ -107,7 +107,590 @@ public final class GC {
+         firstDirectBuffer = buffer;
+     }
+ 
++    // wjharness arm tvseg (bench/teavm-variants/seg): sgen's major-heap layout on TeaVM. An object of up to SEG_MAX bytes is
++    // bump-allocated in a block of SEG_BLOCK bytes that holds only its size class (the classes grow by ~1.25-1.5x, like sgen's
++    // marksweep block_obj_sizes); larger objects take TeaVM's own path. Blocks are carved from the free chunks by that path.
++    // Before every heap walk each block's unused tail is written as a free chunk (segCloseAll), and every collection leaves
++    // every class without a block, so the heap stays a walkable sequence of objects and free chunks. Compaction slides live
++    // objects in address order, so a block's survivors stay together.
++    private static final int SEG_BLOCK = 65536;
++    private static final int SEG_MAX = 8192;
++    private static int segBlocks;
++    private static int segGcs;
++    private static int segFullGcs;
++    private static Address seg0p;
++    private static Address seg0l;
++    private static Address seg1p;
++    private static Address seg1l;
++    private static Address seg2p;
++    private static Address seg2l;
++    private static Address seg3p;
++    private static Address seg3l;
++    private static Address seg4p;
++    private static Address seg4l;
++    private static Address seg5p;
++    private static Address seg5l;
++    private static Address seg6p;
++    private static Address seg6l;
++    private static Address seg7p;
++    private static Address seg7l;
++    private static Address seg8p;
++    private static Address seg8l;
++    private static Address seg9p;
++    private static Address seg9l;
++    private static Address seg10p;
++    private static Address seg10l;
++    private static Address seg11p;
++    private static Address seg11l;
++    private static Address seg12p;
++    private static Address seg12l;
++    private static Address seg13p;
++    private static Address seg13l;
++    private static Address seg14p;
++    private static Address seg14l;
++    private static Address seg15p;
++    private static Address seg15l;
++    private static Address seg16p;
++    private static Address seg16l;
++    private static Address seg17p;
++    private static Address seg17l;
++    private static Address seg18p;
++    private static Address seg18l;
++    private static Address seg19p;
++    private static Address seg19l;
++    private static Address seg20p;
++    private static Address seg20l;
++    private static Address seg21p;
++    private static Address seg21l;
++    private static Address seg22p;
++    private static Address seg22l;
++
++    private static Address segRefill(int c, int size) {
++        segClose(c);
++        Address block = chunkAlloc(SEG_BLOCK).toAddress();   // may collect, which closes every class first
++        segBlocks++;
++        segSet(c, block.add(size), block.add(SEG_BLOCK));
++        return block;
++    }
++
++    private static void segTail(Address p, Address l) {
++        if (p.isLessThan(l)) {
++            FreeChunk tail = p.toStructure();
++            tail.classReference = 0;
++            tail.size = (int) (l.toLong() - p.toLong());
++        }
++    }
++
++    private static void segClose(int c) {
++        Address zero = Address.fromInt(0);
++        switch (c) {
++            case 0:
++                segTail(seg0p, seg0l);
++                seg0p = zero;
++                seg0l = zero;
++                break;
++            case 1:
++                segTail(seg1p, seg1l);
++                seg1p = zero;
++                seg1l = zero;
++                break;
++            case 2:
++                segTail(seg2p, seg2l);
++                seg2p = zero;
++                seg2l = zero;
++                break;
++            case 3:
++                segTail(seg3p, seg3l);
++                seg3p = zero;
++                seg3l = zero;
++                break;
++            case 4:
++                segTail(seg4p, seg4l);
++                seg4p = zero;
++                seg4l = zero;
++                break;
++            case 5:
++                segTail(seg5p, seg5l);
++                seg5p = zero;
++                seg5l = zero;
++                break;
++            case 6:
++                segTail(seg6p, seg6l);
++                seg6p = zero;
++                seg6l = zero;
++                break;
++            case 7:
++                segTail(seg7p, seg7l);
++                seg7p = zero;
++                seg7l = zero;
++                break;
++            case 8:
++                segTail(seg8p, seg8l);
++                seg8p = zero;
++                seg8l = zero;
++                break;
++            case 9:
++                segTail(seg9p, seg9l);
++                seg9p = zero;
++                seg9l = zero;
++                break;
++            case 10:
++                segTail(seg10p, seg10l);
++                seg10p = zero;
++                seg10l = zero;
++                break;
++            case 11:
++                segTail(seg11p, seg11l);
++                seg11p = zero;
++                seg11l = zero;
++                break;
++            case 12:
++                segTail(seg12p, seg12l);
++                seg12p = zero;
++                seg12l = zero;
++                break;
++            case 13:
++                segTail(seg13p, seg13l);
++                seg13p = zero;
++                seg13l = zero;
++                break;
++            case 14:
++                segTail(seg14p, seg14l);
++                seg14p = zero;
++                seg14l = zero;
++                break;
++            case 15:
++                segTail(seg15p, seg15l);
++                seg15p = zero;
++                seg15l = zero;
++                break;
++            case 16:
++                segTail(seg16p, seg16l);
++                seg16p = zero;
++                seg16l = zero;
++                break;
++            case 17:
++                segTail(seg17p, seg17l);
++                seg17p = zero;
++                seg17l = zero;
++                break;
++            case 18:
++                segTail(seg18p, seg18l);
++                seg18p = zero;
++                seg18l = zero;
++                break;
++            case 19:
++                segTail(seg19p, seg19l);
++                seg19p = zero;
++                seg19l = zero;
++                break;
++            case 20:
++                segTail(seg20p, seg20l);
++                seg20p = zero;
++                seg20l = zero;
++                break;
++            case 21:
++                segTail(seg21p, seg21l);
++                seg21p = zero;
++                seg21l = zero;
++                break;
++            case 22:
++                segTail(seg22p, seg22l);
++                seg22p = zero;
++                seg22l = zero;
++                break;
++            default:
++                break;
++        }
++    }
++
++    private static void segSet(int c, Address p, Address l) {
++        switch (c) {
++            case 0:
++                seg0p = p;
++                seg0l = l;
++                break;
++            case 1:
++                seg1p = p;
++                seg1l = l;
++                break;
++            case 2:
++                seg2p = p;
++                seg2l = l;
++                break;
++            case 3:
++                seg3p = p;
++                seg3l = l;
++                break;
++            case 4:
++                seg4p = p;
++                seg4l = l;
++                break;
++            case 5:
++                seg5p = p;
++                seg5l = l;
++                break;
++            case 6:
++                seg6p = p;
++                seg6l = l;
++                break;
++            case 7:
++                seg7p = p;
++                seg7l = l;
++                break;
++            case 8:
++                seg8p = p;
++                seg8l = l;
++                break;
++            case 9:
++                seg9p = p;
++                seg9l = l;
++                break;
++            case 10:
++                seg10p = p;
++                seg10l = l;
++                break;
++            case 11:
++                seg11p = p;
++                seg11l = l;
++                break;
++            case 12:
++                seg12p = p;
++                seg12l = l;
++                break;
++            case 13:
++                seg13p = p;
++                seg13l = l;
++                break;
++            case 14:
++                seg14p = p;
++                seg14l = l;
++                break;
++            case 15:
++                seg15p = p;
++                seg15l = l;
++                break;
++            case 16:
++                seg16p = p;
++                seg16l = l;
++                break;
++            case 17:
++                seg17p = p;
++                seg17l = l;
++                break;
++            case 18:
++                seg18p = p;
++                seg18l = l;
++                break;
++            case 19:
++                seg19p = p;
++                seg19l = l;
++                break;
++            case 20:
++                seg20p = p;
++                seg20l = l;
++                break;
++            case 21:
++                seg21p = p;
++                seg21l = l;
++                break;
++            case 22:
++                seg22p = p;
++                seg22l = l;
++                break;
++            default:
++                break;
++        }
++    }
++
++    private static void segPrint() {
++        segGcs++;
++        if (segGcs <= 3 || (segGcs & 63) == 0) {
++            Console.printString("[wj-seg] collection ");
++            Console.printInt(segGcs);
++            Console.printString(", full before it ");
++            Console.printInt(segFullGcs);
++            Console.printString(", size-class blocks carved ");
++            Console.printInt(segBlocks);
++            Console.printString("\n");
++        }
++    }
++
++    private static void segCloseAll() {
++        Address zero = Address.fromInt(0);
++        segTail(seg0p, seg0l);
++        seg0p = zero;
++        seg0l = zero;
++        segTail(seg1p, seg1l);
++        seg1p = zero;
++        seg1l = zero;
++        segTail(seg2p, seg2l);
++        seg2p = zero;
++        seg2l = zero;
++        segTail(seg3p, seg3l);
++        seg3p = zero;
++        seg3l = zero;
++        segTail(seg4p, seg4l);
++        seg4p = zero;
++        seg4l = zero;
++        segTail(seg5p, seg5l);
++        seg5p = zero;
++        seg5l = zero;
++        segTail(seg6p, seg6l);
++        seg6p = zero;
++        seg6l = zero;
++        segTail(seg7p, seg7l);
++        seg7p = zero;
++        seg7l = zero;
++        segTail(seg8p, seg8l);
++        seg8p = zero;
++        seg8l = zero;
++        segTail(seg9p, seg9l);
++        seg9p = zero;
++        seg9l = zero;
++        segTail(seg10p, seg10l);
++        seg10p = zero;
++        seg10l = zero;
++        segTail(seg11p, seg11l);
++        seg11p = zero;
++        seg11l = zero;
++        segTail(seg12p, seg12l);
++        seg12p = zero;
++        seg12l = zero;
++        segTail(seg13p, seg13l);
++        seg13p = zero;
++        seg13l = zero;
++        segTail(seg14p, seg14l);
++        seg14p = zero;
++        seg14l = zero;
++        segTail(seg15p, seg15l);
++        seg15p = zero;
++        seg15l = zero;
++        segTail(seg16p, seg16l);
++        seg16p = zero;
++        seg16l = zero;
++        segTail(seg17p, seg17l);
++        seg17p = zero;
++        seg17l = zero;
++        segTail(seg18p, seg18l);
++        seg18p = zero;
++        seg18l = zero;
++        segTail(seg19p, seg19l);
++        seg19p = zero;
++        seg19l = zero;
++        segTail(seg20p, seg20l);
++        seg20p = zero;
++        seg20l = zero;
++        segTail(seg21p, seg21l);
++        seg21p = zero;
++        seg21l = zero;
++        segTail(seg22p, seg22l);
++        seg22p = zero;
++        seg22l = zero;
++    }
++
+     public static RuntimeObject alloc(int size) {
++        // The class choice and the bump are inline so an allocation makes the calls TeaVM's own alloc makes
++        // (Allocator.allocate -> GC.alloc); only a refill calls out.
++        if (size > SEG_MAX) {
++            return chunkAlloc(size);
++        }
++        Address p;
++        Address next;
++        if (size <= 128) {
++            if (size <= 16) {
++                p = seg0p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg0l)) {
++                    seg0p = next;
++                } else {
++                    p = segRefill(0, size);
++                }
++            } else if (size <= 24) {
++                p = seg1p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg1l)) {
++                    seg1p = next;
++                } else {
++                    p = segRefill(1, size);
++                }
++            } else if (size <= 32) {
++                p = seg2p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg2l)) {
++                    seg2p = next;
++                } else {
++                    p = segRefill(2, size);
++                }
++            } else if (size <= 40) {
++                p = seg3p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg3l)) {
++                    seg3p = next;
++                } else {
++                    p = segRefill(3, size);
++                }
++            } else if (size <= 48) {
++                p = seg4p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg4l)) {
++                    seg4p = next;
++                } else {
++                    p = segRefill(4, size);
++                }
++            } else if (size <= 64) {
++                p = seg5p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg5l)) {
++                    seg5p = next;
++                } else {
++                    p = segRefill(5, size);
++                }
++            } else if (size <= 80) {
++                p = seg6p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg6l)) {
++                    seg6p = next;
++                } else {
++                    p = segRefill(6, size);
++                }
++            } else if (size <= 96) {
++                p = seg7p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg7l)) {
++                    seg7p = next;
++                } else {
++                    p = segRefill(7, size);
++                }
++            } else {
++                p = seg8p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg8l)) {
++                    seg8p = next;
++                } else {
++                    p = segRefill(8, size);
++                }
++            }
++        } else {
++            if (size <= 160) {
++                p = seg9p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg9l)) {
++                    seg9p = next;
++                } else {
++                    p = segRefill(9, size);
++                }
++            } else if (size <= 192) {
++                p = seg10p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg10l)) {
++                    seg10p = next;
++                } else {
++                    p = segRefill(10, size);
++                }
++            } else if (size <= 256) {
++                p = seg11p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg11l)) {
++                    seg11p = next;
++                } else {
++                    p = segRefill(11, size);
++                }
++            } else if (size <= 320) {
++                p = seg12p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg12l)) {
++                    seg12p = next;
++                } else {
++                    p = segRefill(12, size);
++                }
++            } else if (size <= 384) {
++                p = seg13p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg13l)) {
++                    seg13p = next;
++                } else {
++                    p = segRefill(13, size);
++                }
++            } else if (size <= 512) {
++                p = seg14p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg14l)) {
++                    seg14p = next;
++                } else {
++                    p = segRefill(14, size);
++                }
++            } else if (size <= 768) {
++                p = seg15p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg15l)) {
++                    seg15p = next;
++                } else {
++                    p = segRefill(15, size);
++                }
++            } else if (size <= 1024) {
++                p = seg16p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg16l)) {
++                    seg16p = next;
++                } else {
++                    p = segRefill(16, size);
++                }
++            } else if (size <= 1536) {
++                p = seg17p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg17l)) {
++                    seg17p = next;
++                } else {
++                    p = segRefill(17, size);
++                }
++            } else if (size <= 2048) {
++                p = seg18p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg18l)) {
++                    seg18p = next;
++                } else {
++                    p = segRefill(18, size);
++                }
++            } else if (size <= 3072) {
++                p = seg19p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg19l)) {
++                    seg19p = next;
++                } else {
++                    p = segRefill(19, size);
++                }
++            } else if (size <= 4096) {
++                p = seg20p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg20l)) {
++                    seg20p = next;
++                } else {
++                    p = segRefill(20, size);
++                }
++            } else if (size <= 6144) {
++                p = seg21p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg21l)) {
++                    seg21p = next;
++                } else {
++                    p = segRefill(21, size);
++                }
++            } else {
++                p = seg22p;
++                next = p.add(size);
++                if (next.add(MIN_CHUNK_SIZE).isLessThan(seg22l)) {
++                    seg22p = next;
++                } else {
++                    p = segRefill(22, size);
++                }
++            }
++        }
++        MemoryTrace.allocate(p, size);
++        return p.toStructure();
++    }
++
++    private static RuntimeObject chunkAlloc(int size) {
+         FreeChunk current = currentChunk;
+         Address next = current.toAddress().add(size);
+         if (!next.add(Structure.sizeOf(FreeChunk.class)).isLessThan(currentChunkLimit)) {
+@@ -186,6 +769,8 @@ public final class GC {
+     }
+ 
+     private static void collectGarbageImpl(int size) {
++        segCloseAll();
++        segPrint();
+         doCollectGarbage();
+ 
+         long minRequestedSize = 0;
+@@ -213,6 +798,9 @@ public final class GC {
+     }
+ 
+     private static void doCollectGarbage() {
++        if (isFullGC) {
++            segFullGcs++;
++        }
+         MemoryTrace.gcStarted(isFullGC);
+         if (!isFullGC) {
+             storeGapsInCardTable();
+@@ -250,6 +838,7 @@ public final class GC {
+ 
+     @Export(name = "teavm_gc_fixHeap")
+     public static void fixHeap() {
++        segCloseAll();
+         if (freeChunks > 0) {
+             currentChunk.classReference = 0;
+             currentChunk.size = (int) (currentChunkLimit.toLong() - currentChunk.toAddress().toLong());

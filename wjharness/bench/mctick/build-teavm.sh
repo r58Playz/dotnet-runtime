@@ -3,6 +3,10 @@
 # DIR/teavm-full/ (-O 3, the default) or DIR/teavm-simple/ (-O 1), each with wasm/mctick.wasm, its runtime JS,
 # mctick.html and mctick-data.zip. Called by build.sh; alone:
 #   wj bench/mctick/build-teavm [--out DIR] [--stage NAME] [-O 1|3] [-g] [--main CLASS] [--extra-src DIR]... [--extra-patch F.java]
+#     [--variant NAME]
+#
+# --variant NAME compiles with the TeaVM of `wj bench/teavm-cli --variant NAME` (bench/teavm-variants/NAME) into
+# DIR/teavm-full-NAME/ (or teavm-simple-NAME); run it with `j2d/run tvfull ... --tv-dir DIR/teavm-full-NAME`.
 #
 # --main / --extra-src / --extra-patch build another program over the same sources (bench/mcgen/build.sh: Mcgen, its
 # sources, and PatchGen run after PatchClasses with the same arguments); the page and file names stay mctick's.
@@ -13,7 +17,7 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/../../lib/env.sh"
-OUT="$WJ_STATE/arms/mctick"; STAGE=sa262n; OPT=3; DEBUG=(); MAIN=wjbench.mctick.Mctick; EXTRA_SRC=(); EXTRA_PATCH=""
+OUT="$WJ_STATE/arms/mctick"; STAGE=sa262n; OPT=3; DEBUG=(); MAIN=wjbench.mctick.Mctick; EXTRA_SRC=(); EXTRA_PATCH=""; VARIANT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) OUT=$(wj_abspath "$2"); shift 2 ;;
@@ -23,13 +27,15 @@ while [ $# -gt 0 ]; do
     --main) MAIN=$2; shift 2 ;;
     --extra-src) EXTRA_SRC+=("$(wj_abspath "$2")"); shift 2 ;;
     --extra-patch) EXTRA_PATCH=$(wj_abspath "$2"); shift 2 ;;
-    *) echo "usage: build-teavm.sh [--out DIR] [--stage NAME] [-O 1|3]" >&2; exit 1 ;;
+    --variant) VARIANT=$2; shift 2 ;;
+    *) echo "usage: build-teavm.sh [--out DIR] [--stage NAME] [-O 1|3] [--variant NAME]" >&2; exit 1 ;;
   esac
 done
 JDK25=$(need JAVA_HOME_25 "Minecraft 26.2's class files are Java 25")
 ST="$WJ_STATE/native/$STAGE"
-CLI="$WJ_STATE/arms/teavm-cli/teavm-cli-9be5eca57.jar"
-[ -f "$CLI" ] || { echo "no $CLI: run wj bench/teavm-cli" >&2; exit 1; }
+export TEAVM_CLI_DIR="$WJ_STATE/arms/teavm-cli${VARIANT:+-$VARIANT}"   # bench/teavm.sh compiles with it
+CLI="$TEAVM_CLI_DIR/teavm-cli-9be5eca57.jar"
+[ -f "$CLI" ] || { echo "no $CLI: run wj bench/teavm-cli${VARIANT:+ --variant $VARIANT}" >&2; exit 1; }
 LIBS=()
 while IFS= read -r j; do
   case "$j" in
@@ -49,6 +55,7 @@ ASMT=$(tr ':' '\n' < "$ST/cp.txt" | grep '/org/ow2/asm/asm-tree/' | head -1)
 
 # the arm's directory follows the optimization level: FULL -> teavm-full (tvfull), SIMPLE -> teavm-simple (tvsimple)
 case "$OPT" in 3) ARMDIR=teavm-full ;; 1) ARMDIR=teavm-simple ;; *) ARMDIR=teavm-o$OPT ;; esac
+ARMDIR="$ARMDIR${VARIANT:+-$VARIANT}"
 D="$OUT/$ARMDIR"; rm -rf "$D"; mkdir -p "$D/wasm"
 # ---- the data zip: class-path resources under res/, the save under world/
 TMP=$(mktemp -d "$WJ_RUNS/.tmp-mctick-data-XXXXXX"); trap 'rm -rf "$TMP"' EXIT

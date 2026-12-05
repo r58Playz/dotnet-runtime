@@ -1,0 +1,49 @@
+Variant "gccount" (wjharness tvgccount): stock TeaVM allocation plus variant seg's collection counter, so the seg
+experiment's control is built from the same tree and reports its collections. Prints `[wj-seg] collection N, full
+before it F, size-class blocks carved 0` at the first three collections and every 64th. Changes generated code: GC's
+collection entry only (one counter and a print), nothing on the allocation path.
+
+diff --git a/core/src/main/java/org/teavm/runtime/GC.java b/core/src/main/java/org/teavm/runtime/GC.java
+index eb06695c6..edf9ec3fe 100644
+--- a/core/src/main/java/org/teavm/runtime/GC.java
++++ b/core/src/main/java/org/teavm/runtime/GC.java
+@@ -107,6 +107,21 @@ public final class GC {
+         firstDirectBuffer = buffer;
+     }
+ 
++    // wjharness arm tvgccount (bench/teavm-variants/gccount): stock allocation, with variant seg's collection counter.
++    private static int segGcs;
++    private static int segFullGcs;
++
++    private static void segPrint() {
++        segGcs++;
++        if (segGcs <= 3 || (segGcs & 63) == 0) {
++            Console.printString("[wj-seg] collection ");
++            Console.printInt(segGcs);
++            Console.printString(", full before it ");
++            Console.printInt(segFullGcs);
++            Console.printString(", size-class blocks carved 0\n");
++        }
++    }
++
+     public static RuntimeObject alloc(int size) {
+         FreeChunk current = currentChunk;
+         Address next = current.toAddress().add(size);
+@@ -186,6 +201,7 @@ public final class GC {
+     }
+ 
+     private static void collectGarbageImpl(int size) {
++        segPrint();
+         doCollectGarbage();
+ 
+         long minRequestedSize = 0;
+@@ -213,6 +229,9 @@ public final class GC {
+     }
+ 
+     private static void doCollectGarbage() {
++        if (isFullGC) {
++            segFullGcs++;
++        }
+         MemoryTrace.gcStarted(isFullGC);
+         if (!isFullGC) {
+             storeGapsInCardTable();

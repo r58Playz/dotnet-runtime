@@ -185,3 +185,15 @@ patches and hashes. The patches, in short:
 
 After changing any of them: `wj bench/teavm-cli --force`, then rebuild the arms (`wj bench/jbox2d/build`,
 `wj bench/mctick/build`).
+
+**Variants** are experiments on TeaVM itself, kept apart from the reference arm. `wj bench/teavm-cli --variant NAME`
+applies `teavm-variants/NAME/*.patch` after 0001-0012 and writes `$WJ_STATE/arms/teavm-cli-NAME/` (its own worktree,
+`teavm-cli-src-NAME`); `wj bench/mctick/build-teavm --variant NAME` builds the mctick arm with that jar into
+`$WJ_STATE/arms/mctick/teavm-full-NAME/`, which `j2d/run tvfull ... --tv-dir <that dir>` runs. Build a control variant from
+the same tree too: the 2026-11-23 reference arm and a 2026-12-04 build of the same patches differ by 940 KB outside the code
+section. Each patch file starts with a paragraph saying what it changes and in which generated code.
+
+| variant | what | result |
+|---|---|---|
+| `seg` | sgen marksweep's layout: objects up to 8 KB bump-allocated in 64 KB blocks of one size class (23 classes) | mctick on Gracemont: L1D misses +7%, field miss rate 6.4 -> 7.5%, cycles level (g52, findings "tvseg") |
+| `gccount` | stock allocation plus `seg`'s collection counter: its control | |

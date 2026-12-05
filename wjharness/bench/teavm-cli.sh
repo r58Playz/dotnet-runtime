@@ -2,7 +2,10 @@
 # Build the TeaVM every TeaVM arm in this harness compiles with, pinned to the LAST commit that has TeaVM's
 # linear-memory wasm backend, plus the harness's patches, into $WJ_STATE/arms/teavm-cli/.
 #
-#   wj bench/teavm-cli [--force]
+#   wj bench/teavm-cli [--force] [--variant NAME]
+#
+# --variant NAME also applies bench/teavm-variants/NAME/*.patch (after the fixes) and writes the jars to
+# $WJ_STATE/arms/teavm-cli-NAME/, from its own worktree; an arm built with `build-teavm.sh --variant NAME` uses them.
 #
 # Why a pin and not upstream: TeaVM deleted its linear-memory ("legacy") wasm and WASI backends in d83fab4ae
 # (2026-03-14, "Remove legacy Wasm and WASI backends"; the leftovers went in c552cbb9f), so master and every release
@@ -21,16 +24,28 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/../lib/env.sh"
 PIN=9be5eca57
-OUT="$WJ_STATE/arms/teavm-cli"
+FORCE=""; VARIANT=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --force) FORCE=1; shift ;;
+    --variant) VARIANT=$2; shift 2 ;;
+    *) echo "usage: teavm-cli.sh [--force] [--variant NAME]" >&2; exit 1 ;;
+  esac
+done
+OUT="$WJ_STATE/arms/teavm-cli${VARIANT:+-$VARIANT}"
 JAR="$OUT/teavm-cli-$PIN.jar"
 PATCHES=("$HERE"/teavm-patches/*.patch)
-[[ -f "$JAR" && "${1:-}" != "--force" ]] && { echo "$JAR exists (--force rebuilds)"; exit 0; }
+if [ -n "$VARIANT" ]; then
+  [ -d "$HERE/teavm-variants/$VARIANT" ] || { echo "no bench/teavm-variants/$VARIANT" >&2; exit 1; }
+  PATCHES+=("$HERE/teavm-variants/$VARIANT"/*.patch)
+fi
+[[ -f "$JAR" && -z "$FORCE" ]] && { echo "$JAR exists (--force rebuilds)"; exit 0; }
 : "${TEAVM_DIR:?set TEAVM_DIR (a TeaVM checkout that has commit $PIN)}"
 git -C "$TEAVM_DIR" cat-file -e "$PIN^{commit}" 2>/dev/null || { echo "TEAVM_DIR=$TEAVM_DIR lacks $PIN; git fetch there" >&2; exit 1; }
 JH="${JAVA_HOME_21:-${JAVA_HOME_17:-}}"
 [[ -x "$JH/bin/java" ]] || { echo "TeaVM $PIN builds with JDK 17 or 21: set JAVA_HOME_21" >&2; exit 1; }
 
-WT="$WJ_RUNS/.tmp/teavm-cli-src"
+WT="$WJ_RUNS/.tmp/teavm-cli-src${VARIANT:+-$VARIANT}"
 mkdir -p "$WJ_RUNS/.tmp" "$OUT"
 if [ ! -e "$WT/.git" ]; then
   git -C "$TEAVM_DIR" worktree prune
