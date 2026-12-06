@@ -11029,7 +11029,11 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						gboolean gi_trap = G_UNLIKELY (mono_wasm_jit_cha_trust == 5) && gi_cm_bb;
 						if (G_UNLIKELY (mono_wasm_jit_cha_trust == 5) && !gi_cm_bb)
 							mono_atomic_inc_i32 (&mono_wasm_jit_cha_trap_n [1]);
-						MONO_EMIT_NEW_PCONST (cfg, gi_areg, gi_trap ? (gpointer) &mono_wasm_jit_cha_never_word : (gpointer) gi_cha);
+						/* CHA_DEOPT=4 / 5 (instruments, mini-wasm.c): a guard U would split on reads the never-set word too, so no
+						 * activation deopts and G is code only */
+						gboolean gi_never = G_UNLIKELY (mono_wasm_jit_cha_deopt >= 4) && mono_wasm_jit_cha_trust == 0 && gi_cm_bb &&
+							!cfg->header->num_clauses;
+						MONO_EMIT_NEW_PCONST (cfg, gi_areg, (gi_trap || gi_never) ? (gpointer) &mono_wasm_jit_cha_never_word : (gpointer) gi_cha);
 						MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADI4_MEMBASE, gi_wreg, gi_areg, 0);
 						MonoInst *gi_wload = cfg->cbb->last_ins;   /* the word load (CHA_DEOPT's positive control) */
 						if (G_UNLIKELY (mono_wasm_jit_cha_trust == 4))
@@ -11053,7 +11057,7 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						 * its own and a word still 0 (a set one would deopt every activation). The load is recorded for the
 						 * positive control (3), which has U read it as set. */
 						if (G_UNLIKELY (mono_wasm_jit_cha_deopt) && mono_wasm_jit_cha_trust == 0 && gi_cm_bb &&
-						    !*(volatile gint32 *) gi_cha && !cfg->header->num_clauses) {
+						    (gi_never || !*(volatile gint32 *) gi_cha) && !cfg->header->num_clauses) {
 							cfg->wasm_cha_deopt = g_slist_prepend_mempool (cfg->mempool, cfg->wasm_cha_deopt, gi_cm_bb);
 							cfg->wasm_cha_dload = g_slist_prepend_mempool (cfg->mempool, cfg->wasm_cha_dload, gi_wload);
 						}

@@ -971,7 +971,10 @@ int mono_wasm_jit_cha_miss_mid = 3;
  * locals and frame. 1 = on, and a body's first deopt queues its method for re-emission (mono_wasm_jit_cha_deopt_reemit,
  * interp.c), whose compile sees the flipped word set and keeps that guard's miss path; 2 = on without the re-emission (an
  * instrument: G keeps running); 3 = the positive control, as 2 with U reading every such guard word as set, so every activation
- * that reaches one finishes in G. 0 = off. */
+ * that reaches one finishes in G. 4 and 5 are instruments, never configurations: every such guard (U's and G's) reads
+ * mono_wasm_jit_cha_never_word, so nothing deopts and G is code only (4: what G's presence costs U); 5 also sets every declared
+ * local to 0 at G's entry, so no value of U's is live into G (5 against 4: the live ranges G's dispatcher extends to the stubs).
+ * Both trust a flipped word, as CHA_TRUST=5 does. 0 = off. */
 int mono_wasm_jit_cha_deopt = 0;
 /* bodies split into U and G, deopt stubs, bodies refused, (unused: deopts are counted per body, mono_wasm_jit_ug_recs), re-emissions
  * queued, deopts of a method with no descriptor */
@@ -1795,7 +1798,7 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_cha_depchk, "MONO_WASM_JIT_CHA_DEPCHK", 0, 31)
 	WJ_T2_KNOB (mono_wasm_jit_cha_census, "MONO_WASM_JIT_CHA_CENSUS", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_cha_miss_mid, "MONO_WASM_JIT_CHA_MISS_MID", 0, 3)
-	WJ_T2_KNOB (mono_wasm_jit_cha_deopt, "MONO_WASM_JIT_CHA_DEOPT", 0, 3)
+	WJ_T2_KNOB (mono_wasm_jit_cha_deopt, "MONO_WASM_JIT_CHA_DEOPT", 0, 5)
 	WJ_T2_KNOB (mono_wasm_jit_cha_fb_slim, "MONO_WASM_JIT_CHA_FB_SLIM", 0, 2)
 	WJ_T2_KNOB (mono_wasm_jit_cha_fb_nogc, "MONO_WASM_JIT_CHA_FB_NOGC", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_idhash, "MONO_WASM_JIT_IDHASH", 0, 3)

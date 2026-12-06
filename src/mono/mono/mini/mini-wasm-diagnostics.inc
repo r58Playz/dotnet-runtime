@@ -1390,7 +1390,7 @@ mono_wasm_jit_dump_stats (void)
 							top [uk]->nstubs, top [uk]->tier, top [uk]->flag, top [uk]->name);
 				  }
 				  if (mono_wasm_jit_cha_deopt)
-					printf ("[wasm-jit chadeopt] bodies split into U and G=%lld deopt stubs=%lld bodies refused=%lld deopts executed=%lld re-emissions queued=%lld without a descriptor=%lld (cha_deopt=%d: 1 on, 2 without re-emission, 3 U reads each such guard word as set)\n",
+					printf ("[wasm-jit chadeopt] bodies split into U and G=%lld deopt stubs=%lld bodies refused=%lld deopts executed=%lld re-emissions queued=%lld without a descriptor=%lld (cha_deopt=%d: 1 on, 2 without re-emission, 3 U reads each such guard word as set, 4 and 5 G code only)\n",
 						(long long) mono_wasm_jit_cha_deopt_n [0], (long long) mono_wasm_jit_cha_deopt_n [1],
 						(long long) mono_wasm_jit_cha_deopt_n [2], (long long) mono_wasm_jit_cha_deopt_n [3],
 						(long long) mono_wasm_jit_cha_deopt_n [4], (long long) mono_wasm_jit_cha_deopt_n [5], mono_wasm_jit_cha_deopt); }

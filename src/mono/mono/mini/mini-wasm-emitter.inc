@@ -12357,6 +12357,24 @@ vcall_compact_done:   /* typed-spindle C1: a compact site skips straight here, i
 			int _k;
 			wasm_op (&body, WASM_OP_UNREACHABLE);   /* U never falls out of its structure */
 			wasm_op (&body, WASM_OP_END);           /* end $toG: a stub left U with $blk set */
+			{ extern int mono_wasm_jit_cha_deopt;
+			  if (mono_wasm_jit_cha_deopt == 5) {
+				/* CHA_DEOPT=5 (an instrument: G is never entered): no value of U's is live into G */
+				int _g, _l, _x = nwparams;
+				for (_g = 0; _g < 4; ++_g) {
+					for (_l = 0; _l < (int) groups [_g].count; ++_l, ++_x) {
+						if (_x == dispatch_idx)
+							continue;
+						switch (_g) {
+						case 0: wasm_i32_const (&body, 0); break;
+						case 1: wasm_i64_const (&body, 0); break;
+						case 2: wasm_f32_const (&body, 0.0f); break;
+						default: wasm_f64_const (&body, 0.0); break;
+						}
+						wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) _x);
+					}
+				}
+			  } }
 			for (_k = 0; _k < wj_ug_ndl; ++_k) {
 				MonoInst *_di = wj_ug_dl [_k], *_dn = _di->next, *_dp = _di->prev;
 				*_di = wj_ug_dsave [_k];
