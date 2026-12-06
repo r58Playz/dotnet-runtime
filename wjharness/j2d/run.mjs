@@ -1,6 +1,6 @@
 // jbox2d three-way capture: ONE run of one arm under perf, windowed on the bench's own batch lines.
 //
-//   wj j2d/run <ours|teavm|hotspot> <outdir> [--events A|A4|B|C|D|L|E|ET|EB|EF|EM|EL] [--timeout 240] [--no-attr]
+//   wj j2d/run <ours|teavm|hotspot> <outdir> [--events A|A4|B|C|D|L|E|ET|EB|EF|EM|ED|ES|EL|EI] [--timeout 240] [--no-attr]
 //   wj j2d/run <ours|tvfull|hs<N>> <outdir> --bench mctick ...   the Minecraft 26.2 server tick (wjharness/bench/mctick):
 //           the same arms, windows and event sets over mctick's batches of ticks instead of jbox2d's steps. ours runs
 //           ?bench&jar=mctick.jar on a copy of the 262n seed (its OPFS holds 26.2 and the save), HotSpot runs
@@ -91,7 +91,7 @@ const CJ = /^cj(gc)?(\d+)$/.exec(arm || "");
 const CLR_ENVS = { clr: "ikvm-clr10/env.sh", clrrelink: "ikvm-clr10-relink/env-relink.sh", clrclassic: "ikvm-clr10/env-classic.sh" };
 const CLR = MC ? CLR_ENVS[arm] : undefined;
 if (!(["ours", ...Object.keys(TEAVM_DIRS)].includes(arm) || /^hs\d+$/.test(arm || "") || CJ || CLR) || !outdir) {
-  console.error("usage: run.mjs <ours|tvfull|tvsimple|tvfull60|tvsimple60|teavm|hs<N>|cj<V>|cjgc<V>|clr|clrrelink|clrclassic (mctick)> <outdir> [--events A|A4|B|C|D|L|E|ET|EB|EF|EM|EL] [--timeout S] [--no-attr] [--no-perf] [--no-jitdump]"
+  console.error("usage: run.mjs <ours|tvfull|tvsimple|tvfull60|tvsimple60|teavm|hs<N>|cj<V>|cjgc<V>|clr|clrrelink|clrclassic (mctick)> <outdir> [--events A|A4|B|C|D|L|E|ET|EB|EF|EM|ED|ES|EL|EI] [--timeout S] [--no-attr] [--no-perf] [--no-jitdump]"
     + " [--stop-after N] [--knob K=V (ours)] [--dumps (ours: dumpWasmJit at batch 1 and 12)] [--perf-extra 'ARGS'] [--js-flags-extra 'F1,F2' (browser arms: appended to V8's --js-flags)] [--tv-dir DIR (a TeaVM arm's served directory, e.g. a split-teavm.py output)]");
   process.exit(1);
 }
@@ -224,7 +224,8 @@ const EVENTS = {
     `${A}/icache.misses,period=200003/u`,
   ],
   // EB: ET's bad speculation by cause (M92 l6: 2x TeaVM's on mctick with half its calls), in slots (mispredicts vs machine
-  // clears), then conditional and indirect mispredicts and memory-ordering clears. (machine_clears.count is a cpu_core name.)
+  // clears), then conditional and indirect mispredicts and memory-ordering clears, with a jitdump for fe/cycfn --event.
+  // (machine_clears.count is a cpu_core name.)
   EB: [
     `${A}/instructions,period=20000003/u`,
     `${A}/cycles,period=8000009/u`,
@@ -255,6 +256,33 @@ const EVENTS = {
     `${A}/mem_load_uops_retired.l2_miss,period=10007/upp`,
     `${A}/mem_uops_retired.all_loads,period=8000009/upp`,
   ],
+  // ED: Gracemont's back-end stall by cause, in cycles: retirement blocked behind the oldest load for any reason, behind an
+  // L1D miss, a dTLB miss (an STLB hit) and a page walk (ld_head.*_at_ret), completed dTLB load walks (a count: walk_active
+  // and walk_pending are cpu_core-only, and perf refuses the whole set on cpu_atom with them), and load stalls served by DRAM.
+  // The 2026-11-19 P-core split put ours' dTLB walks at 8.6 against TeaVM's 1.8 M cycles a tick; no E set counted them.
+  ED: [
+    `${A}/instructions,period=20000003/u`,
+    `${A}/cycles,period=8000009/u`,
+    `${A}/ld_head.any_at_ret,period=4000037/u`,
+    `${A}/ld_head.l1_miss_at_ret,period=4000037/u`,
+    `${A}/ld_head.dtlb_miss_at_ret,period=2000003/u`,
+    `${A}/ld_head.pgwalk_at_ret,period=2000003/u`,
+    `${A}/dtlb_load_misses.walk_completed,period=20011/u`,
+    `${A}/mem_bound_stalls.load_dram_hit,period=2000003/u`,
+  ],
+  // ES: where the stores go and whether they stall (fe/stores.py), PEBS with data addresses as EM and a jitdump: every store
+  // sampled (~0.6-0.8 G stores / s on mctick at ~12 ms a tick: 400009 is ~1.5-2 k samples / s, under the 3,000 / s throttle), the L1D load misses as in EM, and
+  // the cycles the scheduler held uops because the store buffer was full (and for any reason). The question (2026-12-05): how much
+  // of ours' store traffic and L1D misses fall on the linear-memory frames (one pin slot per ref vreg, no slot sharing:
+  // LivingEntity.baseTick's frame is 3,360 B), against TeaVM's shadow stack.
+  ES: [
+    `${A}/instructions,period=20000003/u`,
+    `${A}/cycles,period=8000009/u`,
+    `${A}/mem_uops_retired.all_stores,period=400009/upp`,
+    `${A}/mem_load_uops_retired.l1_miss,period=100003/upp`,
+    `${A}/mem_scheduler_block.st_buf,period=2000003/u`,
+    `${A}/mem_scheduler_block.all,period=2000003/u`,
+  ],
   // EL: EM with every LOAD sampled finely enough for jbox2d's short window (fe/emiss --event loads): ~3.4 G loads / s on
   // Gracemont (ours, M93 l13), so 2000003 stays under the 3-a-ms throttle; the L1D miss event as in EM.
   EL: [
@@ -262,6 +290,19 @@ const EVENTS = {
     `${A}/cycles,period=8000009/u`,
     `${A}/mem_uops_retired.all_loads,period=2000003/upp`,
     `${A}/mem_load_uops_retired.l1_miss,period=100003/upp`,
+  ],
+  // EI: executed WORK by function (fe/cycfn.py --event instructions | loads | stores, --vs another arm), and a jitdump. E samples
+  // instructions every 20 M, ~4 k samples a mctick window: too coarse to place a 2 M-a-tick difference between two arms of ours.
+  // Here every 2 M (~1.8 k samples / s at ~3.6 G instructions / s), loads and stores PEBS at the same period (~600 / ~350 a
+  // second on mctick), with data addresses and the window-edge maps as EM (fe/emiss --event all_loads: loads by region and form;
+  // fe/stores: stores by region). The question (2026-12-05): which functions execute g59's +2.05 M instructions and +0.7 M loads
+  // a tick of CHA_TRUST=0 over 2.
+  EI: [
+    `${A}/instructions,period=2000003/u`,
+    `${A}/cycles,period=8000009/u`,
+    `${A}/mem_uops_retired.all_loads,period=2000003/upp`,
+    `${A}/mem_uops_retired.all_stores,period=2000003/upp`,
+    `${A}/br_inst_retired.near_call,period=200003/u`,
   ],
 }[SET];
 if (!EVENTS) { console.error(`unknown event set ${SET}`); process.exit(1); }
@@ -311,7 +352,7 @@ function onLine(text) {
     // stop at STOP_AFTER when the build runs more batches than that (teavm-baseline: 600; no checksum then)
     if (Number(m[1]) === STOP_AFTER && STOP_AFTER < Number(m[2])) { done = true; stoppedEarly = true; }
     if (DUMPS && (Number(m[1]) === WA || Number(m[1]) === WB)) dumpQueue.push(Number(m[1]));
-    if ((SET === "EM" || SET === "EL") && (Number(m[1]) === WA || Number(m[1]) === WB)) snapMaps(Number(m[1]) === WA ? "benchStart" : "benchEnd");
+    if ((SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI") && (Number(m[1]) === WA || Number(m[1]) === WB)) snapMaps(Number(m[1]) === WA ? "benchStart" : "benchEnd");
   }
   m = text.match(/\[bench\] mean ([\d.]+) ms\/(step|tick|chunk)/); if (m) mean = Number(m[1]);
   m = text.match(/\[bench\] checksum (-?\d+)/); if (m) { checksum = m[1]; done = true; }
@@ -454,13 +495,13 @@ if (HS && MC) {
     "--disable-sync", "--disable-background-networking", "--disable-client-side-phishing-detection",
     "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
     "--ignore-gpu-blocklist", "--use-gl=angle", `--use-angle=${angleBackend()}`,
-    `--js-flags=--stack-trace-limit=64,--no-logfile-per-isolate,--logfile=+${XCPROF || XC_JIT ? ",--perf-basic-prof" : ""}${XCPROF_JIT || XC_JIT ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}${opt("js-flags-extra") ? "," + opt("js-flags-extra") : ""}${PERF && JITDUMP && (SET === "A" || SET === "C" || SET === "D" || SET === "L" || SET === "EM" || SET === "EL") ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}`,  // jitdump only where the ledger needs it (A, C's call-site census, D's stalls by function); the logfile pair stops --perf-prof's implied --log writing isolate-*.log into the cwd (lib/mcdrive.mjs launchGame)
+    `--js-flags=--stack-trace-limit=64,--no-logfile-per-isolate,--logfile=+${XCPROF || XC_JIT ? ",--perf-basic-prof" : ""}${XCPROF_JIT || XC_JIT ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}${opt("js-flags-extra") ? "," + opt("js-flags-extra") : ""}${PERF && JITDUMP && (SET === "A" || SET === "C" || SET === "D" || SET === "L" || SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EB") ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}`,  // jitdump only where a by-function reader needs it (A, C's call-site census, D's stalls by function, EB's mispredicts by function: fe/cycfn --event); the logfile pair stops --perf-prof's implied --log writing isolate-*.log into the cwd (lib/mcdrive.mjs launchGame)
     "about:blank"];
   delete env.WAYLAND_DISPLAY; delete env.XDG_SESSION_TYPE;
   env.__J2D_PROFILE = prof;
 }
 
-const perfArgs = PERF ? ["record", "-q", "-k", "1", ...(SET === "L" ? ["-j", "any_call,u"] : []), ...(SET === "EM" || SET === "EL" ? ["-d"] : []), ...PERF_EXTRA, "-e", EVENTS.join(","), "-o", join(outdir, "perf.data"), "--", ...cmd] : cmd;
+const perfArgs = PERF ? ["record", "-q", "-k", "1", ...(SET === "L" ? ["-j", "any_call,u"] : []), ...(SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" ? ["-d"] : []), ...PERF_EXTRA, "-e", EVENTS.join(","), "-o", join(outdir, "perf.data"), "--", ...cmd] : cmd;
 const exe = PERF ? "perf" : perfArgs.shift();
 writeFileSync(join(outdir, "cmd.txt"), [exe, ...perfArgs].join(" ") + "\n");
 // detached: perf and the workload get their own process group, so the teardown signals exactly them. cwd outdir: the

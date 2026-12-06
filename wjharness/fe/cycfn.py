@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fe/cycfn.py <rundir> [<rundir> ...] [--vs <rundir>[,<rundir> ...]] [--top N] [--full | --tier] -- cycles a step by FUNCTION on the
+"""fe/cycfn.py <rundir> [<rundir> ...] [--vs <rundir>[,<rundir> ...]] [--top N] [--full | --tier] [--event KEY] -- cycles a step by FUNCTION on the
 bench thread inside window.json's window, from a `j2d/run --events EM` capture that kept its jitdump (the EM set samples
 `cycles`, period 8000009, not PEBS: a sample may skid to a later instruction, so read functions, not instructions).
 
@@ -16,18 +16,24 @@ information (generation-1 dispatch stubs exist only under lazy linking), not a m
 
 --tier keys every sample by the code's tier instead: `liftoff` / `turbofan` (a jitdump record with V8's suffix), `other jit`
 (a record without one: JS, V8's own stubs) or `native`. Liftoff code in the window is wasm a worker has not tiered up yet,
-or a module instantiated late (a re-frame, a late tier-2 publication)."""
+or a module instantiated late (a re-frame, a late tier-2 publication).
+
+--event KEY ranks another sampled event the same way, KEY as j2d/counts.py names it (`misp_cond`, `misp_indirect`,
+`badspec_misp_slots` from --events EB; `icache_misses` from ET; `instructions`, `loads`, `stores`, `near_call` from EI, which
+samples each every ~2 M so a difference of ~1 M a step between two arms of ours places): events a step by function. ET / EB
+are not PEBS, and a mispredict's sample lands after the branch, so again functions, not instructions."""
 import collections, glob, json, os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "lib")); import paths  # noqa: E402,F401
 import perfread  # noqa: E402
 from jitindex import JitIndex  # noqa: E402
-from counts import run_counts  # noqa: E402
+from counts import run_counts, key_of  # noqa: E402
 
 SUFFIX = re.compile(r'-\d+-(turbofan|liftoff)$')
 FULL = False
 TIER = False
+EVENT = None
 TIERED = re.compile(r'-\d+-(turbofan|liftoff)$')
 
 
@@ -54,8 +60,13 @@ def per_run(d):
     if not idx:
         sys.exit(f'{d}: no jitdump (a run taken with --no-jitdump cannot be read by function)')
     pd = os.path.join(d, 'perf.data')
-    cyc = {i: x['period'] for i, x in enumerate(perfread.attrs(pd)) if x['name'].endswith('/cycles') or
-           re.search(r'/cycles(,|/)', x['name'])}
+    if EVENT:
+        cyc = {i: x['period'] for i, x in enumerate(perfread.attrs(pd)) if key_of(x['name']) == EVENT}
+        if not cyc:
+            sys.exit(f'{d}: no {EVENT} event in perf.data')
+    else:
+        cyc = {i: x['period'] for i, x in enumerate(perfread.attrs(pd)) if x['name'].endswith('/cycles') or
+               re.search(r'/cycles(,|/)', x['name'])}
     if not cyc:
         sys.exit(f'{d}: no cycles event in perf.data (take it with --events EM)')
     fn = collections.Counter()
@@ -85,7 +96,7 @@ def arm(dirs):
             print(f'{d}: not ok, skipped')
             continue
         runs.append(f)
-        print(f'{d}: {sum(f.values()) / 1e6:.2f} M cycles a step')
+        print(f'{d}: {sum(f.values()) / 1e6:.2f} M {EVENT or "cycles"} a step')
     if not runs:
         sys.exit('no ok run in an arm')
     avg = collections.Counter()
@@ -96,29 +107,30 @@ def arm(dirs):
 
 
 def main():
-    global FULL, TIER
+    global FULL, TIER, EVENT
     a = sys.argv[1:]
+    EVENT = a[a.index('--event') + 1] if '--event' in a else None
     FULL = '--full' in a
     TIER = '--tier' in a
     top = int(a[a.index('--top') + 1]) if '--top' in a else 40
     vs = []
     if '--vs' in a:
         vs = [x for x in a[a.index('--vs') + 1].split(',') if x]
-    skip = {'--top', '--vs'}
+    skip = {'--top', '--vs', '--event'}
     dirs = [x for i, x in enumerate(a) if not x.startswith('--') and not (i and a[i - 1] in skip)]
     A = arm(dirs)
     ta = sum(A.values())
     if not vs:
-        print(f'== {len(dirs)} run(s): {ta / 1e6:.2f} M cycles a step')
+        print(f'== {len(dirs)} run(s): {ta / 1e6:.2f} M {EVENT or "cycles"} a step')
         for k, v in A.most_common(top):
             print(f'  {v / 1e6:8.3f} M {v / ta:6.1%}  {k[:120]}')
         return
     B = arm(vs)
     tb = sum(B.values())
-    print(f'== first arm {ta / 1e6:.2f} M, --vs arm {tb / 1e6:.2f} M cycles a step: difference {(ta - tb) / 1e6:+.2f} M')
+    print(f'== first arm {ta / 1e6:.2f} M, --vs arm {tb / 1e6:.2f} M {EVENT or "cycles"} a step: difference {(ta - tb) / 1e6:+.2f} M')
     keys = set(A) | set(B)
     diff = sorted(keys, key=lambda k: -(A[k] - B[k]))
-    print('  largest excess in the first arm (M cycles a step: first, --vs, difference, share of the total difference):')
+    print(f'  largest excess in the first arm (M {EVENT or "cycles"} a step: first, --vs, difference, share of the total difference):')
     for k in diff[:top]:
         print(f'  {A[k] / 1e6:8.3f} {B[k] / 1e6:8.3f} {(A[k] - B[k]) / 1e6:+8.3f} {(A[k] - B[k]) / max(1, ta - tb):6.1%}  {k[:110]}')
     print('  largest excess in the --vs arm:')

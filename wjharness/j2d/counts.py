@@ -36,14 +36,19 @@ NAMES = {   # perf evlist names -> short keys
     'topdown_fe_bound.icache': 'fe_icache_slots', 'topdown_fe_bound.itlb': 'fe_itlb_slots',
     'topdown_fe_bound.branch_resteer': 'fe_resteer_slots', 'topdown_fe_bound.branch_detect': 'fe_detect_slots',
     'topdown_fe_bound.frontend_bandwidth': 'fe_bandwidth_slots',
+    # ED (Gracemont): cycles retirement waits on the oldest load, by why; walk cycles; load stalls served by DRAM
+    'ld_head.any_at_ret': 'ldhead_any_cyc', 'ld_head.l1_miss_at_ret': 'ldhead_l1miss_cyc',
+    'ld_head.dtlb_miss_at_ret': 'ldhead_dtlb_cyc', 'ld_head.pgwalk_at_ret': 'ldhead_pgwalk_cyc',
+    'mem_bound_stalls.load_dram_hit': 'load_stall_dram_cycles',
+    # ES (Gracemont): cycles the scheduler blocked uops on a full store buffer / for any reason
+    'mem_scheduler_block.st_buf': 'stbuf_block_cyc', 'mem_scheduler_block.all': 'sched_block_cyc',
 }
 
 
 def key_of(name):
-    for k, v in NAMES.items():
-        if k in name:
-            return v
-    return name
+    """The longest NAMES key inside the perf event name (mem_bound_stalls.load is inside .load_dram_hit)."""
+    k = max((k for k in NAMES if k in name), key=len, default=None)
+    return NAMES[k] if k else name
 
 
 def throttles(path, at, tid, t0, t1):
