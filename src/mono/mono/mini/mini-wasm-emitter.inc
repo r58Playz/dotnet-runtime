@@ -2969,6 +2969,27 @@ mono_wasm_emit_method (MonoCompile *cfg)
 {
 #ifdef HOST_BROWSER
 	if (mono_wasm_jit_verbose >= 2) { printf ("WASM_JIT_EMIT_ENTER %s opt=0x%x\n", cfg->method ? cfg->method->name : "?", (unsigned) cfg->opt); }
+	if (G_UNLIKELY (cfg->wasm_cha_zero != NULL)) {
+		/* MONO_WASM_JIT_CHA_TRUST=4 (an instrument, mini-wasm.c): mono's passes saw each guard's word load; the wasm gets the
+		 * constant 0, so V8 folds the compare and the branch and drops the miss path (machine-optimization-reducer.h
+		 * REDUCE(Branch)). Whatever a pass made of the load (a MEM load, a copy of an earlier one), its dreg is the word. */
+		extern gint32 mono_wasm_jit_cha_zero_n [2];
+		GSList *zl;
+		for (zl = cfg->wasm_cha_zero; zl; zl = zl->next) {
+			MonoInst *zi = (MonoInst *) zl->data;
+			if (zi->opcode == OP_ICONST)
+				continue;   /* an earlier emission of this cfg rewrote it */
+			if (zi->opcode == OP_NOP || zi->dreg < 0) {
+				mono_atomic_inc_i32 (&mono_wasm_jit_cha_zero_n [1]);
+				continue;
+			}
+			zi->opcode = OP_ICONST;
+			zi->inst_c0 = 0;
+			zi->sreg1 = zi->sreg2 = -1;
+			zi->type = STACK_I4;
+			mono_atomic_inc_i32 (&mono_wasm_jit_cha_zero_n [0]);
+		}
+	}
 #endif
 	/* Compile-time accounting (Part 2): wj_gen_t0 = bytecode-GENERATION start (100ns ticks); wj_inst_ms =
 	 * the JS WebAssembly.Module/Instance time for THIS compile (written by mono_wasm_jit_instantiate_local).

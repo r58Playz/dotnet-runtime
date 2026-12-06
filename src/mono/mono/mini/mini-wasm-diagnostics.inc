@@ -1363,6 +1363,10 @@ mono_wasm_jit_dump_stats (void)
 					printf ("[wasm-jit chadep] bodies=%d after-call checks=%d entry checks=%d elided-site marks=%d handlers unchecked=%d executed=%lld (cha_depchk=%d: 1 a word per body, 2 one shared word, 4 planned, 8 counted, 16 dense words; cha_trust=%d: an instrument, bodies whose guards CHA_TRUST=1 or 3 dropped)\n",
 						mono_wasm_jit_cha_depchk_bodies, mono_wasm_jit_cha_depchk_sites, mono_wasm_jit_cha_depchk_entries, mono_wasm_jit_cha_depchk_marks,
 						mono_wasm_jit_cha_depchk_handler, (long long) mono_wasm_jit_cha_depchk_exec, mono_wasm_jit_cha_depchk, mono_wasm_jit_cha_trust); }
+				{ extern int mono_wasm_jit_cha_trust; extern gint32 mono_wasm_jit_cha_zero_n [2];
+				  if (mono_wasm_jit_cha_trust == 4)
+					printf ("[wasm-jit chazero] guard word loads emitted as 0=%d lost to a pass=%d (cha_trust=4: an instrument, 0's IR with every guard word read as 0)\n",
+						mono_wasm_jit_cha_zero_n [0], mono_wasm_jit_cha_zero_n [1]); }
 				{ extern int mono_wasm_jit_cha_fb_slim; extern gint32 mono_wasm_jit_cha_fb_slim_sites, mono_wasm_jit_cha_fb_slim_seen;
 				  extern int mono_wasm_jit_cha_fb_nogc; extern gint32 mono_wasm_jit_cha_fb_nogc_calls;
 				  printf ("[wasm-jit chafb] sites=%d seen=%d (cha_fb_slim=%d: 1 way 0 + the stub, 2 the stub alone) nogc calls=%d (cha_fb_nogc=%d)\n",

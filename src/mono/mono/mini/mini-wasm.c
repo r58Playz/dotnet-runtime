@@ -902,7 +902,10 @@ int mono_wasm_jit_cha_novt = 1;
  * (compare, branch, x64's doubled load), not the fallback and its join (findings 2026-12-05, retracting that reading of g59's
  * -2.05 M instructions a tick). Both are wrong the moment a class overrides; they exist to price the guards (findings M84,
  * option 2's ceiling). 3: 1 in a body without EH clauses, 0 in one with (the share a first, EH-free version of the design
- * CHA_DEPCHK prices would reach). 0 = guarded. */
+ * CHA_DEPCHK prices would reach). 4: 0's IR -- guards, miss blocks, fallback calls and their joins, so mono's passes see what
+ * they see guarded -- with the emitter writing each guard's word load as the constant 0, which V8 folds through the compare
+ * and the branch: the code a guard-free body emitted from guarded IR would run (cfg->wasm_cha_zero; `[wasm-jit chazero]`).
+ * 1 against 4 is what keeping the fallbacks in the IR costs the passes. 0 = guarded. */
 int mono_wasm_jit_cha_trust = 0;
 /* MONO_WASM_JIT_CHA_DEPCHK: AN INSTRUMENT, NEVER A CONFIGURATION; meaningful only with CHA_TRUST=1 or 3. It prices the per-call cost of a
  * sound guard-free CHA: a body whose guards CHA_TRUST=1 dropped (cfg->wasm_cha_elided) gets a per-body dependency word, and after
@@ -917,6 +920,7 @@ int mono_wasm_jit_cha_trust = 0;
  * i64 add each: reach runs, not timing); 16 (without 2) gives each body the next word of one dense array in compile order, 16
  * a line, as a design with a word per body would lay them out. 0 = off. */
 int mono_wasm_jit_cha_depchk = 0;
+gint32 mono_wasm_jit_cha_zero_n [2];   /* MONO_WASM_JIT_CHA_TRUST=4: guard word loads emitted as 0, and lost to a pass */
 gint32 mono_wasm_jit_cha_depchk_bodies, mono_wasm_jit_cha_depchk_sites, mono_wasm_jit_cha_depchk_entries, mono_wasm_jit_cha_depchk_marks,
 	mono_wasm_jit_cha_depchk_handler;
 gint64 mono_wasm_jit_cha_depchk_exec;
@@ -1769,7 +1773,7 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_eh_slim, "MONO_WASM_JIT_EH_SLIM", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_recv_class, "MONO_WASM_JIT_RECV_CLASS", 0, 31)
 	WJ_T2_KNOB (mono_wasm_jit_cha_novt, "MONO_WASM_JIT_CHA_NOVT", 0, 1)
-	WJ_T2_KNOB (mono_wasm_jit_cha_trust, "MONO_WASM_JIT_CHA_TRUST", 0, 3)
+	WJ_T2_KNOB (mono_wasm_jit_cha_trust, "MONO_WASM_JIT_CHA_TRUST", 0, 4)
 	WJ_T2_KNOB (mono_wasm_jit_cha_depchk, "MONO_WASM_JIT_CHA_DEPCHK", 0, 31)
 	WJ_T2_KNOB (mono_wasm_jit_cha_census, "MONO_WASM_JIT_CHA_CENSUS", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_cha_miss_mid, "MONO_WASM_JIT_CHA_MISS_MID", 0, 3)

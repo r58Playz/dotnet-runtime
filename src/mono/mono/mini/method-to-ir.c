@@ -10974,8 +10974,10 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						/* plan2x S3: CHA GUARD -- one load of the base's word; the vtable load above stays as the
 						 * null check. */
 						int gi_areg = alloc_preg (cfg), gi_wreg = alloc_ireg (cfg);
-						/* MONO_WASM_JIT_CHA_TRUST (an instrument, mini-wasm.c): 3 is 1 in a body without EH clauses and 0 in one with */
-						int gi_trust = mono_wasm_jit_cha_trust == 3 ? (cfg->header->num_clauses ? 0 : 1) : mono_wasm_jit_cha_trust;
+						/* MONO_WASM_JIT_CHA_TRUST (an instrument, mini-wasm.c): 3 is 1 in a body without EH clauses and 0 in one with;
+						 * 4 builds 0's IR and has the emitter read each guard word as 0 (cfg->wasm_cha_zero) */
+						int gi_trust = mono_wasm_jit_cha_trust == 3 ? (cfg->header->num_clauses ? 0 : 1)
+							: mono_wasm_jit_cha_trust == 4 ? 0 : mono_wasm_jit_cha_trust;
 						/* MONO_WASM_JIT_CHA_MISS_MID & 1 (mini-wasm.c): a set word sends the receiver to the method-identity
 						 * check below, not straight to the callvirt. Every CHA target here is a class-virtual base's slot
 						 * occupant (S3 & 1 and & 16: the base itself; RECV_CLASS & 1: the known class's method, in the
@@ -11019,6 +11021,8 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						} else {
 						MONO_EMIT_NEW_PCONST (cfg, gi_areg, gi_cha);
 						MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADI4_MEMBASE, gi_wreg, gi_areg, 0);
+						if (G_UNLIKELY (mono_wasm_jit_cha_trust == 4))
+							cfg->wasm_cha_zero = g_slist_prepend_mempool (cfg->mempool, cfg->wasm_cha_zero, cfg->cbb->last_ins);
 						if (G_UNLIKELY (mono_wasm_jit_cha_census))
 							cfg->wasm_cha_guards = g_slist_prepend_mempool (cfg->mempool, cfg->wasm_cha_guards, cfg->cbb->last_ins);
 						if (G_UNLIKELY (mono_wasm_jit_cha_census & 2)) {
