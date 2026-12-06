@@ -5293,9 +5293,17 @@ co_ranges_done:
 			extern int mono_wasm_jit_cha_depchk;
 			extern gint32 mono_wasm_jit_cha_depchk_bodies;
 			if (G_UNLIKELY (mono_wasm_jit_cha_depchk) && cfg->wasm_cha_elided > 0 && !wj_dep_addr) {
-				/* & 2: one word for every body, on a line of its own; else a word per body (leaked: an instrument) */
+				/* & 2: one word for every body, on a line of its own; & 16: the next word of one dense array, in compile order (16 a
+				 * line; past its end the words repeat, harmless while nothing sets them); else a word per body (leaked: an instrument) */
 				static gint32 wj_dep_shared_word [16] __attribute__ ((aligned (64)));
-				wj_dep_addr = (mono_wasm_jit_cha_depchk & 2) ? (guint32) (gsize) &wj_dep_shared_word [0] : (guint32) (gsize) g_new0 (gint32, 1);
+				static gint32 wj_dep_dense_word [4096] __attribute__ ((aligned (64)));
+				static gint32 wj_dep_dense_next;
+				if (mono_wasm_jit_cha_depchk & 2)
+					wj_dep_addr = (guint32) (gsize) &wj_dep_shared_word [0];
+				else if (mono_wasm_jit_cha_depchk & 16)
+					wj_dep_addr = (guint32) (gsize) &wj_dep_dense_word [(mono_atomic_inc_i32 (&wj_dep_dense_next) - 1) & 4095];
+				else
+					wj_dep_addr = (guint32) (gsize) g_new0 (gint32, 1);
 				mono_atomic_inc_i32 (&mono_wasm_jit_cha_depchk_bodies);
 				if (mono_wasm_jit_cha_depchk & 4) {
 					extern gint32 mono_wasm_jit_cha_depchk_marks, mono_wasm_jit_cha_depchk_handler;

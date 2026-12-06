@@ -914,7 +914,8 @@ int mono_wasm_jit_cha_trust = 0;
  * one word on a line of its own, as a design with one word per flip shard would (findings g63: u at 1 cost ~70 k L1D misses a
  * tick); 4 places checks where the design needs them (the emitter's wj_dep_plan: after a call only when an elided site, marked
  * in the IR, is reachable before the next call; at entry when one is reachable before any call); 8 counts executed checks (an
- * i64 add each: reach runs, not timing). 0 = off. */
+ * i64 add each: reach runs, not timing); 16 (without 2) gives each body the next word of one dense array in compile order, 16
+ * a line, as a design with a word per body would lay them out. 0 = off. */
 int mono_wasm_jit_cha_depchk = 0;
 gint32 mono_wasm_jit_cha_depchk_bodies, mono_wasm_jit_cha_depchk_sites, mono_wasm_jit_cha_depchk_entries, mono_wasm_jit_cha_depchk_marks,
 	mono_wasm_jit_cha_depchk_handler;
@@ -1769,7 +1770,7 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_recv_class, "MONO_WASM_JIT_RECV_CLASS", 0, 31)
 	WJ_T2_KNOB (mono_wasm_jit_cha_novt, "MONO_WASM_JIT_CHA_NOVT", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_cha_trust, "MONO_WASM_JIT_CHA_TRUST", 0, 3)
-	WJ_T2_KNOB (mono_wasm_jit_cha_depchk, "MONO_WASM_JIT_CHA_DEPCHK", 0, 15)
+	WJ_T2_KNOB (mono_wasm_jit_cha_depchk, "MONO_WASM_JIT_CHA_DEPCHK", 0, 31)
 	WJ_T2_KNOB (mono_wasm_jit_cha_census, "MONO_WASM_JIT_CHA_CENSUS", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_cha_miss_mid, "MONO_WASM_JIT_CHA_MISS_MID", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_cha_fb_slim, "MONO_WASM_JIT_CHA_FB_SLIM", 0, 2)
