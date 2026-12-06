@@ -363,6 +363,7 @@ function onLine(text) {
     if (Number(m[1]) === STOP_AFTER && STOP_AFTER < Number(m[2])) { done = true; stoppedEarly = true; }
     if (DUMPS && (Number(m[1]) === WA || Number(m[1]) === WB)) dumpQueue.push(Number(m[1]));
     if ((SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EW") && (Number(m[1]) === WA || Number(m[1]) === WB)) snapMaps(Number(m[1]) === WA ? "benchStart" : "benchEnd");
+    if (PERF && process.platform === "linux" && (Number(m[1]) === WA || Number(m[1]) === WB)) snapThp(Number(m[1]) === WA ? "benchStart" : "benchEnd");
   }
   m = text.match(/\[bench\] mean ([\d.]+) ms\/(step|tick|chunk)/); if (m) mean = Number(m[1]);
   m = text.match(/\[bench\] checksum (-?\d+)/); if (m) { checksum = m[1]; done = true; }
@@ -378,6 +379,24 @@ function snapMaps (tag) {
     if (pid) writeFileSync(join(outdir, `maps-${tag}.txt`), readFileSync(`/proc/${pid}/maps`));   // not copyFileSync: procfs reports size 0 and it copies nothing
     else onLine(`[j2d] maps-${tag}: no renderer found`);
   } catch (e) { onLine(`[j2d] maps-${tag}: ${e.message}`); }
+}
+/* every linux perf run, at the window's edges: how much of the busiest renderer is on transparent huge pages, and how many free
+ * 2 MB blocks the kernel has (buddyinfo order 9). With THP `always` but defrag `defer+madvise`, a fault in a fragmented machine
+ * falls back to 4 KB pages, and dTLB walks follow (findings g57b: 17% of a renderer's anonymous memory on huge pages, 0 free
+ * order-9 blocks). Read thp.json with the run's counts before comparing walk-bound arms. */
+function snapThp (tag) {
+  try {
+    const pid = busiestRenderer();
+    const sm = pid ? readFileSync(`/proc/${pid}/smaps_rollup`, "utf8") : "";
+    const kb = (k) => { const x = sm.match(new RegExp(`^${k}:\\s+(\\d+) kB`, "m")); return x ? Number(x[1]) : null; };
+    const o9 = readFileSync("/proc/buddyinfo", "utf8").split("\n").filter((l) => /zone\s+(Normal|DMA32)/.test(l))
+      .reduce((a, l) => a + (Number(l.trim().split(/\s+/)[13]) || 0), 0);
+    const f = join(outdir, "thp.json");
+    let j = {};
+    try { j = JSON.parse(readFileSync(f, "utf8")); } catch {}
+    j[tag] = { pid, rss_kb: kb("Rss"), anon_kb: kb("Anonymous"), anon_huge_kb: kb("AnonHugePages"), free_order9_blocks: o9 };
+    writeFileSync(f, JSON.stringify(j, null, 1));
+  } catch (e) { onLine(`[j2d] thp-${tag}: ${e.message}`); }
 }
 /* the renderer whose CPU is highest among the browser's descendants (ps; darwin has no /proc) */
 function busiestRenderer () {
