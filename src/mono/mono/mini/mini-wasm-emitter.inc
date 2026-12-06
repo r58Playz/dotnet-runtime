@@ -2851,6 +2851,7 @@ wj_census_inc64 (WasmBuf *b, gint64 *addr, int by)
  * reachable from it before the next call, whose own check would cover the site; at entry, when one is reachable before any
  * call. Backward and to a fixpoint: P is "an elided site comes before any call from here". Returns the calls that need a
  * check; *need_entry for the entry. Handler entries are not planned (an instrument: their sites go unchecked, counted).
+ * Skipping calls to no-GC callees removed nothing (findings e138).
  */
 static GHashTable *
 wj_dep_plan (MonoCompile *cfg, gboolean *need_entry, int *nmarks, int *nhandler)
