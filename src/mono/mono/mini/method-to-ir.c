@@ -10975,9 +10975,10 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						 * null check. */
 						int gi_areg = alloc_preg (cfg), gi_wreg = alloc_ireg (cfg);
 						/* MONO_WASM_JIT_CHA_TRUST (an instrument, mini-wasm.c): 3 is 1 in a body without EH clauses and 0 in one with;
-						 * 4 builds 0's IR and has the emitter read each guard word as 0 (cfg->wasm_cha_zero) */
+						 * 4 builds 0's IR and has the emitter read each guard word as 0 (cfg->wasm_cha_zero); 5 builds 0's IR and has
+						 * the emitter trap in each guard's miss block (cfg->wasm_cha_trap) */
 						int gi_trust = mono_wasm_jit_cha_trust == 3 ? (cfg->header->num_clauses ? 0 : 1)
-							: mono_wasm_jit_cha_trust == 4 ? 0 : mono_wasm_jit_cha_trust;
+							: mono_wasm_jit_cha_trust >= 4 ? 0 : mono_wasm_jit_cha_trust;
 						/* MONO_WASM_JIT_CHA_MISS_MID & 1 (mini-wasm.c): a set word sends the receiver to the method-identity
 						 * check below, not straight to the callvirt. Every CHA target here is a class-virtual base's slot
 						 * occupant (S3 & 1 and & 16: the base itself; RECV_CLASS & 1: the known class's method, in the
@@ -11035,6 +11036,12 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						}
 						MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ICOMPARE_IMM, -1, gi_wreg, 0);
 						MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_IBNE_UN, gi_cha_miss);
+						/* CHA_TRUST=5: only a miss block of this guard's own, only for a word still 0 now (one already set would
+						 * trap at once), and only after the first late flip (mctick's one a run, at server start, rotates a shard
+						 * word that earlier guards read: e142's first f0 trapped in ArrayList.hashCode 109 ms after it) */
+						if (G_UNLIKELY (mono_wasm_jit_cha_trust == 5) && gi_cm_bb && !*(volatile gint32 *) gi_cha &&
+						    mono_class_cha_late_flips () >= 1)
+							cfg->wasm_cha_trap = g_slist_prepend_mempool (cfg->mempool, cfg->wasm_cha_trap, gi_cm_bb);
 						}
 						} else {
 							cfg->wasm_cha_elided++;   /* CHA_TRUST=1 dropped this guard (MONO_WASM_JIT_CHA_DEPCHK's body test) */

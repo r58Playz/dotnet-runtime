@@ -2967,6 +2967,7 @@ wj_cha_recv_plan (MonoCompile *cfg, int *rk)
 void
 mono_wasm_emit_method (MonoCompile *cfg)
 {
+	GHashTable *wj_cha_trap = NULL;   /* MONO_WASM_JIT_CHA_TRUST=5: the guards' miss blocks, each emitted as a trap */
 #ifdef HOST_BROWSER
 	if (mono_wasm_jit_verbose >= 2) { printf ("WASM_JIT_EMIT_ENTER %s opt=0x%x\n", cfg->method ? cfg->method->name : "?", (unsigned) cfg->opt); }
 	if (G_UNLIKELY (cfg->wasm_cha_zero != NULL)) {
@@ -2989,6 +2990,14 @@ mono_wasm_emit_method (MonoCompile *cfg)
 			zi->type = STACK_I4;
 			mono_atomic_inc_i32 (&mono_wasm_jit_cha_zero_n [0]);
 		}
+	}
+	if (G_UNLIKELY (cfg->wasm_cha_trap != NULL)) {
+		/* MONO_WASM_JIT_CHA_TRUST=5 (an instrument, mini-wasm.c): the guard stays; its miss block (CHA_MISS_MID's,
+		 * reached from that guard alone) is an `unreachable`, so V8 sees the check and no join */
+		GSList *tl;
+		wj_cha_trap = g_hash_table_new (NULL, NULL);
+		for (tl = cfg->wasm_cha_trap; tl; tl = tl->next)
+			g_hash_table_insert (wj_cha_trap, tl->data, tl->data);
 	}
 #endif
 	/* Compile-time accounting (Part 2): wj_gen_t0 = bytecode-GENERATION start (100ns ticks); wj_inst_ms =
@@ -7126,6 +7135,15 @@ co_ranges_done:
 		MONO_BB_FOR_EACH_INS (bb, ins) {
 			int my_ord = sl_ord++;   /* bump for EVERY ins (incl. terminated-skipped) to stay aligned with the SLOTLIVE walk */
 			if (terminated) continue;   /* skip instrs after a bb terminator (e.g. the OP_BR following OP_CALL_HANDLER) */
+#ifdef HOST_BROWSER
+			if (G_UNLIKELY (wj_cha_trap != NULL) && ins == bb->code && g_hash_table_lookup (wj_cha_trap, bb)) {
+				extern gint32 mono_wasm_jit_cha_trap_n;   /* MONO_WASM_JIT_CHA_TRUST=5: this miss block is a trap */
+				wasm_op (&body, WASM_OP_UNREACHABLE);
+				mono_atomic_inc_i32 (&mono_wasm_jit_cha_trap_n);
+				terminated = TRUE;
+				continue;
+			}
+#endif
 #ifdef HOST_BROWSER
 			if (G_UNLIKELY (wj_dep_addr != 0)) {   /* MONO_WASM_JIT_CHA_DEPCHK: the check a call's return would make */
 				if (wj_dep_after_call) {
@@ -12868,6 +12886,8 @@ done:
 	wj_edge_on = FALSE;
 	if (wj_cha_cens)
 		g_hash_table_destroy (wj_cha_cens);
+	if (wj_cha_trap)
+		g_hash_table_destroy (wj_cha_trap);
 	if (wj_cha_rcls)
 		g_hash_table_destroy (wj_cha_rcls);
 	wj_sp_out_local = wj_sp_saved_local;
