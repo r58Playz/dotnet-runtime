@@ -7137,9 +7137,9 @@ co_ranges_done:
 			if (terminated) continue;   /* skip instrs after a bb terminator (e.g. the OP_BR following OP_CALL_HANDLER) */
 #ifdef HOST_BROWSER
 			if (G_UNLIKELY (wj_cha_trap != NULL) && ins == bb->code && g_hash_table_lookup (wj_cha_trap, bb)) {
-				extern gint32 mono_wasm_jit_cha_trap_n;   /* MONO_WASM_JIT_CHA_TRUST=5: this miss block is a trap */
+				extern gint32 mono_wasm_jit_cha_trap_n [2];   /* MONO_WASM_JIT_CHA_TRUST=5: this miss block is a trap */
 				wasm_op (&body, WASM_OP_UNREACHABLE);
-				mono_atomic_inc_i32 (&mono_wasm_jit_cha_trap_n);
+				mono_atomic_inc_i32 (&mono_wasm_jit_cha_trap_n [0]);
 				terminated = TRUE;
 				continue;
 			}

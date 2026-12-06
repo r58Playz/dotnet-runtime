@@ -907,8 +907,8 @@ int mono_wasm_jit_cha_novt = 1;
  * and the branch: the code a guard-free body emitted from guarded IR would run (cfg->wasm_cha_zero; `[wasm-jit chazero]`).
  * 1 against 4 is what keeping the fallbacks in the IR costs the passes. 5: 0's IR with the check kept and each guard's
  * CHA_MISS_MID block emitted as `unreachable` (cfg->wasm_cha_trap): V8 sees the check and no miss path or join, the code of
- * a body whose miss leaves for a guarded twin. Only for a word still 0 at compile time and in a compile after the first late
- * flip (mctick's one a run, at server start); a flip after that compile traps, so it is a mctick instrument. 0 = guarded. */
+ * a body whose miss leaves for a guarded twin. Such a guard reads mono_wasm_jit_cha_never_word, which nothing sets, so no flip
+ * traps it and, like 1 and 4, it trusts a word that has flipped. 0 = guarded. */
 int mono_wasm_jit_cha_trust = 0;
 /* MONO_WASM_JIT_CHA_DEPCHK: AN INSTRUMENT, NEVER A CONFIGURATION; meaningful only with CHA_TRUST=1 or 3. It prices the per-call cost of a
  * sound guard-free CHA: a body whose guards CHA_TRUST=1 dropped (cfg->wasm_cha_elided) gets a per-body dependency word, and after
@@ -924,7 +924,8 @@ int mono_wasm_jit_cha_trust = 0;
  * a line, as a design with a word per body would lay them out. 0 = off. */
 int mono_wasm_jit_cha_depchk = 0;
 gint32 mono_wasm_jit_cha_zero_n [2];   /* MONO_WASM_JIT_CHA_TRUST=4: guard word loads emitted as 0, and lost to a pass */
-gint32 mono_wasm_jit_cha_trap_n;   /* MONO_WASM_JIT_CHA_TRUST=5: guard miss blocks emitted as a trap */
+gint32 mono_wasm_jit_cha_trap_n [2];   /* MONO_WASM_JIT_CHA_TRUST=5: guard miss blocks emitted as a trap; guards with none of their own */
+gint32 mono_wasm_jit_cha_never_word __attribute__ ((aligned (64)));   /* MONO_WASM_JIT_CHA_TRUST=5's guard word: never set */
 gint32 mono_wasm_jit_cha_depchk_bodies, mono_wasm_jit_cha_depchk_sites, mono_wasm_jit_cha_depchk_entries, mono_wasm_jit_cha_depchk_marks,
 	mono_wasm_jit_cha_depchk_handler;
 gint64 mono_wasm_jit_cha_depchk_exec;

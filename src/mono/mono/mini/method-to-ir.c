@@ -111,6 +111,7 @@ extern int mono_wasm_jit_recv_class;
 extern int mono_wasm_jit_cha_novt, mono_wasm_jit_cha_trust, mono_wasm_jit_cha_miss_mid, mono_wasm_jit_cha_fb_nogc, mono_wasm_jit_cha_depchk;
 extern int mono_wasm_jit_cha_census;   /* MONO_WASM_JIT_CHA_CENSUS (an instrument, mini-wasm.c) */
 extern gint32 *mono_class_cha_word (MonoMethod *m);   /* class-init.h: a method's own CHA word */
+extern gint32 mono_wasm_jit_cha_never_word, mono_wasm_jit_cha_trap_n [2];   /* mini-wasm.c: MONO_WASM_JIT_CHA_TRUST=5 */
 extern int mono_wasm_jit_idhash;   /* MONO_WASM_JIT_IDHASH (knob comment in mini-wasm.c) */
 extern gboolean mono_wasm_jit_recv_compatible (MonoClass *k, MonoMethod *target);
 
@@ -11020,7 +11021,14 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 							MONO_EMIT_NEW_UNALU (cfg, OP_NOT_REACHED, -1, -1);
 							MONO_START_BB (cfg, gi_cont);
 						} else {
-						MONO_EMIT_NEW_PCONST (cfg, gi_areg, gi_cha);
+						/* CHA_TRUST=5: a guard with a miss block of its own reads a word nothing ever sets (the check's cost on
+						 * one hot line, as the shard words are) and its miss block traps; reading the real word, build86 / 87
+						 * trapped at mctick's server-start flip or covered only the compiles after it (5,256 of ~13 k guards,
+						 * the world-load tier 2 left out) */
+						gboolean gi_trap = G_UNLIKELY (mono_wasm_jit_cha_trust == 5) && gi_cm_bb;
+						if (G_UNLIKELY (mono_wasm_jit_cha_trust == 5) && !gi_cm_bb)
+							mono_atomic_inc_i32 (&mono_wasm_jit_cha_trap_n [1]);
+						MONO_EMIT_NEW_PCONST (cfg, gi_areg, gi_trap ? (gpointer) &mono_wasm_jit_cha_never_word : (gpointer) gi_cha);
 						MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADI4_MEMBASE, gi_wreg, gi_areg, 0);
 						if (G_UNLIKELY (mono_wasm_jit_cha_trust == 4))
 							cfg->wasm_cha_zero = g_slist_prepend_mempool (cfg->mempool, cfg->wasm_cha_zero, cfg->cbb->last_ins);
@@ -11036,11 +11044,7 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						}
 						MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ICOMPARE_IMM, -1, gi_wreg, 0);
 						MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_IBNE_UN, gi_cha_miss);
-						/* CHA_TRUST=5: only a miss block of this guard's own, only for a word still 0 now (one already set would
-						 * trap at once), and only after the first late flip (mctick's one a run, at server start, rotates a shard
-						 * word that earlier guards read: e142's first f0 trapped in ArrayList.hashCode 109 ms after it) */
-						if (G_UNLIKELY (mono_wasm_jit_cha_trust == 5) && gi_cm_bb && !*(volatile gint32 *) gi_cha &&
-						    mono_class_cha_late_flips () >= 1)
+						if (gi_trap)
 							cfg->wasm_cha_trap = g_slist_prepend_mempool (cfg->mempool, cfg->wasm_cha_trap, gi_cm_bb);
 						}
 						} else {
