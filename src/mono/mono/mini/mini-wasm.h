@@ -702,7 +702,8 @@ enum {
 	 *   QUEUED    triggers accepted.  DEDUP  triggers dropped because the method was already pending.
 	 *   QFULL     dropped on a full queue -- a missed optimisation, not an error, but a LARGE value means
 	 *             the drain is not keeping up and the trigger is mis-tuned.
-	 *   DRAINED   popped.  Must equal COMPILED + BUSY + FAILED + REFUSED + GONE.
+	 *   DRAINED   popped.  Must equal COMPILED + BUSY + FAILED + REFUSED + GONE + CAPPED + KNOB_OFF + DEFERRED (the last two
+	 *             at the end of this enum; until e146 they were counted nowhere and the identity did not hold).
 	 *   BUSY      lost the compile CAS; RE-QUEUED, not consumed (R179 bug #2 was treating it as a verdict).
 	 *   REFUSED   interpreter-tiered/retired, or the slot pin declined.
 	 *   GONE      the descriptor no longer resolves to a live JITted imethod.
@@ -1640,6 +1641,8 @@ enum {
 	WJC_S4_COMP_HITS,            /* ... loads rewritten from a compensated entry (also counted in WJC_S4_REWRITTEN) */
 	WJC_CMP_SINK_BR,             /* MONO_WASM_JIT_CMP_SINK & 1: cold conditional branches emitted with the loaded value's sink */
 	WJC_CMP_SINK_EXC,            /* ... & 2: throw branches (bounds checks, ...) emitted with it */
+	WJC_REEMIT_KNOB_OFF,         /* re-emission drains dropped at the broker's first gate: optional, with MONO_WASM_JIT_REEMIT=0 */
+	WJC_REEMIT_DEFERRED,         /* ... compiled, and the group's re-frame deferred (MONO_WASM_JIT_REFRAME_MS; refresh_batch -2) */
 	WJC_MAX
 };
 

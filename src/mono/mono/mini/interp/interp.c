@@ -3611,15 +3611,28 @@ mono_wasm_jit_request_reemit (int desc_id)
 }
 
 /* MONO_WASM_JIT_CHA_DEOPT=1 (mini-wasm.c): called from a split body's deopt stub, once per body (the stub's own flag), with
- * the compile's InterpMethod, which is running. Its re-emission sees the flipped CHA word set and keeps that guard's miss path.
- * Enqueue only, as above: no lock but the queue's, no allocation but its overflow node, no safepoint. */
+ * the compile's InterpMethod, which is running. Its re-emission bakes the current words: a method a loaded class now overrides
+ * gets no guard (mono_class_cha_word_for_guard), and a guard whose shard word was set by another method's flip gets the shard's
+ * fresh word. Enqueue only, as above: no lock but the queue's, no allocation but its overflow node, no safepoint.
+ *
+ * THE REQUEST IS A REQUIRED ONE (wasm_jit_reemit_required), set on the registry's imethod, which the drain resolves and
+ * follows (H3). As an optional request the drain dropped it with MONO_WASM_JIT_REEMIT=0, the product (WJC_REEMIT_KNOB_OFF),
+ * and a compiled one would have had its group's re-frame deferred (MONO_WASM_JIT_REFRAME_MS), leaving the old body to the
+ * siblings that call it module-locally: e146's 118 mcgen bodies asked and kept deopting. No body swap is involved, so the
+ * flush clears the flag when the publication lands (the epoch is unchanged). */
 void
 mono_wasm_jit_cha_deopt_reemit (gpointer imethod)
 {
-	extern gint64 mono_wasm_jit_cha_deopt_n [6];
+	extern gint64 mono_wasm_jit_cha_deopt_n [8];
 	InterpMethod *im = (InterpMethod *) imethod;
 	gint32 desc_id = im ? mono_atomic_load_i32 (&im->wasm_jit_desc) : 0;
 	if (desc_id > 0) {
+		extern int mono_wasm_jit_method_known_dead (MonoMethod *method, int site);
+		InterpMethod *rim = (InterpMethod *) mono_wasm_jit_desc_logical_imethod (desc_id);
+		if (!rim || mono_wasm_jit_method_known_dead ((MonoMethod *) rim, -1))   /* the freed set keys InterpMethods too */
+			rim = im;   /* running, so alive */
+		rim->wasm_jit_reemit_required = 1;
+		mono_memory_barrier ();   /* the flag before the queue entry the drain pops */
 		(void) wj_reemit_enqueue (desc_id, TRUE);
 		mono_atomic_inc_i64 (&mono_wasm_jit_cha_deopt_n [4]);
 	} else {
@@ -5012,8 +5025,10 @@ wj_reemit_drain_one (void)
 		} \
 	} while (0)
 	/* MONO_WASM_JIT_PROF_V2 & 4: a repair (wasm_jit_repair == 1) is let through without MONO_WASM_JIT_REEMIT */
-	if (!mono_wasm_jit_reemit && !im->wasm_jit_reemit_required && !im->wasm_jit_t2_want && im->wasm_jit_repair != 1)
+	if (!mono_wasm_jit_reemit && !im->wasm_jit_reemit_required && !im->wasm_jit_t2_want && im->wasm_jit_repair != 1) {
+		mono_wasm_jit_counters [WJC_REEMIT_KNOB_OFF]++;
 		goto out;
+	}
 	/* PUBLICATION IS GONE, SO COMPILING IS POINTLESS. The rendezvous log is finite and its exhaustion is
 	 * a latch, not a transient: past that point every publication returns 0, and a broker that keeps
 	 * compiling feeds a queue whose only exit is the retry path. Stop at the source and say so once. */
@@ -5089,8 +5104,10 @@ wj_reemit_drain_one (void)
 		else if (G_UNLIKELY (mono_wasm_jit_stats))
 			mono_wasm_jit_count (r == WASM_JIT_COMPILE_JITTED ? WJC_T2_COMPILED : WJC_T2_FAILED);
 	}
-	if (deferred)
+	if (deferred) {
+		mono_wasm_jit_counters [WJC_REEMIT_DEFERRED]++;
 		goto out;
+	}
 	if (r == WASM_JIT_COMPILE_BUSY) {
 		/* R179 BUG #2: a lost CAS is not a verdict. Put it back -- but ON A BUDGET.
 		 *

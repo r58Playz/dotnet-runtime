@@ -976,9 +976,15 @@ int mono_wasm_jit_cha_miss_mid = 3;
  * local to 0 at G's entry, so no value of U's is live into G (5 against 4: the live ranges G's dispatcher extends to the stubs).
  * Both trust a flipped word, as CHA_TRUST=5 does. 0 = off. */
 int mono_wasm_jit_cha_deopt = 0;
+/* MONO_WASM_JIT_CHA_DEOPT_LIVE: each deopt stub sets to 0 every local G may read before writing (the union of G's blocks' live-ins)
+ * that is dead at the stub's own block, so V8 sees only that block's live-ins flow from the stub into G. Without it every value G
+ * might read is live at every stub, i.e. at every split guard of U (CHA_DEOPT=5 prices that). A block-level backward liveness over
+ * G's blocks, per wasm local (coalesced vregs share one), from the IR's sources, store bases and call arguments (wj_pc_uses) and its
+ * defining dregs; parameters are never zeroed. 0 = off. */
+int mono_wasm_jit_cha_deopt_live = 0;
 /* bodies split into U and G, deopt stubs, bodies refused, (unused: deopts are counted per body, mono_wasm_jit_ug_recs), re-emissions
- * queued, deopts of a method with no descriptor */
-gint64 mono_wasm_jit_cha_deopt_n [6];
+ * queued, deopts of a method with no descriptor; CHA_DEOPT_LIVE: locals zeroed at stubs, bodies whose liveness was skipped (size) */
+gint64 mono_wasm_jit_cha_deopt_n [8];
 WjUgRec *volatile mono_wasm_jit_ug_recs;   /* every split body's record, newest first ([wasm-jit chadeopt] top) */
 gint32 mono_wasm_jit_cha_rescued;
 /* MONO_WASM_JIT_MEM_MIN: the memory import's declared minimum (wasm-encoder.c emit_import_section). 0 declares 256 pages;
@@ -1799,6 +1805,7 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_cha_census, "MONO_WASM_JIT_CHA_CENSUS", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_cha_miss_mid, "MONO_WASM_JIT_CHA_MISS_MID", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_cha_deopt, "MONO_WASM_JIT_CHA_DEOPT", 0, 5)
+	WJ_T2_KNOB (mono_wasm_jit_cha_deopt_live, "MONO_WASM_JIT_CHA_DEOPT_LIVE", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_cha_fb_slim, "MONO_WASM_JIT_CHA_FB_SLIM", 0, 2)
 	WJ_T2_KNOB (mono_wasm_jit_cha_fb_nogc, "MONO_WASM_JIT_CHA_FB_NOGC", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_idhash, "MONO_WASM_JIT_IDHASH", 0, 3)
