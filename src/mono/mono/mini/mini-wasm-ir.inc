@@ -1202,6 +1202,97 @@ wj_s4_is_call (MonoInst *ins)
 	return MONO_IS_CALL (ins);
 }
 
+/* MONO_WASM_JIT_S4 & 128: cold-edge compensation. A join whose predecessors are hot blocks plus COLD ones (one successor,
+ * marked cold: a guarded inline's fallback, whose call killed the table) starts from the entries every hot predecessor holds.
+ * One a cold predecessor lacks is PENDING (its val is WJ_S4_PEND (index)) until a later load hits it; the first hit
+ * materializes it: a fresh vreg M, `M = move <hot value>` at the end of each hot predecessor and `M = load [base + off]` at
+ * the end of each cold one, so M holds the load on every path into the join, and the hit becomes a move from M.
+ * The reload is never null-checked and may run where the base was never defined (then its wasm local holds 0 or an earlier
+ * value of the same vreg): it is admitted only for an OBJ or CONST base at an offset below 4096, so it reads mapped linear
+ * memory whatever the base holds, and a garbage value in a ref vreg is harmless to the conservative shadow-stack scan. A hit
+ * reads it only where the hit's own base is that vreg's current value, which is the value the reload used; the hit's null
+ * check is a separate instruction and stays. Entries matched through another vreg (S4 & 8's constant keys) are not admitted. */
+typedef struct { gint32 op, base, off, hval, m; MonoBasicBlock *j; } WjS4Comp;
+#define WJ_S4_PEND(i)      (-(i) - 2)
+#define WJ_S4_IS_PEND(v)   ((v) <= -2)
+#define WJ_S4_PIDX(v)      (-(v) - 2)
+#define WJ_S4_COMP_MAX     2048
+
+static gboolean
+wj_s4_cold_pred (MonoBasicBlock *pb, MonoBasicBlock *j)
+{
+	return pb && pb->out_count == 1 && pb->out_bb [0] == j && (pb->wasm_cold || pb->wasm_cha_fb || pb->wasm_cold_tail) &&
+		pb->region == j->region && !(pb->flags & BB_EXCEPTION_HANDLER);
+}
+
+static gboolean
+wj_s4_comp_ok (const guint8 *cls, const WjS4Ent *e)
+{
+	if (e->off < 0 || e->off >= 4096 || e->cls == 8 || e->ck)
+		return FALSE;
+	if (cls [e->base] != WJ_S4_OBJ && cls [e->base] != WJ_S4_CONST)
+		return FALSE;
+	switch (e->op) {
+	case OP_LOAD_MEMBASE: case OP_LOADI4_MEMBASE: case OP_LOADU4_MEMBASE:
+	case OP_LOADI1_MEMBASE: case OP_LOADU1_MEMBASE: case OP_LOADI2_MEMBASE: case OP_LOADU2_MEMBASE:
+		return TRUE;   /* i32 results: M is an ireg (ref, mp or scalar like the hot value) */
+	default:
+		return FALSE;
+	}
+}
+
+/* one link: c's hot value is HV (already a real vreg) */
+static void
+wj_s4_comp_mat1 (MonoCompile *cfg, WjS4Comp *c, int hv, int ty)
+{
+	MonoBasicBlock *j = c->j;
+	int p, q, m = vreg_is_ref (cfg, hv) ? alloc_ireg_ref (cfg) : vreg_is_mp (cfg, hv) ? alloc_ireg_mp (cfg) : alloc_ireg (cfg);
+	for (p = 0; p < j->in_count; ++p) {
+		MonoBasicBlock *pb = j->in_bb [p];
+		MonoInst *x;
+		for (q = 0; q < p; ++q)
+			if (j->in_bb [q] == pb)
+				break;
+		if (q < p)
+			continue;   /* a duplicate edge: one copy a block */
+		if (wj_s4_cold_pred (pb, j)) {
+			MONO_INST_NEW (cfg, x, c->op);
+			x->sreg1 = c->base;
+			x->inst_offset = c->off;
+		} else {
+			MONO_INST_NEW (cfg, x, OP_MOVE);
+			x->sreg1 = hv;
+		}
+		x->dreg = m;
+		x->type = (guint8) ty;
+		mono_add_ins_to_end (pb, x);   /* before the block's branch (and its compare) */
+	}
+	c->m = m;
+	wj_count (WJC_S4_COMP_MAT);
+}
+
+/* the vreg holding pending entry IDX's value on every path into its join, materializing it (and any pending hot value it
+ * names, oldest first) on first use; -1 past a chain of 16 */
+static int
+wj_s4_comp_mat (MonoCompile *cfg, WjS4Comp *comps, int idx, int ty)
+{
+	int chain [16], n = 0;
+	while (comps [idx].m < 0 && WJ_S4_IS_PEND (comps [idx].hval)) {
+		if (n == 16)
+			return -1;
+		chain [n++] = idx;
+		idx = WJ_S4_PIDX (comps [idx].hval);
+	}
+	if (comps [idx].m < 0)
+		wj_s4_comp_mat1 (cfg, &comps [idx], comps [idx].hval, ty);
+	while (n) {
+		int i = chain [--n];
+		wj_s4_comp_mat1 (cfg, &comps [i], comps [idx].m, ty);
+		idx = i;
+	}
+	return comps [idx].m;
+}
+
 static const char *wj_opname (int op);   /* defined below; the cross build sees no earlier prototype */
 
 /* The strict invariant set wj_s4_run uses when it APPLIES (see patch_s4a / MONO_WASM_JIT_S4): fields written once
@@ -1955,7 +2046,7 @@ refuse:
 /* APPLY = FALSE: the census (MONO_WASM_JIT_S4C), which prints. APPLY = TRUE: every load found available is rewritten
  * into a typed move from the vreg holding it, under the strict invariant set; nothing is printed. */
 static int
-wj_s4_run (MonoCompile *cfg, const char *mname, int nvreg, gboolean apply, gboolean calls_kill)
+wj_s4_run (MonoCompile *cfg, const char *mname, int nvreg, gboolean apply, gboolean calls_kill, gboolean may_alloc)
 {
 	MonoBasicBlock *bb;
 	MonoInst *ins;
@@ -1971,6 +2062,11 @@ wj_s4_run (MonoCompile *cfg, const char *mname, int nvreg, gboolean apply, gbool
 	gboolean s4_kind = (mono_wasm_jit_s4 & 16) != 0 && cfg->method && m_class_get_image (cfg->method->klass) != mono_defaults.corlib;
 	/* S4 & 32 (G3, findings M49): a load the loop summary proves invariant moves to the loop's preheader (applying only) */
 	gboolean s4_hoist = apply && (mono_wasm_jit_s4 & 32) != 0;
+	/* S4 & 128: cold-edge compensation (wj_s4_cold_pred). Applying, it allocates vregs, so only a caller that has not sized
+	 * its per-vreg arrays yet may ask for it (the emitter's early call); the census counts a pending entry's hits as removable */
+	gboolean s4_comp = (mono_wasm_jit_s4 & 128) != 0 && (!apply || may_alloc);
+	WjS4Comp *comps = NULL;
+	int ncomp = 0, capcomp = 0;
 	guint8 *ndef = NULL;
 	MonoInst **hz_ins = NULL; MonoBasicBlock **hz_from = NULL, **hz_to = NULL;
 	int nhz = 0, caphz = 0;
@@ -2144,13 +2240,79 @@ wj_s4_run (MonoCompile *cfg, const char *mname, int nvreg, gboolean apply, gbool
 			cur->n = 0;
 		/* S4 & 4: a join whose predecessors are all done starts from what EVERY one of them holds, under the same
 		 * entry (base, offset, opcode, and the same value vreg): on each incoming path that vreg holds the load. */
-		if (!inherit && s4_meet && bb->in_count >= 2 && !(bb->flags & BB_EXCEPTION_HANDLER)) {
-			int p, ok = 1;
+		if (!inherit && (s4_meet || s4_comp) && bb->in_count >= 2 && !(bb->flags & BB_EXCEPTION_HANDLER)) {
+			int p, ok = 1, ncold = 0, h0 = -1;
 			for (p = 0; p < bb->in_count && ok; ++p) {
 				MonoBasicBlock *pb = bb->in_bb [p];
 				ok = pb && pb->block_num < nbb && order [pb->block_num] >= 0 && order [pb->block_num] < order [bb->block_num];
 			}
-			if (ok) {
+			if (ok && s4_comp)
+				for (p = 0; p < bb->in_count; ++p) {
+					if (wj_s4_cold_pred (bb->in_bb [p], bb))
+						ncold++;
+					else if (h0 < 0)
+						h0 = p;
+				}
+			if (ok && ncold && h0 >= 0) {
+				/* S4 & 128: the meet of the hot predecessors (each in this join's region: the moves go there) */
+				int q, r, j;
+				*cur = exits [bb->in_bb [h0]->block_num];
+				for (p = 0; p < bb->in_count && cur->n; ++p) {
+					MonoBasicBlock *pb = bb->in_bb [p];
+					const WjS4Tab *o;
+					if (wj_s4_cold_pred (pb, bb))
+						continue;
+					if (pb->region != bb->region) {
+						cur->n = 0;
+						break;
+					}
+					if (p == h0)
+						continue;
+					o = &exits [pb->block_num];
+					for (q = 0, j = 0; q < cur->n; ++q) {
+						WjS4Ent *e = &cur->e [q];
+						for (r = 0; r < o->n; ++r)
+							if (o->e [r].op == e->op && o->e [r].base == e->base && o->e [r].off == e->off && o->e [r].val == e->val)
+								break;
+						if (r < o->n) {
+							e->inv = e->inv && o->e [r].inv;
+							cur->e [j++] = *e;
+						}
+					}
+					cur->n = j;
+				}
+				/* an entry every cold predecessor holds too stays as it is; any other is pending, if its reload is admitted */
+				for (q = 0, j = 0; q < cur->n; ++q) {
+					WjS4Ent *e = &cur->e [q];
+					gboolean all = TRUE;
+					for (p = 0; p < bb->in_count && all; ++p) {
+						const WjS4Tab *o;
+						if (!wj_s4_cold_pred (bb->in_bb [p], bb))
+							continue;
+						o = &exits [bb->in_bb [p]->block_num];
+						for (r = 0; r < o->n; ++r)
+							if (o->e [r].op == e->op && o->e [r].base == e->base && o->e [r].off == e->off && o->e [r].val == e->val)
+								break;
+						all = r < o->n;
+					}
+					if (!all) {
+						if (ncomp == WJ_S4_COMP_MAX || !wj_s4_comp_ok (cls, e))
+							continue;
+						if (ncomp == capcomp) {
+							capcomp = capcomp ? capcomp * 2 : 16;
+							comps = (WjS4Comp *) g_realloc (comps, sizeof (WjS4Comp) * (gsize) capcomp);
+						}
+						comps [ncomp].op = e->op; comps [ncomp].base = e->base; comps [ncomp].off = e->off;
+						comps [ncomp].hval = e->val; comps [ncomp].m = -1; comps [ncomp].j = bb;
+						e->val = WJ_S4_PEND (ncomp);   /* inv kept: an invariant reloads to the same value */
+						ncomp++;
+						if (apply)
+							wj_count (WJC_S4_COMP_PENDING);
+					}
+					cur->e [j++] = *e;
+				}
+				cur->n = j;
+			} else if (ok && s4_meet) {
 				*cur = exits [bb->in_bb [0]->block_num];
 				for (p = 1; p < bb->in_count && cur->n; ++p) {
 					const WjS4Tab *o = &exits [bb->in_bb [p]->block_num];
@@ -2183,6 +2345,17 @@ wj_s4_run (MonoCompile *cfg, const char *mname, int nvreg, gboolean apply, gbool
 				for (k = 0; k < cur->n; ++k)
 					if (cur->e [k].op == ins->opcode && cur->e [k].off == (gint32) ins->inst_offset &&
 					    (cur->e [k].base == b || (lck && cur->e [k].ck && cur->e [k].cv == lcv))) { hit = 1; break; }
+				/* S4 & 128: a pending entry's value lives in the vreg its first hit materializes */
+				int hit_val = hit ? cur->e [k].val : -1;
+				if (hit && apply && WJ_S4_IS_PEND (hit_val)) {
+					hit_val = wj_s4_comp_mat (cfg, comps, WJ_S4_PIDX (hit_val), ins->type);
+					if (hit_val < 0) {   /* a chain past 16 links: drop the entry, and this load stays a load */
+						memmove (&cur->e [k], &cur->e [k + 1], sizeof (WjS4Ent) * (gsize) (cur->n - k - 1));
+						cur->n--;
+						hit = 0;
+					} else
+						wj_count (WJC_S4_COMP_HITS);
+				}
 				/* LICM: against the precomputed summary of bb's innermost natural loop */
 				if (!hit && inner && bb->block_num < nbb && inner [bb->block_num] >= 0) {
 					WjS4Loop *L = &loops [inner [bb->block_num]];
@@ -2230,12 +2403,12 @@ wj_s4_run (MonoCompile *cfg, const char *mname, int nvreg, gboolean apply, gbool
 				if (apply) {
 					wj_count (WJC_S4_SEEN);
 					if (hit) {
-						/* the value is in cur->e [k].val on every path into here: the load becomes a move */
+						/* the value is in hit_val on every path into here: the load becomes a move */
 						int mv = ins->opcode == OP_LOADR8_MEMBASE ? OP_FMOVE :
 						         ins->opcode == OP_LOADR4_MEMBASE ? (cfg->r4fp ? OP_RMOVE : OP_FMOVE) :
 						         ins->opcode == OP_LOADI8_MEMBASE ? OP_LMOVE : OP_MOVE;
 						ins->opcode = mv;
-						ins->sreg1 = cur->e [k].val;
+						ins->sreg1 = hit_val;
 						ins->inst_offset = 0;
 						ins->flags &= ~MONO_INST_FAULT;   /* the first load of this base already null-checked it */
 						wj_count (WJC_S4_REWRITTEN);
@@ -2333,6 +2506,7 @@ wj_s4_run (MonoCompile *cfg, const char *mname, int nvreg, gboolean apply, gbool
 		wj_count (WJC_S4_HOISTED);
 	}
 	g_free (hz_ins); g_free (hz_from); g_free (hz_to);
+	g_free (comps);
 	g_free (rows);
 	return apply ? (int) tr : 0;   /* applying: the loads rewritten */
 }
@@ -2341,9 +2515,9 @@ static void
 wj_s4_census (MonoCompile *cfg, const char *mname, int nvreg)
 {
 	extern int mono_wasm_jit_s4c;
-	wj_s4_run (cfg, mname, nvreg, FALSE, TRUE);
+	wj_s4_run (cfg, mname, nvreg, FALSE, TRUE, FALSE);
 	if (mono_wasm_jit_s4c >= 2)
-		wj_s4_run (cfg, mname, nvreg, FALSE, FALSE);   /* the call-summary oracle, printed as WASM_JIT_HGVN_NC */
+		wj_s4_run (cfg, mname, nvreg, FALSE, FALSE, FALSE);   /* the call-summary oracle, printed as WASM_JIT_HGVN_NC */
 }
 
 /* --- MONO_WASM_JIT_SITE_COUNT: the call-site census --------------------------------------------------
@@ -3074,6 +3248,65 @@ mono_wasm_jit_cha_final_word (MonoMethod *m, gboolean *candidate)
 	return (w && *w == 0) ? w : NULL;
 }
 
+/* MONO_WASM_JIT_CHA_RTA (a census; class-setup-vtable.c has the marks): a tier-2 site whose CHA candidate's word is set. Kind 0: no
+ * prediction (refused, an IC call); 1: a profile prediction naming the base, left behind its header-reading guard; 2: RECV_CLASS's
+ * known class's method. [kind][0] such sites, [kind][1] of them, words only vtable setups set (`rta` clear): the sites a CHA set at
+ * runtime-vtable creation would guard by the word instead. Per method in a small insert-only table, with the class that set it. */
+gint32 mono_wasm_jit_cha_rta_sites [3][2];
+typedef struct { MonoMethod *volatile m; MonoClass *by; volatile gint32 n [3]; } WjChaRtaSite;
+#define WJ_CHA_RTA_N 96
+static WjChaRtaSite wj_cha_rta_tab [WJ_CHA_RTA_N];
+void mono_wasm_jit_cha_rta_site (MonoMethod *m, int kind);
+void
+mono_wasm_jit_cha_rta_site (MonoMethod *m, int kind)
+{
+	MonoClass *by = NULL;
+	int st, i;
+	if (G_LIKELY (!mono_class_cha_rta_on ()) || kind < 0 || kind > 2)
+		return;
+	st = mono_class_cha_rta_state (m, &by);
+	if (st < 0)
+		return;
+	mono_atomic_inc_i32 (&mono_wasm_jit_cha_rta_sites [kind][0]);
+	if (st != 0)
+		return;
+	mono_atomic_inc_i32 (&mono_wasm_jit_cha_rta_sites [kind][1]);
+	for (i = 0; i < WJ_CHA_RTA_N - 1; ++i) {
+		WjChaRtaSite *e = &wj_cha_rta_tab [i];
+		if (e->m == m) { mono_atomic_inc_i32 (&e->n [kind]); return; }
+		if (!e->m && mono_atomic_cas_ptr ((gpointer *) &e->m, m, NULL) == NULL) {
+			e->by = by;
+			mono_memory_barrier ();
+			mono_atomic_inc_i32 (&e->n [kind]);
+			return;
+		}
+	}
+	mono_atomic_inc_i32 (&wj_cha_rta_tab [WJ_CHA_RTA_N - 1].n [kind]);
+}
+void mono_wasm_jit_cha_rta_dump (void);
+void
+mono_wasm_jit_cha_rta_dump (void)
+{
+	gint32 cl, mk, sk, set, srta, sg, sgc;
+	int i;
+	if (!mono_class_cha_rta_on ())
+		return;
+	mono_class_cha_rta_census (&cl, &mk, &sk, &set, &srta, &sg, &sgc);
+	printf ("[wasm-jit cha-rta] classes=%d skipped_abstract=%d marks=%d | words set=%d of them rta=%d | asked by a JIT site=%d of them vtable-setup only=%d | tier-2 sites with a set word, vtable-setup only: nopred %d/%d prof %d/%d recv %d/%d\n",
+		cl, sk, mk, set, srta, sg, sgc,
+		mono_wasm_jit_cha_rta_sites [0][1], mono_wasm_jit_cha_rta_sites [0][0], mono_wasm_jit_cha_rta_sites [1][1], mono_wasm_jit_cha_rta_sites [1][0],
+		mono_wasm_jit_cha_rta_sites [2][1], mono_wasm_jit_cha_rta_sites [2][0]);
+	for (i = 0; i < WJ_CHA_RTA_N; ++i) {
+		WjChaRtaSite *e = &wj_cha_rta_tab [i];
+		MonoMethod *m = e->m;
+		if (!m && i < WJ_CHA_RTA_N - 1)
+			break;
+		printf ("[wasm-jit cha-rta]   %s.%s::%s set by %s.%s | sites nopred %d prof %d recv %d\n",
+			m ? m_class_get_name_space (m->klass) : "", m ? m_class_get_name (m->klass) : "(overflow)", m ? m->name : "",
+			e->by ? m_class_get_name_space (e->by) : "", e->by ? m_class_get_name (e->by) : "?", e->n [0], e->n [1], e->n [2]);
+	}
+}
+
 /* plan2x S3 verify mismatches, by (base method, receiver class). Insert-only, lock-free (CAS on the base word, then the
  * class); a full table counts into the last row. Identities are retained for the dump, which reads names off them --
  * the receiver's class is live (an instance just used it) and the base is the method a JIT body names. */
@@ -3645,6 +3878,34 @@ wasm_ld (WasmBuf *b, WjCtx *c, int vreg)
 	return TRUE;
 }
 
+/* MONO_WASM_JIT_CMP_SINK (mini-wasm.c): for a branch `ins` whose compare is the instruction before it, the compared vreg
+ * when the instruction before the compare loaded it -- a 32-bit-or-narrower non-atomic load whose base is not a constant
+ * the instruction before it made (MEM_MIN's case), into a vreg whose home is a plain wasm local, so `local.get` reads the
+ * very value the compare read -- else -1. Shape only: a miss costs one doubled load, a wrong hit a cold-edge store. */
+static int
+wj_cmp_sink_vreg (WjCtx *c, MonoInst *ins, int cmp_a, int cmp_b, gboolean imm_mode)
+{
+	MonoInst *cmp = ins->prev, *ld = cmp ? cmp->prev : NULL;
+	int v;
+	if (!ld)
+		return -1;
+	if (cmp->opcode != OP_ICOMPARE && cmp->opcode != OP_ICOMPARE_IMM && cmp->opcode != OP_COMPARE && cmp->opcode != OP_COMPARE_IMM)
+		return -1;
+	if (ld->opcode < OP_LOAD_MEMBASE || ld->opcode > OP_LOADU4_MEMBASE)
+		return -1;
+	if (ld->prev && ld->prev->dreg == ld->inst_basereg &&
+	    (ld->prev->opcode == OP_PCONST || ld->prev->opcode == OP_ICONST))
+		return -1;
+	v = ld->dreg;
+	if (v < 0 || v >= c->nvreg || (v != cmp_a && (imm_mode || v != cmp_b)))
+		return -1;
+	if (c->li [v] < 0 || (c->addrslot && c->addrslot [v] >= 0))
+		return -1;
+	if (c->refslot && c->refslot [v] >= 0 && !(c->ref_wt && c->ref_wt [v]))
+		return -1;
+	return v;
+}
+
 /* R405 follow-up: a move whose vreg has no home (no wasm local, ref slot or addr slot) bails the compile -- seen once
  * per run on selectTicks' tier-2 body with MONO_WASM_JIT_T2_COLD_PRED on. Name the instruction, both vregs' homes, the
  * variable behind each and its definitions, so the bail can be attributed to the IR that produced it. Rare (bail path
@@ -4060,8 +4321,11 @@ wj_direct_admitted_fslot (MonoCompile *cfg, MonoInst *ins)
 static gboolean
 wj_ins_is_effective_gcpoint (MonoCompile *cfg, MonoInst *ins)
 {
+	extern int mono_wasm_jit_cha_fb_nogc;
 	if (!wj_ins_is_gcpoint (ins, wj_method_raise_exempt (cfg)))
 		return FALSE;
+	if (G_UNLIKELY (mono_wasm_jit_cha_fb_nogc) && MONO_IS_CALL (ins) && ((MonoCallInst *) ins)->wasm_cha_fb_call)
+		return FALSE;   /* MONO_WASM_JIT_CHA_FB_NOGC: AN INSTRUMENT (mini-wasm.c) */
 	return !wj_fslot_is_nogc (wj_direct_admitted_fslot (cfg, ins));
 }
 

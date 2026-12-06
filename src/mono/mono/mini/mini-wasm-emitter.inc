@@ -2291,7 +2291,8 @@ wj_pin_cold_plan (MonoCompile *cfg, int nvreg, const int *refslot, const guint8 
 		}
 	}
 	/* live_out = U live_in(succ); live_in = use | (live_out & ~def), to a fixpoint. An edge we cannot index makes
-	 * every candidate live (an unknown successor must read as using everything). */
+	 * every candidate live (an unknown successor must read as using everything) -- every CANDIDATE: a bit past ncand
+	 * would index hot [] and cv [] out of bounds below (found 2026-12-05 by the same rule in wj_slot_share). */
 	do {
 		changed = FALSE;
 		for (b = nbbs - 1; b >= 0; --b) {
@@ -2302,7 +2303,8 @@ wj_pin_cold_plan (MonoCompile *cfg, int nvreg, const int *refslot, const guint8 
 				MonoBasicBlock *s = x->out_bb [oi];
 				int si = (s && s->block_num >= 0 && s->block_num <= (int) cfg->max_block_num) ? idx [s->block_num] : -1;
 				for (w = 0; w < W; ++w) {
-					guint64 nv = O [w] | (si >= 0 ? lin [(gsize) si * W + w] : ~(guint64) 0);
+					guint64 all = (w == W - 1 && (ncand & 63)) ? (((guint64) 1 << (ncand & 63)) - 1) : ~(guint64) 0;
+					guint64 nv = O [w] | (si >= 0 ? lin [(gsize) si * W + w] : all);
 					if (nv != O [w]) { O [w] = nv; changed = TRUE; }
 				}
 			}
@@ -2340,7 +2342,8 @@ wj_pin_cold_plan (MonoCompile *cfg, int nvreg, const int *refslot, const guint8 
 			int nu = wj_pc_uses (ins, uses, G_N_ELEMENTS (uses));
 			int dc = (!wj_pc_dreg_is_base (ins->opcode) && ins->dreg >= 0 && ins->dreg < nvreg) ? cidx [ins->dreg] : -1;
 			if (wj_ins_is_effective_gcpoint (cfg, ins)) {
-				gboolean is_cold = !wj_ins_is_raise (ins) && (ins->opcode == OP_GC_SAFE_POINT || x->out_of_line || ((mono_wasm_jit_pin_cold & 4) && x->wasm_cold));
+				gboolean is_cold = !wj_ins_is_raise (ins) && (ins->opcode == OP_GC_SAFE_POINT || x->out_of_line || ((mono_wasm_jit_pin_cold & 4) && x->wasm_cold) ||
+				                   ((mono_wasm_jit_pin_cold & 8) && x->wasm_cold_tail));
 				int a, w;
 				/* OBS = (live after, without the def) | uses | alias sources at this ordinal */
 				memcpy (obs, live, sizeof (guint64) * W);
@@ -2404,7 +2407,561 @@ wj_pin_cold_plan (MonoCompile *cfg, int nvreg, const int *refslot, const guint8 
 	g_free (rec_ord); g_free (rec_v);
 	return TRUE;
 }
+
+/*
+ * MONO_WASM_JIT_SLOT_SHARE (knob comment in mini-wasm.c): renumber REFSLOT so that write-through refs never live at the
+ * same time share a pin slot. The invariant kept is the frame's (I2): at every GC point, every slotted ref that is live
+ * there has its current value in its slot. A shared slot is written only by its members' def mirrors (wasm_st), so it
+ * holds what the last def stored; two members may share it only if neither is defined while the other is live. The
+ * slot is also written where these do not see a def, each turned into an interference edge or a private slot:
+ *  - the prologue's argument copies: every slotted argument interferes with everything live at entry and with the
+ *    other arguments (the copies are one after another, before any instruction);
+ *  - a SLOTZERO kill (kill_head [ord], emitted before instruction ORD): its vreg interferes with everything live there;
+ *  - a def's mirror is stored as the instruction finishes, so a dreg interferes with its own instruction's sources;
+ *  - PIN_COLD's flushes: cold refs keep private slots, unless MODE & 4: then a cold ref (never mirrored at a def) is
+ *    written only by the flush before each cold GC point that observes it, and its slot is read only during that point,
+ *    so it interferes with everything else the point observes (live after it but its own def, and its uses) and with
+ *    nothing at defs; a def's edges skip cold refs too (a cold ref's slot is dead between its flushes);
+ *  - lazy frames copy EVERY slotted local in when they materialize: the caller does not call this for a lazy frame.
+ * PIN_ALIAS sources count as used at their call ordinal (the carrier's pin is the source's slot during the call).
+ * With clauses, the normal CFG reaches no handler, so a ref live into a handler block or with any event in one keeps a
+ * private slot: nothing a handler (a finally run on the normal path included) defines can then write a shared slot.
+ * Volatile / indirect variables and address-taken or slot-homed refs keep theirs too. MODE & 2 is the positive control:
+ * every candidate in one slot, interference ignored (GC stress must catch it). Returns the new slot count and sets
+ * SHARED_OUT [v] for every vreg whose slot another vreg also holds, or returns -1 and leaves REFSLOT alone. STAT (may be
+ * NULL) gets the candidates, the cold ones among them and the private ones.
+ */
+#define WJ_SLOT_SHARE_MAX 4096   /* candidates above which a method keeps its slots: the graph is ncand^2 bits */
+static int
+wj_slot_share (MonoCompile *cfg, int mode, int nvreg, int *refslot, int nrefslots, const guint8 *ref_wt, const int *li,
+               const int *addrslot, const guint8 *cold, const int *fhead, const int *fnext, const int *fvreg,
+               const int *pa_s, const int *pa_o, int nal, const int *kill_head, const int *kill_next,
+               guint8 **shared_out, int *stat)
+{
+	const gboolean clauses = cfg->header->num_clauses != 0;
+	MonoBasicBlock *bb, **bbs;
+	MonoInst *ins;
+	int *cidx, *cv, ncand = 0, nbbs = 0, nins = 0, W, b, k, v, w, ncolor = 0, nnew, ord;
+	int *idx, *start, *color, *ahead = NULL, *anext = NULL, *slot_of, *members, *stamp;
+	guint64 *use, *def, *lin, *lout, *live, *adj;
+	guint8 *priv, *isarg, *iscold;
+	gboolean changed;
+	int uses [72];
+	const gboolean share_cold = (mode & 4) && cold && fhead;
+
+	*shared_out = NULL;
+	if (stat)
+		stat [0] = stat [1] = stat [2] = 0;
+	if (nrefslots < 2)
+		return -1;
+	cidx = (int *) mono_mempool_alloc (cfg->mempool, sizeof (int) * nvreg);
+	cv = (int *) mono_mempool_alloc (cfg->mempool, sizeof (int) * nvreg);
+	for (v = 0; v < nvreg; ++v) {
+		MonoInst *var;
+		cidx [v] = -1;
+		if (refslot [v] < 0 || !ref_wt || !ref_wt [v] || li [v] < 0 || (addrslot && addrslot [v] != -1) || (cold && cold [v] && !share_cold))
+			continue;
+		var = get_vreg_to_inst (cfg, v);
+		if (var && (var->flags & (MONO_INST_VOLATILE | MONO_INST_INDIRECT)))
+			continue;
+		cidx [v] = ncand;
+		cv [ncand++] = v;
+	}
+	if (stat)
+		stat [0] = ncand;
+	if (ncand < 2)
+		return -1;
+	if (ncand > WJ_SLOT_SHARE_MAX) {
+		wj_count (WJC_SLOT_SHARE_BIG);
+		return -1;
+	}
+	for (bb = cfg->bb_entry; bb; bb = bb->next_bb) {
+		nbbs++;
+		MONO_BB_FOR_EACH_INS (bb, ins)
+			nins++;
+	}
+	if (nbbs == 0 || nins == 0)
+		return -1;
+	W = (ncand + 63) / 64;
+	bbs = (MonoBasicBlock **) mono_mempool_alloc (cfg->mempool, sizeof (gpointer) * nbbs);
+	start = (int *) mono_mempool_alloc (cfg->mempool, sizeof (int) * (nbbs + 1));
+	idx = (int *) mono_mempool_alloc (cfg->mempool, sizeof (int) * ((int) cfg->max_block_num + 1));
+	for (k = 0; k <= (int) cfg->max_block_num; ++k)
+		idx [k] = -1;
+	b = 0; k = 0;
+	for (bb = cfg->bb_entry; bb; bb = bb->next_bb, ++b) {
+		bbs [b] = bb;
+		start [b] = k;
+		if (bb->block_num >= 0 && bb->block_num <= (int) cfg->max_block_num)
+			idx [bb->block_num] = b;
+		MONO_BB_FOR_EACH_INS (bb, ins)
+			k++;
+	}
+	start [nbbs] = k;
+	if (bbs [0] != cfg->bb_entry)
+		return -1;
+	/* PIN_ALIAS sources, chained by call ordinal */
+	if (nal > 0 && pa_s && pa_o) {
+		ahead = (int *) mono_mempool_alloc (cfg->mempool, sizeof (int) * (nins + 1));
+		anext = (int *) mono_mempool_alloc (cfg->mempool, sizeof (int) * nal);
+		for (k = 0; k <= nins; ++k)
+			ahead [k] = -1;
+		for (k = 0; k < nal; ++k) {
+			if (pa_o [k] < 0 || pa_o [k] > nins)
+				return -1;   /* an ordinal from another walk: do not guess */
+			anext [k] = ahead [pa_o [k]];
+			ahead [pa_o [k]] = k;
+		}
+	}
+	use = (guint64 *) mono_mempool_alloc0 (cfg->mempool, sizeof (guint64) * W * nbbs);
+	def = (guint64 *) mono_mempool_alloc0 (cfg->mempool, sizeof (guint64) * W * nbbs);
+	lin = (guint64 *) mono_mempool_alloc0 (cfg->mempool, sizeof (guint64) * W * nbbs);
+	lout = (guint64 *) mono_mempool_alloc0 (cfg->mempool, sizeof (guint64) * W * nbbs);
+	live = (guint64 *) mono_mempool_alloc0 (cfg->mempool, sizeof (guint64) * W);
+	adj = (guint64 *) mono_mempool_alloc0 (cfg->mempool, sizeof (guint64) * W * ncand);
+	priv = (guint8 *) mono_mempool_alloc0 (cfg->mempool, ncand);
+	isarg = (guint8 *) mono_mempool_alloc0 (cfg->mempool, ncand);
+	iscold = (guint8 *) mono_mempool_alloc0 (cfg->mempool, ncand);
+	if (share_cold)
+		for (k = 0; k < ncand; ++k)
+			if (cold [cv [k]]) { iscold [k] = 1; if (stat) stat [1]++; }
+#define SS_SET(a, i) ((a) [(i) >> 6] |= (guint64) 1 << ((i) & 63))
+#define SS_CLR(a, i) ((a) [(i) >> 6] &= ~((guint64) 1 << ((i) & 63)))
+#define SS_TST(a, i) (((a) [(i) >> 6] >> ((i) & 63)) & 1)
+#define SS_EDGE(x, y) do { if ((x) != (y) && (x) < ncand && (y) < ncand) { SS_SET (adj + (gsize) (x) * W, (y)); SS_SET (adj + (gsize) (y) * W, (x)); } } while (0)
+	/* the uses of the instruction at ORD: wj_pc_uses, then the PIN_ALIAS sources whose call is there */
+#define SS_USES(INS, ORD, NU) do { \
+		(NU) = wj_pc_uses ((INS), uses, 64); \
+		if ((NU) >= 0 && ahead) { \
+			int _a; \
+			for (_a = ahead [(ORD)]; _a >= 0 && (NU) >= 0; _a = anext [_a]) { \
+				if ((NU) >= (int) G_N_ELEMENTS (uses)) (NU) = -1; \
+				else uses [(NU)++] = pa_s [_a]; \
+			} \
+		} \
+	} while (0)
+	/* local use (upward-exposed) and def sets; a candidate with any event in a handler block keeps its slot */
+	ord = 0;
+	for (b = 0; b < nbbs; ++b) {
+		guint64 *U = use + (gsize) b * W, *D = def + (gsize) b * W;
+		int rk = bbs [b]->region == -1 ? 0 : (bbs [b]->region & (0xf << 4));
+		gboolean handler = clauses && (rk == MONO_REGION_CATCH || rk == MONO_REGION_FILTER || rk == MONO_REGION_FAULT || rk == MONO_REGION_FINALLY);
+		MONO_BB_FOR_EACH_INS (bbs [b], ins) {
+			int nu, c;
+			SS_USES (ins, ord, nu);
+			if (nu < 0)
+				return -1;   /* a call wider than the scratch: leave the method as it is */
+			for (k = 0; k < nu; ++k)
+				if (uses [k] >= 0 && uses [k] < nvreg && (c = cidx [uses [k]]) >= 0) {
+					if (!SS_TST (D, c))
+						SS_SET (U, c);
+					if (handler)
+						priv [c] = 1;
+				}
+			if (!wj_pc_dreg_is_base (ins->opcode) && ins->dreg >= 0 && ins->dreg < nvreg && (c = cidx [ins->dreg]) >= 0) {
+				SS_SET (D, c);
+				if (handler)
+					priv [c] = 1;
+			}
+			ord++;
+		}
+	}
+	if (ord != nins)
+		return -1;
+	/* live_out = U live_in(succ); live_in = use | (live_out & ~def), to a fixpoint; an edge we cannot index reads as
+	 * a successor using every candidate (wj_pin_cold_plan's rule), and only the candidates: no bit past ncand */
+	do {
+		changed = FALSE;
+		for (b = nbbs - 1; b >= 0; --b) {
+			guint64 *O = lout + (gsize) b * W, *I = lin + (gsize) b * W;
+			MonoBasicBlock *x = bbs [b];
+			int oi;
+			for (oi = 0; oi < x->out_count; ++oi) {
+				MonoBasicBlock *s = x->out_bb [oi];
+				int si = (s && s->block_num >= 0 && s->block_num <= (int) cfg->max_block_num) ? idx [s->block_num] : -1;
+				for (w = 0; w < W; ++w) {
+					guint64 all = (w == W - 1 && (ncand & 63)) ? (((guint64) 1 << (ncand & 63)) - 1) : ~(guint64) 0;
+					guint64 nv = O [w] | (si >= 0 ? lin [(gsize) si * W + w] : all);
+					if (nv != O [w]) { O [w] = nv; changed = TRUE; }
+				}
+			}
+			for (w = 0; w < W; ++w) {
+				guint64 nv = use [(gsize) b * W + w] | (O [w] & ~def [(gsize) b * W + w]);
+				if (nv != I [w]) { I [w] = nv; changed = TRUE; }
+			}
+		}
+	} while (changed);
+	/* a ref live into a handler block keeps its slot (the exceptional edge is not in the CFG) */
+	if (clauses) {
+		for (b = 0; b < nbbs; ++b) {
+			int rk = bbs [b]->region == -1 ? 0 : (bbs [b]->region & (0xf << 4));
+			if (rk == MONO_REGION_CATCH || rk == MONO_REGION_FILTER || rk == MONO_REGION_FAULT || rk == MONO_REGION_FINALLY)
+				for (w = 0; w < W; ++w) {
+					guint64 m = lin [(gsize) b * W + w];
+					while (m) { int bit = __builtin_ctzll (m); m &= m - 1; priv [w * 64 + bit] = 1; }
+				}
+		}
+	}
+	/* interference: a backward walk per block from its live-out */
+	for (b = 0; b < nbbs; ++b) {
+		MonoBasicBlock *x = bbs [b];
+		ord = start [b + 1] - 1;
+		memcpy (live, lout + (gsize) b * W, sizeof (guint64) * W);
+		for (ins = x->last_ins; ins; ins = ins->prev, --ord) {
+			int nu, c, kv;
+			int dc = (!wj_pc_dreg_is_base (ins->opcode) && ins->dreg >= 0 && ins->dreg < nvreg) ? cidx [ins->dreg] : -1;
+			SS_USES (ins, ord, nu);
+			if (nu < 0)
+				return -1;
+			/* MODE & 4: the cold refs PIN_COLD flushes before this point hold their slots for its duration: each
+			 * interferes with what the point observes -- live after it but its own def (mirrored after the call),
+			 * and its uses, PIN_ALIAS sources included (SS_USES) -- the plan's OBS */
+			if (share_cold && fhead [ord] >= 0) {
+				int fk;
+				for (fk = fhead [ord]; fk >= 0; fk = fnext [fk]) {
+					int fv = fvreg [fk], fc;
+					if (fv < 0 || fv >= nvreg || (fc = cidx [fv]) < 0)
+						continue;
+					for (w = 0; w < W; ++w) {
+						guint64 m = live [w];
+						while (m) { int bit = __builtin_ctzll (m); m &= m - 1; if (w * 64 + bit != dc) SS_EDGE (fc, w * 64 + bit); }
+					}
+					for (k = 0; k < nu; ++k)
+						if (uses [k] >= 0 && uses [k] < nvreg && (c = cidx [uses [k]]) >= 0)
+							SS_EDGE (fc, c);
+				}
+			}
+			if (dc >= 0) {
+				/* a def's mirror overwrites the slot while what is live after it still needs it -- unless that is a
+				 * cold ref (its slot is dead between flushes); a cold def mirrors nothing */
+				if (!iscold [dc]) {
+					for (w = 0; w < W; ++w) {
+						guint64 m = live [w];
+						while (m) { int bit = __builtin_ctzll (m), j = w * 64 + bit; m &= m - 1; if (!iscold [j]) SS_EDGE (dc, j); }
+					}
+					for (k = 0; k < nu; ++k)
+						if (uses [k] >= 0 && uses [k] < nvreg && (c = cidx [uses [k]]) >= 0 && !iscold [c])
+							SS_EDGE (dc, c);
+				}
+				SS_CLR (live, dc);
+			}
+			for (k = 0; k < nu; ++k)
+				if (uses [k] >= 0 && uses [k] < nvreg && (c = cidx [uses [k]]) >= 0)
+					SS_SET (live, c);
+			/* `live` is now live-in(ord): the SLOTZERO kills emitted before this instruction zero their slots here */
+			if (kill_head)
+				for (kv = kill_head [ord]; kv >= 0; kv = kill_next [kv])
+					if (kv < nvreg && (c = cidx [kv]) >= 0)
+						for (w = 0; w < W; ++w) {
+							guint64 m = live [w];
+							while (m) { int bit = __builtin_ctzll (m); m &= m - 1; SS_EDGE (c, w * 64 + bit); }
+						}
+		}
+		if (ord != start [b] - 1)
+			return -1;   /* the instruction list changed under us */
+	}
+	/* the prologue's argument copies: at entry, after the frame is reserved, before the first instruction */
+	{
+		int na = cfg->method ? mono_method_signature_internal (cfg->method)->hasthis + mono_method_signature_internal (cfg->method)->param_count : 0;
+		for (k = 0; k < na; ++k) {
+			int av = cfg->args [k]->dreg, c;
+			if (av < 0 || av >= nvreg || (c = cidx [av]) < 0)
+				continue;
+			isarg [c] = 1;
+		}
+		for (k = 0; k < ncand; ++k) {
+			int j;
+			if (!isarg [k])
+				continue;
+			for (w = 0; w < W; ++w) {
+				guint64 m = lin [w];   /* block 0 is the entry */
+				while (m) { int bit = __builtin_ctzll (m); m &= m - 1; SS_EDGE (k, w * 64 + bit); }
+			}
+			for (j = 0; j < ncand; ++j)
+				if (isarg [j])
+					SS_EDGE (k, j);
+		}
+	}
+#undef SS_USES
+#undef SS_EDGE
+	/* greedy colouring in vreg order (about program order): the smallest colour no neighbour holds */
+	color = (int *) mono_mempool_alloc (cfg->mempool, sizeof (int) * ncand);
+	stamp = (int *) mono_mempool_alloc (cfg->mempool, sizeof (int) * (ncand + 1));
+	members = (int *) mono_mempool_alloc0 (cfg->mempool, sizeof (int) * (ncand + 1));
+	for (k = 0; k <= ncand; ++k)
+		stamp [k] = -1;
+	for (k = 0; k < ncand; ++k)
+		color [k] = -1;   /* a neighbour later in the order is read before its turn */
+	if (stat)
+		for (k = 0; k < ncand; ++k)
+			stat [2] += priv [k];
+	for (k = 0; k < ncand; ++k) {
+		int col;
+		if (priv [k])
+			continue;
+		if (mode & 2) {
+			col = 0;   /* the positive control */
+		} else {
+			for (w = 0; w < W; ++w) {
+				guint64 m = adj [(gsize) k * W + w];
+				while (m) {
+					int bit = __builtin_ctzll (m), j = w * 64 + bit;
+					m &= m - 1;
+					if (j < ncand && color [j] >= 0)
+						stamp [color [j]] = k;
+				}
+			}
+			for (col = 0; stamp [col] == k; ++col)
+				;
+		}
+		color [k] = col;
+		members [col]++;
+		if (col + 1 > ncolor)
+			ncolor = col + 1;
+	}
+#undef SS_SET
+#undef SS_CLR
+#undef SS_TST
+	/* the new numbering: colours first, then every other slotted vreg (private candidates and non-candidates) alone */
+	nnew = ncolor;
+	slot_of = (int *) mono_mempool_alloc (cfg->mempool, sizeof (int) * nvreg);
+	for (v = 0; v < nvreg; ++v) {
+		int c = cidx [v];
+		if (refslot [v] < 0)
+			slot_of [v] = -1;
+		else if (c >= 0 && color [c] >= 0)
+			slot_of [v] = color [c];
+		else
+			slot_of [v] = nnew++;
+	}
+	if (nnew >= nrefslots)
+		return -1;
+	*shared_out = (guint8 *) mono_mempool_alloc0 (cfg->mempool, nvreg);
+	for (v = 0; v < nvreg; ++v) {
+		int c = cidx [v];
+		refslot [v] = slot_of [v];
+		if (c >= 0 && color [c] >= 0 && members [color [c]] > 1)
+			(*shared_out) [v] = 1;
+	}
+	return nnew;
+}
+
+/*
+ * MONO_WASM_JIT_CHA_CENSUS (an instrument, mini-wasm.c): classify each CHA guard's word load (cfg->wasm_cha_guards) as
+ * DOMINATED -- on every path to it an earlier guard of this body ran and no effective GC point (wj_ins_is_effective_gcpoint:
+ * calls, polls, raises) came after it -- or FIRST. A forward AND dataflow over the IR CFG; the entry, exception-handler
+ * entries and blocks with no CFG predecessor start without the fact. A census, so one over-approximation is accepted: a
+ * guard's fact flows to its miss path too (a miss that the slot check rescues into the body did not read 0). Returns
+ * ins -> GINT_TO_POINTER (1 first / 2 dominated), or NULL; adds the site counts to NFIRST / NDOM.
+ */
+static GHashTable *
+wj_cha_census_plan (MonoCompile *cfg, int *nfirst, int *ndom)
+{
+	GHashTable *guards, *cls;
+	MonoBasicBlock *bb, **bbs;
+	MonoInst *ins;
+	GSList *l;
+	int nbbs = 0, b, k, *idx;
+	guint8 *in, *out;
+	gboolean changed;
+
+	if (!cfg->wasm_cha_guards)
+		return NULL;
+	guards = g_hash_table_new (NULL, NULL);
+	for (l = cfg->wasm_cha_guards; l; l = l->next)
+		g_hash_table_insert (guards, l->data, l->data);
+	for (bb = cfg->bb_entry; bb; bb = bb->next_bb)
+		nbbs++;
+	bbs = (MonoBasicBlock **) mono_mempool_alloc (cfg->mempool, sizeof (gpointer) * (nbbs + 1));
+	idx = (int *) mono_mempool_alloc (cfg->mempool, sizeof (int) * ((int) cfg->max_block_num + 1));
+	for (k = 0; k <= (int) cfg->max_block_num; ++k)
+		idx [k] = -1;
+	b = 0;
+	for (bb = cfg->bb_entry; bb; bb = bb->next_bb, ++b) {
+		bbs [b] = bb;
+		if (bb->block_num >= 0 && bb->block_num <= (int) cfg->max_block_num)
+			idx [bb->block_num] = b;
+	}
+	in = (guint8 *) mono_mempool_alloc0 (cfg->mempool, nbbs + 1);
+	out = (guint8 *) mono_mempool_alloc (cfg->mempool, nbbs + 1);
+	memset (out, 1, nbbs + 1);
+	do {
+		changed = FALSE;
+		for (b = 0; b < nbbs; ++b) {
+			MonoBasicBlock *x = bbs [b];
+			guint8 f;
+			int i;
+			if (b == 0 || x->in_count == 0 || (x->flags & BB_EXCEPTION_HANDLER)) {
+				f = 0;
+			} else {
+				f = 1;
+				for (i = 0; i < x->in_count && f; ++i) {
+					MonoBasicBlock *pb = x->in_bb [i];
+					int pi = (pb && pb->block_num >= 0 && pb->block_num <= (int) cfg->max_block_num) ? idx [pb->block_num] : -1;
+					if (pi < 0 || !out [pi])
+						f = 0;
+				}
+			}
+			in [b] = f;
+			MONO_BB_FOR_EACH_INS (x, ins) {
+				if (g_hash_table_lookup (guards, ins))
+					f = 1;
+				else if (wj_ins_is_effective_gcpoint (cfg, ins))
+					f = 0;
+			}
+			if (f != out [b]) {
+				out [b] = f;
+				changed = TRUE;
+			}
+		}
+	} while (changed);
+	cls = g_hash_table_new (NULL, NULL);
+	for (b = 0; b < nbbs; ++b) {
+		guint8 f = in [b];
+		MONO_BB_FOR_EACH_INS (bbs [b], ins) {
+			if (g_hash_table_lookup (guards, ins)) {
+				g_hash_table_insert (cls, ins, GINT_TO_POINTER (f ? 2 : 1));
+				if (f) (*ndom)++; else (*nfirst)++;
+				f = 1;
+			} else if (wj_ins_is_effective_gcpoint (cfg, ins)) {
+				f = 0;
+			}
+		}
+	}
+	g_hash_table_destroy (guards);
+	return cls;
+}
+
+/* `*addr += by` (i64) at this point of the body: an instrument's counter */
+static void
+wj_census_inc64 (WasmBuf *b, gint64 *addr, int by)
+{
+	guint32 ca = (guint32) (gsize) addr;
+	wasm_i32_const (b, 0);
+	wasm_i32_const (b, 0);
+	wasm_op (b, WASM_OP_I64_LOAD); wasm_memarg (b, 3, ca);
+	wasm_i64_const (b, by);
+	wasm_op (b, WASM_OP_I64_ADD);
+	wasm_op (b, WASM_OP_I64_STORE); wasm_memarg (b, 3, ca);
+}
+
+/*
+ * MONO_WASM_JIT_CHA_DEPCHK & 4 (an instrument, mini-wasm.c): where a sound guard-free CHA would check its dependency word. A
+ * check after a call is needed only when an elided site (method-to-ir.c's OP_DUMMY_USE tagged mono_wasm_jit_cha_elide_tag) is
+ * reachable from it before the next call, whose own check would cover the site; at entry, when one is reachable before any
+ * call. Backward and to a fixpoint: P is "an elided site comes before any call from here". Returns the calls that need a
+ * check; *need_entry for the entry. Handler entries are not planned (an instrument: their sites go unchecked, counted).
+ */
+static GHashTable *
+wj_dep_plan (MonoCompile *cfg, gboolean *need_entry, int *nmarks, int *nhandler)
+{
+	extern const char mono_wasm_jit_cha_elide_tag [];
+	int nb = (int) cfg->max_block_num + 1, i;
+	guint8 *pin = (guint8 *) mono_mempool_alloc0 (cfg->mempool, nb);
+	GHashTable *need = g_hash_table_new (NULL, NULL);
+	MonoBasicBlock *bb;
+	MonoInst *ins;
+	gboolean changed = TRUE;
+	*nmarks = 0;
+	*nhandler = 0;
+	for (bb = cfg->bb_entry; bb; bb = bb->next_bb)
+		MONO_BB_FOR_EACH_INS (bb, ins)
+			if (ins->opcode == OP_DUMMY_USE && ins->inst_p1 == (gpointer) mono_wasm_jit_cha_elide_tag)
+				++*nmarks;
+	while (changed) {
+		changed = FALSE;
+		for (bb = cfg->bb_entry; bb; bb = bb->next_bb) {
+			int p = 0;
+			if (bb->block_num < 0 || bb->block_num >= nb)
+				continue;
+			for (i = 0; i < bb->out_count; ++i) {
+				MonoBasicBlock *sb = bb->out_bb [i];
+				if (sb && sb->block_num >= 0 && sb->block_num < nb && pin [sb->block_num])
+					p = 1;
+			}
+			for (ins = bb->last_ins; ins; ins = ins->prev) {
+				if (ins->opcode == OP_DUMMY_USE && ins->inst_p1 == (gpointer) mono_wasm_jit_cha_elide_tag) {
+					p = 1;
+				} else if (MONO_IS_CALL (ins)) {
+					if (p)
+						g_hash_table_insert (need, ins, ins);
+					p = 0;
+				}
+			}
+			if (p && !pin [bb->block_num]) {
+				pin [bb->block_num] = 1;
+				changed = TRUE;
+			}
+		}
+	}
+	*need_entry = cfg->bb_entry && cfg->bb_entry->block_num >= 0 && cfg->bb_entry->block_num < nb && pin [cfg->bb_entry->block_num];
+	for (bb = cfg->bb_entry; bb; bb = bb->next_bb)
+		if ((bb->flags & BB_EXCEPTION_HANDLER) && bb->block_num >= 0 && bb->block_num < nb && pin [bb->block_num])
+			++*nhandler;
+	return need;
+}
+
+/*
+ * MONO_WASM_JIT_CHA_CENSUS & 2 (an instrument, mini-wasm.c): each CHA guard still in the IR, by its receiver's fact
+ * (cfg->wasm_cha_recv, method-to-ir.c): returns ins -> fact + 1 (4 = other), adds the sites, and sets RK [0] / RK [1] to
+ * the distinct own words of the root-argument guards, and of those with the field guards (an entry check's loads).
+ */
+static GHashTable *
+wj_cha_recv_plan (MonoCompile *cfg, int *rk)
+{
+	extern gint32 mono_wasm_jit_cha_recv_sites [4];
+	GHashTable *rec = g_hash_table_new (NULL, NULL), *cls = g_hash_table_new (NULL, NULL);
+	GHashTable *w0 = g_hash_table_new (NULL, NULL), *w1 = g_hash_table_new (NULL, NULL);
+	MonoBasicBlock *bb;
+	MonoInst *ins;
+	GSList *l;
+
+	for (l = cfg->wasm_cha_recv; l; l = l->next)
+		g_hash_table_insert (rec, ((gpointer *) l->data) [0], l->data);
+	for (bb = cfg->bb_entry; bb; bb = bb->next_bb) {
+		MONO_BB_FOR_EACH_INS (bb, ins) {
+			gpointer *rt = (gpointer *) g_hash_table_lookup (rec, ins);
+			int f;
+			if (!rt)
+				continue;
+			f = GPOINTER_TO_INT (rt [2]);
+			if (f < 1 || f > 3)
+				f = 4;
+			g_hash_table_insert (cls, ins, GINT_TO_POINTER (f));
+			mono_atomic_inc_i32 (&mono_wasm_jit_cha_recv_sites [f - 1]);
+			if (rt [1] && f == 1)
+				g_hash_table_insert (w0, rt [1], rt [1]);
+			if (rt [1] && f <= 3)
+				g_hash_table_insert (w1, rt [1], rt [1]);
+		}
+	}
+	rk [0] = (int) g_hash_table_size (w0);
+	rk [1] = (int) g_hash_table_size (w1);
+	g_hash_table_destroy (rec);
+	g_hash_table_destroy (w0);
+	g_hash_table_destroy (w1);
+	return cls;
+}
 #endif
+
+/* MONO_WASM_JIT_CHA_DEPCHK (an instrument, mini-wasm.c): load the body's dependency word, a set word traps (nothing sets it);
+ * & 8 counts each execution first (an i64 add: for reach runs, not timing). */
+#define WJ_EMIT_DEP_CHECK() do { \
+	extern int mono_wasm_jit_cha_depchk; extern gint64 mono_wasm_jit_cha_depchk_exec; \
+	if (mono_wasm_jit_cha_depchk & 8) { \
+		guint32 _xa = (guint32) (gsize) &mono_wasm_jit_cha_depchk_exec; \
+		wasm_i32_const (&body, 0); wasm_i32_const (&body, 0); \
+		wasm_op (&body, WASM_OP_I64_LOAD); wasm_memarg (&body, 3, _xa); \
+		wasm_i64_const (&body, 1); wasm_op (&body, WASM_OP_I64_ADD); \
+		wasm_op (&body, WASM_OP_I64_STORE); wasm_memarg (&body, 3, _xa); \
+	} \
+	wasm_i32_const (&body, (gint32) wj_dep_addr); \
+	wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 0); \
+	{ extern int mono_wasm_jit_branch_hints; if (mono_wasm_jit_branch_hints) wasm_hint (&body, 0); }   /* WJ_HINT (0), defined later */ \
+	wasm_op (&body, WASM_OP_IF); wasm_u8 (&body, 0x40); \
+	wasm_op (&body, WASM_OP_UNREACHABLE); \
+	wasm_op (&body, WASM_OP_END); \
+} while (0)
 
 void
 mono_wasm_emit_method (MonoCompile *cfg)
@@ -2417,17 +2974,30 @@ mono_wasm_emit_method (MonoCompile *cfg)
 	 * At `done:` we fold (elapsed - instantiate) into WJC_ELAPSED_GENERATION so the two halves don't overlap. */
 	gint64 wj_gen_t0 = G_UNLIKELY (mono_wasm_jit_stats) ? mono_100ns_ticks () : 0;
 	double wj_inst_ms = 0;
+	GHashTable *wj_cha_cens = NULL;   /* MONO_WASM_JIT_CHA_CENSUS: guard load -> 1 first / 2 dominated */
+	GHashTable *wj_cha_rcls = NULL;   /* MONO_WASM_JIT_CHA_CENSUS & 2: guard load -> receiver fact + 1 (4 = other) */
+#ifdef HOST_BROWSER
+	int wj_cha_rk [2] = { 0, 0 };     /* ... distinct own words of the argument guards, and of argument and field guards */
+	guint32 wj_dep_addr = 0;          /* MONO_WASM_JIT_CHA_DEPCHK (an instrument): this body's dependency word, 0 = no checks */
+	int wj_dep_after_call = 0;         /* ... the instruction before this one was a call: check before emitting it */
+	GHashTable *wj_dep_need = NULL;   /* ... & 4: the calls whose return needs the check (wj_dep_plan); NULL = after every call */
+	gboolean wj_dep_entry = FALSE;    /* ... & 4: and the entry */
+#endif
 	MonoMethodSignature *sig = mono_method_signature_internal (cfg->method);
 	/* MONO_WASM_JIT_SELECT: before next_vreg is read below, so its temps and conditions are ordinary vregs. S4 runs first
 	 * when it applies to this tier: it turns an arm's reload (javac's `c ? a.f : b.f` re-reads the field) into a move, which
 	 * is what makes the arm speculable; the S4 call further down is then skipped. */
 	gboolean wj_s4_early = FALSE;
 	{ extern int mono_wasm_jit_select, mono_wasm_jit_s4, mono_wasm_jit_s4_sel_lo;
-	  if (G_UNLIKELY (mono_wasm_jit_select) && ((mono_wasm_jit_select & 2) || cfg->wasm_jit_tier >= 2)) {
-		if (mono_wasm_jit_s4 && ((mono_wasm_jit_s4 & 2) || cfg->wasm_jit_tier >= 2) && mono_wasm_jit_s4_sel_lo < 0) {
-			wj_s4_run (cfg, NULL, (int) cfg->next_vreg, TRUE, TRUE);
-			wj_s4_early = TRUE;
-		}
+	  gboolean sel_on = G_UNLIKELY (mono_wasm_jit_select) && ((mono_wasm_jit_select & 2) || cfg->wasm_jit_tier >= 2);
+	  /* S4 & 128 allocates vregs (wj_s4_comp_mat), so it too must run before nvreg is read; under MONO_WASM_JIT_S4_SEL
+	   * (which needs the method's name, read further down) S4 runs late and bit 128 is inert */
+	  if ((sel_on || (mono_wasm_jit_s4 & 128)) && mono_wasm_jit_s4 && ((mono_wasm_jit_s4 & 2) || cfg->wasm_jit_tier >= 2) &&
+	      mono_wasm_jit_s4_sel_lo < 0) {
+		wj_s4_run (cfg, NULL, (int) cfg->next_vreg, TRUE, TRUE, TRUE);
+		wj_s4_early = TRUE;
+	  }
+	  if (sel_on) {
 		wj_select_run (cfg);
 		if (mono_wasm_jit_select & 32)
 			wj_bchain_run (cfg);
@@ -2478,6 +3048,7 @@ mono_wasm_emit_method (MonoCompile *cfg)
 	 * MONO_WASM_JIT_T1_GLOBALS gives the body's loop counter (-1: none yet). */
 	guint32 nmglobals = 0;
 	int t1g_loop G_GNUC_UNUSED = -1;
+	int wj_sink_g = -1;   /* MONO_WASM_JIT_CMP_SINK's module-defined global (-1: none yet) */
 	/* global.get / global.set of this body's module-defined global G: the index is a hole the framer fills */
 #define WJ_MGLOBAL_OP(OP, G) do { wasm_op (&body, (OP)); wasm_reloc (&body, WASM_RELOC_GLOBAL, 0, (guint32) (G), NULL); } while (0)
 	/* MONO_WASM_JIT_ILOFS_DEDUPE: per dense block, 1 = its EH-record IL-offset store is redundant (every way in leaves
@@ -3260,7 +3831,7 @@ mono_wasm_emit_method (MonoCompile *cfg)
 	  if (G_UNLIKELY (mono_wasm_jit_s4) && !fail && !wj_s4_early && ((mono_wasm_jit_s4 & 2) || cfg->wasm_jit_tier >= 2)) {
 		int s4h = mname ? (int) (g_str_hash (mname) % 4096) : 0;
 		if (mono_wasm_jit_s4_sel_lo < 0 || (s4h >= mono_wasm_jit_s4_sel_lo && s4h <= mono_wasm_jit_s4_sel_hi)) {
-			int s4n = wj_s4_run (cfg, mname, nvreg, TRUE, TRUE);
+			int s4n = wj_s4_run (cfg, mname, nvreg, TRUE, TRUE, FALSE);
 			if (mono_wasm_jit_s4_sel_lo >= 0 && s4n > 0)
 				printf ("WASM_JIT_S4_APPLIED\t%d\t%d\t%d\t%s\ts4-pre-coalesce\n", cfg->wasm_jit_tier, s4n, s4h, mname ? mname : "?");
 		}
@@ -4662,6 +5233,79 @@ co_ranges_done:
 				}
 			}
 		}
+		/* MONO_WASM_JIT_SLOT_SHARE: after PIN_COLD's plan (its cold refs keep private slots, and its flushes read
+		 * refslot at emission) and the lazy decision (a lazy frame's materialization stores every slot). The frame is
+		 * re-derived from the new count; nothing has read framebytes or ehrec_off for emission yet. */
+		{
+			extern int mono_wasm_jit_slot_share;
+			guint8 *ss_shared = NULL;
+			int ns, ss_stat [3];
+			if (mono_wasm_jit_slot_share && nrefslots > 1 && lc.ref_wt && !lazy_ref_frame && gcp_walked &&
+			    naddrbytes == 0 && !lc.storeguard && !lc.objguard && mono_wasm_jit_raise_nogc != 2 &&
+			    (ns = wj_slot_share (cfg, mono_wasm_jit_slot_share, nvreg, refslot, nrefslots, lc.ref_wt, li, addrslot,
+			                         pcold.cold, pcold.fhead, pcold.fnext, pcold.fvreg, pc_pa_s, pc_pa_o, pc_nal,
+			                         sl_kill_head, sl_kill_next, &ss_shared, ss_stat)) > 0) {
+				if (G_UNLIKELY (mono_wasm_jit_stats)) {
+					mono_wasm_jit_count (WJC_SLOT_SHARE_METHODS);
+					mono_wasm_jit_add (WJC_SLOT_SHARE_SAVED, nrefslots - ns);
+				}
+				int ss_old_slots = nrefslots, ss_old_frame = framebytes;
+				nrefslots = ns;
+				refbytes_al = (nrefslots * 4 + 7) & ~7;
+				if (ehrec_on) {
+					ehrec_off = (refbytes_al + naddrbytes + 7) & ~7;
+					framebytes = (ehrec_off + mono_wasm_jit_ehrec_layout ()->size + 15) & ~15;
+				} else {
+					framebytes = (refbytes_al + naddrbytes + 15) & ~15;
+				}
+				{
+					extern const char *mono_wasm_jit_watch;
+					if (G_UNLIKELY (mono_wasm_jit_watch) && cfg->method->name && strstr (cfg->method->name, mono_wasm_jit_watch))
+						printf ("WASM_JIT_SLOT_SHARE %s:%s tier %d slots %d -> %d, frame %d -> %d B (candidates %d, cold %d, private %d)\n",
+							cfg->method->klass ? m_class_get_name (cfg->method->klass) : "?", cfg->method->name,
+							(int) cfg->wasm_jit_tier, ss_old_slots, nrefslots, ss_old_frame, framebytes,
+							ss_stat [0], ss_stat [1], ss_stat [2]);
+				}
+				/* LCSE must not reuse a shared ref's value: a sharer's def may have taken its slot by then */
+				if (!lcse_nopin) {
+					lcse_nopin = ss_shared;
+				} else {
+					guint8 *m = (guint8 *) mono_mempool_alloc (cfg->mempool, nvreg);
+					for (i = 0; i < nvreg; ++i)
+						m [i] = lcse_nopin [i] | ss_shared [i];
+					lcse_nopin = m;
+				}
+			}
+		}
+		{   /* MONO_WASM_JIT_CHA_CENSUS (an instrument): classify the guards before emission reads them */
+			extern int mono_wasm_jit_cha_census;
+			extern gint32 mono_wasm_jit_cha_census_sites [2];
+			if (G_UNLIKELY (mono_wasm_jit_cha_census & 1) && cfg->wasm_cha_guards && !wj_cha_cens) {
+				int nf = 0, nd = 0;
+				wj_cha_cens = wj_cha_census_plan (cfg, &nf, &nd);
+				mono_atomic_add_i32 (&mono_wasm_jit_cha_census_sites [0], nf);
+				mono_atomic_add_i32 (&mono_wasm_jit_cha_census_sites [1], nd);
+			}
+			if (G_UNLIKELY (mono_wasm_jit_cha_census & 2) && cfg->wasm_cha_recv && !wj_cha_rcls)
+				wj_cha_rcls = wj_cha_recv_plan (cfg, wj_cha_rk);
+		}
+		{   /* MONO_WASM_JIT_CHA_DEPCHK (an instrument, mini-wasm.c): a body CHA_TRUST=1 took guards from gets a word nothing sets */
+			extern int mono_wasm_jit_cha_depchk;
+			extern gint32 mono_wasm_jit_cha_depchk_bodies;
+			if (G_UNLIKELY (mono_wasm_jit_cha_depchk) && cfg->wasm_cha_elided > 0 && !wj_dep_addr) {
+				/* & 2: one word for every body, on a line of its own; else a word per body (leaked: an instrument) */
+				static gint32 wj_dep_shared_word [16] __attribute__ ((aligned (64)));
+				wj_dep_addr = (mono_wasm_jit_cha_depchk & 2) ? (guint32) (gsize) &wj_dep_shared_word [0] : (guint32) (gsize) g_new0 (gint32, 1);
+				mono_atomic_inc_i32 (&mono_wasm_jit_cha_depchk_bodies);
+				if (mono_wasm_jit_cha_depchk & 4) {
+					extern gint32 mono_wasm_jit_cha_depchk_marks, mono_wasm_jit_cha_depchk_handler;
+					int nmk = 0, nh = 0;
+					wj_dep_need = wj_dep_plan (cfg, &wj_dep_entry, &nmk, &nh);
+					mono_atomic_add_i32 (&mono_wasm_jit_cha_depchk_marks, nmk);
+					mono_atomic_add_i32 (&mono_wasm_jit_cha_depchk_handler, nh);
+				}
+			}
+		}
 #endif
 
 		/* MISSED-REF FINDER (MONO_WASM_JIT_MISSEDREF=1): the corruptor class is a ref left in a plain
@@ -5549,6 +6193,16 @@ co_ranges_done:
 	/* Prologue: $blk is needed only by the universal dispatcher/EH landing pad. Structured non-EH
 	 * layouts enter their first lexical block directly and never read it. */
 	wasm_origin_push (&body, WJO_DISPATCH);   /* origin regions of the prologue are sequential: no pops */
+#ifdef HOST_BROWSER
+	if (G_UNLIKELY (wj_cha_rcls != NULL)) {   /* MONO_WASM_JIT_CHA_CENSUS & 2: what entry checks would cost */
+		extern gint64 mono_wasm_jit_cha_recv_entry [4];
+		for (int k = 0; k < 2; ++k)
+			if (wj_cha_rk [k]) {
+				wj_census_inc64 (&body, &mono_wasm_jit_cha_recv_entry [2 * k], 1);
+				wj_census_inc64 (&body, &mono_wasm_jit_cha_recv_entry [2 * k + 1], wj_cha_rk [k]);
+			}
+	}
+#endif
 	{ extern int mono_wasm_jit_site_count;
 	  /* MONO_WASM_JIT_SITE_COUNT: entering a method MONO_WASM_JIT_SITE_THREAD names selects this thread for the census */
 	  if (G_UNLIKELY (mono_wasm_jit_site_count) && mname && wj_site_thread_match (mname)) {
@@ -5864,6 +6518,13 @@ co_ranges_done:
 #endif
 		wasm_eh_region_open (&body);   /* loop $outer ; block $lp (result i32) ; try_table (catch x.e -> $lp) */
 	}
+#ifdef HOST_BROWSER
+	if (G_UNLIKELY (wj_dep_addr != 0) && wj_dep_entry) {   /* MONO_WASM_JIT_CHA_DEPCHK & 4: an elided site before any call */
+		extern gint32 mono_wasm_jit_cha_depchk_entries;
+		WJ_EMIT_DEP_CHECK ();
+		mono_atomic_inc_i32 (&mono_wasm_jit_cha_depchk_entries);
+	}
+#endif
 	wasm_origin_push (&body, WJO_DISPATCH);
 	/*
 	 * SHARED THROW BLOCKS.
@@ -6179,14 +6840,50 @@ co_ranges_done:
  * backward true target, where $blk has to be written before branching and there is nowhere to put that
  * inside a br_if.
  */
+/* WJ_COND_HINT's choice, as a value: TRUE when the taken edge is the one it hints unlikely */
+#define WJ_COND_TRUE_COLD(OUT) do { \
+		extern int mono_wasm_jit_gi_cold; \
+		gboolean _tc = ins->inst_true_bb->out_of_line, _fc = ins->inst_false_bb && ins->inst_false_bb->out_of_line; \
+		gboolean _tg = mono_wasm_jit_gi_cold && ins->inst_true_bb->wasm_cold, \
+		         _fg = mono_wasm_jit_gi_cold && ins->inst_false_bb && ins->inst_false_bb->wasm_cold; \
+		(OUT) = FALSE; \
+		if (_tc != _fc) (OUT) = _tc; \
+		else if (!_tc && _tg != _fg) (OUT) = _tg; \
+		else if (wj_pcold && !_tc) { \
+			gboolean _tp = WJ_PCOLD (ins->inst_true_bb), _fp = WJ_PCOLD (ins->inst_false_bb); \
+			if (_tp != _fp) (OUT) = _tp; \
+		} \
+	} while (0)
+/* MONO_WASM_JIT_CMP_SINK: with the condition on the stack, take the edge D levels out through an arm that first stores the
+ * compared vreg V to this body's sink global, so its load has a second use and x64 does not fold it (and emit it twice) */
+#define WJ_CMP_SINK_ARM(V, D) do { \
+		if (wj_sink_g < 0) wj_sink_g = (int) nmglobals++; \
+		wasm_op (&body, WASM_OP_IF); wasm_u8 (&body, 0x40); \
+		wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) lc.li [(V)]); \
+		WJ_MGLOBAL_OP (WASM_OP_GLOBAL_SET, wj_sink_g); \
+		wasm_op (&body, WASM_OP_BR); wasm_uleb (&body, (guint32) ((D) + 1)); \
+		wasm_op (&body, WASM_OP_END); \
+	} while (0)
 #define COND_BRANCH() do { \
 		if (GOTO_HAS_LABEL (ins->inst_true_bb)) { \
+			extern int mono_wasm_jit_cmp_sink; \
 			int _ct = bbidx [ins->inst_true_bb->block_num]; \
 			int _cd = structured_cfg ? WJ_EDGE_DEPTH (i, _ct) : (_ct - i - 1); \
+			int _sv = -1; \
 			if (_cd < 0) { fail = "structured conditional edge escaped verifier"; goto done; } \
+			if (mono_wasm_jit_cmp_sink & 1) { \
+				gboolean _tcold; \
+				WJ_COND_TRUE_COLD (_tcold); \
+				if (_tcold) _sv = wj_cmp_sink_vreg (&lc, ins, cmp_a, cmp_b, cmp_imm_mode); \
+			} \
 			WJ_COND_HINT (); \
-			wasm_op (&body, WASM_OP_BR_IF); \
-			wasm_uleb (&body, (guint32) _cd); \
+			if (_sv >= 0) { \
+				WJ_CMP_SINK_ARM (_sv, _cd); \
+				wj_count (WJC_CMP_SINK_BR); \
+			} else { \
+				wasm_op (&body, WASM_OP_BR_IF); \
+				wasm_uleb (&body, (guint32) _cd); \
+			} \
 			GOTO (ins->inst_false_bb, 0); \
 		} else { \
 			WJ_COND_HINT (); \
@@ -6393,11 +7090,46 @@ co_ranges_done:
 		if (G_UNLIKELY (wj_vol_atomic != NULL))
 			wj_vol_lost_here++;
 		wj_vol_atomic = NULL;
+#ifdef HOST_BROWSER
+		wj_dep_after_call = 0;   /* MONO_WASM_JIT_CHA_DEPCHK: a call that ends a block gets no check (its successor may be laid out anywhere) */
+#endif
 		MONO_BB_FOR_EACH_INS (bb, ins) {
 			int my_ord = sl_ord++;   /* bump for EVERY ins (incl. terminated-skipped) to stay aligned with the SLOTLIVE walk */
 			if (terminated) continue;   /* skip instrs after a bb terminator (e.g. the OP_BR following OP_CALL_HANDLER) */
+#ifdef HOST_BROWSER
+			if (G_UNLIKELY (wj_dep_addr != 0)) {   /* MONO_WASM_JIT_CHA_DEPCHK: the check a call's return would make */
+				if (wj_dep_after_call) {
+					extern gint32 mono_wasm_jit_cha_depchk_sites;
+					WJ_EMIT_DEP_CHECK ();
+					mono_atomic_inc_i32 (&mono_wasm_jit_cha_depchk_sites);
+				}
+				wj_dep_after_call = MONO_IS_CALL (ins) && (!wj_dep_need || g_hash_table_lookup (wj_dep_need, ins));
+			}
+#endif
 			wj_origin_ins (&body, cfg, ins);
 			wj_sw_tag_ins (&body, cfg, ins, wj_sw_ranges, wj_sw_n);
+#ifdef HOST_BROWSER
+			if (G_UNLIKELY (wj_cha_cens != NULL)) {   /* MONO_WASM_JIT_CHA_CENSUS: count this guard's execution by class */
+				int cc = GPOINTER_TO_INT (g_hash_table_lookup (wj_cha_cens, ins));
+				if (cc) {
+					extern gint64 mono_wasm_jit_cha_census_n [2];
+					guint32 ca = (guint32) (gsize) &mono_wasm_jit_cha_census_n [cc - 1];
+					wasm_i32_const (&body, 0);
+					wasm_i32_const (&body, 0);
+					wasm_op (&body, WASM_OP_I64_LOAD); wasm_memarg (&body, 3, ca);
+					wasm_i64_const (&body, 1);
+					wasm_op (&body, WASM_OP_I64_ADD);
+					wasm_op (&body, WASM_OP_I64_STORE); wasm_memarg (&body, 3, ca);
+				}
+			}
+			if (G_UNLIKELY (wj_cha_rcls != NULL)) {   /* MONO_WASM_JIT_CHA_CENSUS & 2: by the receiver's fact */
+				int rc = GPOINTER_TO_INT (g_hash_table_lookup (wj_cha_rcls, ins));
+				if (rc) {
+					extern gint64 mono_wasm_jit_cha_recv_n [4];
+					wj_census_inc64 (&body, &mono_wasm_jit_cha_recv_n [rc - 1], 1);
+				}
+			}
+#endif
 			{ extern int mono_wasm_jit_site_count;   /* call-site census: diagnostic, never in a timing arm */
 			  wj_site_cur = NULL;
 			  if (G_UNLIKELY (mono_wasm_jit_site_count) && wj_site_is_call (ins->opcode))
@@ -8057,7 +8789,20 @@ co_ranges_done:
 				wasm_op (&body, cmp_wop);
 				/* The compare result IS the "should throw" condition, so it feeds br_if directly: no `if`
 				 * block and no per-site call. The hot path is the not-taken branch. */
-				WJ_THROW_BR (exc_id, 0);
+				{ extern int mono_wasm_jit_cmp_sink;
+				  int sv = (mono_wasm_jit_cmp_sink & 2) ? wj_cmp_sink_vreg (&lc, ins, cmp_a, cmp_b, cmp_imm_mode) : -1;
+				  if (sv >= 0) {
+					/* WJ_THROW_BR's depth, one level deeper inside the sink's arm */
+					int _od = structured_cfg_kind == WJ_CFG_NESTED ? nest.stk_len [i]
+						: structured_cfg ? wj_structured_outer_depth (structured_cfg_kind, structured_loop_h,
+						structured_loop_l, N, i) : ((N - 1 - i) + (skip_dispatch ? 0 : 1));
+					if (_od < 0) { fail = "structured throw depth"; goto done; }
+					WJ_OC_THROWBR ();
+					WJ_HINT (0);
+					WJ_CMP_SINK_ARM (sv, _od + wj_throw_slot [exc_id]);
+					wj_count (WJC_CMP_SINK_EXC);
+				  } else
+					WJ_THROW_BR (exc_id, 0); }
 				break;
 			}
 			case OP_RETHROW:   /* rethrow: method-to-ir sets sreg1 to the enclosing catch's exvar (the caught
@@ -8956,6 +9701,15 @@ co_ranges_done:
 						extern int mono_wasm_jit_class_vtable_off (void);
 						extern int mono_wasm_jit_ic_mid, mono_wasm_jit_pred_mid;
 						int vc_mid_slot = is_delegate_invoke ? -1 : mono_wasm_jit_mid_slot (call->method);
+						/* MONO_WASM_JIT_CHA_FB_SLIM (mini-wasm.c): a CHA-guarded inline's fallback call -- no arms, no L0, no
+						 * image dispatch, no F9; way 0 (mode 1) or nothing (mode 2) before the stub */
+						extern int mono_wasm_jit_cha_fb_slim;
+						int cha_fb_slim = (mono_wasm_jit_cha_fb_slim && cfg->wasm_jit_tier >= 2 && bb->wasm_cha_fb && !is_delegate_invoke)
+							? mono_wasm_jit_cha_fb_slim : 0;
+						if (cha_fb_slim) {
+							extern gint32 mono_wasm_jit_cha_fb_slim_seen;
+							mono_atomic_inc_i32 (&mono_wasm_jit_cha_fb_slim_seen);
+						}
 						int vc_class_vtable_off = mono_wasm_jit_class_vtable_off ();
 						if (!csig->hasthis) { fail = "vcall not instance"; goto done; }
 						if (!call->call_info) { fail = "no captured vcall args"; goto done; }
@@ -9116,7 +9870,7 @@ co_ranges_done:
 							 * re-emission arm with COMPILED > 0 and SITE == 0 is not a result. */
 							if (G_UNLIKELY (mono_wasm_jit_reemit_inflight))
 								mono_wasm_jit_counters [WJC_REEMIT_SITE]++;
-						if (!is_delegate_invoke &&
+						if (!is_delegate_invoke && !cha_fb_slim &&
 						    /* MONO_WASM_JIT_VCALL_SLIM gated this and shipped 1: replace a perfectly
 						     * monomorphic profiled site's whole PIC/AOT diamond with one guarded admitted
 						     * f-slot call plus the shared cold miss. With it off, only the terminal
@@ -9919,7 +10673,20 @@ vcall_nullchk_done:
 									 * ($l0hit) they add around $chit. */
 									extern int mono_wasm_jit_pic_l0;
 									int l0k = -1, l0f = -1, l0v_ti = -1, l0d = 0;
-									if (mono_wasm_jit_pic_l0) {
+									if (cha_fb_slim)
+										mono_atomic_inc_i32 (&mono_wasm_jit_cha_fb_slim_sites);
+									if (cha_fb_slim == 2) {
+										/* CHA_FB_SLIM=2: the stub alone (the same tail as $cslow below) */
+										wj_count (WJC_VSLOW_SITES);
+										for (ai = 0; ai < n2; ++ai)
+											if (!wj_emit_one_call_arg (&body, &lc, &vci, csig, call, ai)) { fail = "vslow arg ld"; goto done; }
+										WJ_PUSH_SP ();
+										wasm_i64_const (&body, (gint64) (gsize) vsd);
+										wj_emit_stub_call (&body, (gpointer) (intptr_t) vs_slot, (guint32) vs_ti);
+										if (rv != WASM_VOID && !wj_vc_store_result (&body, &lc, ins, is_vcall2, &vci, rv)) { fail = "vslow dreg"; goto done; }
+										goto vcall_compact_done;
+									}
+									if (mono_wasm_jit_pic_l0 && !cha_fb_slim) {
 										l0k = (int) nmglobals++;
 										l0f = (int) nmglobals++;
 										l0d = 1;
@@ -9957,7 +10724,7 @@ vcall_nullchk_done:
 									  extern int mono_wasm_class_record_offset (void);
 									  extern guint8 mono_wasm_jit_img_live [];
 									  int _rec = mono_wasm_class_record_offset ();
-									  if (mono_wasm_jit_img_dispatch && cfg->wasm_jit_tier >= 2 && vc_mid_slot >= 0 && vc_mid_slot < 32768 && _rec) {
+									  if (mono_wasm_jit_img_dispatch && cfg->wasm_jit_tier >= 2 && vc_mid_slot >= 0 && vc_mid_slot < 32768 && _rec && !cha_fb_slim) {
 										guint16 _io;
 										/* MONO_WASM_JIT_PROFILE_FAST: the prefix's outcomes, disjoint (entered = hit + no array + no
 										 * entry + not live); with the knob off no `else` arm is emitted and the bytes are as before */
@@ -10055,7 +10822,7 @@ vcall_nullchk_done:
 									 * Ways 1..N, method identity, the AOT IC and the cold miss go to the stub. */
 									{ extern int mono_wasm_jit_f9, mono_wasm_jit_mcache_prefix (void);
 									  MonoMethod *_b = call->method;
-									  int _mcp = ((mono_wasm_jit_f9 & 1) && _b && !_b->is_inflated && !_b->is_generic &&
+									  int _mcp = ((mono_wasm_jit_f9 & 1) && !cha_fb_slim && _b && !_b->is_inflated && !_b->is_generic &&
 									              !mono_class_is_ginst (_b->klass) && !mono_class_is_gtd (_b->klass)) ? mono_wasm_jit_mcache_prefix () : 0;
 									  if (_mcp > 0) {
 										wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_vtab_idx);
@@ -11280,6 +12047,15 @@ vcall_compact_done:   /* typed-spindle C1: a compact site skips straight here, i
 			}
 		}
 
+#ifdef HOST_BROWSER
+		if (G_UNLIKELY (wj_dep_addr != 0) && wj_dep_after_call && wj_dep_need && !terminated) {
+			/* MONO_WASM_JIT_CHA_DEPCHK & 4: a planned call that ends its block checks before the block's exit edge */
+			extern gint32 mono_wasm_jit_cha_depchk_sites;
+			WJ_EMIT_DEP_CHECK ();
+			mono_atomic_inc_i32 (&mono_wasm_jit_cha_depchk_sites);
+			wj_dep_after_call = 0;
+		}
+#endif
 		if (!terminated) {
 			wasm_origin_push (&body, (bb == cfg->bb_exit || !bb->next_bb) ? WJO_RETURN : WJO_BB_FALL);
 			/* fall through to the next block, or return at the method exit */
@@ -12060,6 +12836,10 @@ done:
 	wj_vol_conv_here = wj_vol_used_here = wj_vol_lost_here = 0;
 	wj_vol_atomic = NULL;
 	wj_edge_on = FALSE;
+	if (wj_cha_cens)
+		g_hash_table_destroy (wj_cha_cens);
+	if (wj_cha_rcls)
+		g_hash_table_destroy (wj_cha_rcls);
 	wj_sp_out_local = wj_sp_saved_local;
 	wj_sp_sync_on = wj_sp_saved_sync;
 	wj_sp_unset = wj_sp_saved_unset;

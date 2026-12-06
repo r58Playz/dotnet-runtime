@@ -895,10 +895,46 @@ gint32 mono_wasm_jit_recv_wrong;
  * mcsr, run with CHA_DENSE too) clean. */
 int mono_wasm_jit_cha_novt = 1;
 /* MONO_WASM_JIT_CHA_TRUST: AN INSTRUMENT, NEVER A CONFIGURATION -- 1: a CHA-guarded inline omits its guard word's load and
- * branch, as if no class could ever override the target; 2: the guard stays and its miss traps (`unreachable`) instead of
- * taking the fallback callvirt, which prices the fallback apart from the check. Wrong the moment a class overrides; exists to
- * price the guards (findings M84, option 2's ceiling). 0 = guarded. */
+ * branch, as if no class could ever override the target; 2: the guard stays in the IR, but a miss runs the inlined body instead
+ * of the fallback callvirt, which no longer exists. 2's miss block ends in OP_NOT_REACHED, which the emitter does NOT lower to a
+ * trap: it emits nothing and the block falls through to its layout successor, the inline's head, so both edges of the guard reach
+ * the same code and V8 drops the compare and the branch, keeping only the word load (it can trap). So 2 prices the CHA CHECK
+ * (compare, branch, x64's doubled load), not the fallback and its join (findings 2026-12-05, retracting that reading of g59's
+ * -2.05 M instructions a tick). Both are wrong the moment a class overrides; they exist to price the guards (findings M84,
+ * option 2's ceiling). 3: 1 in a body without EH clauses, 0 in one with (the share a first, EH-free version of the design
+ * CHA_DEPCHK prices would reach). 0 = guarded. */
 int mono_wasm_jit_cha_trust = 0;
+/* MONO_WASM_JIT_CHA_DEPCHK: AN INSTRUMENT, NEVER A CONFIGURATION; meaningful only with CHA_TRUST=1 or 3. It prices the per-call cost of a
+ * sound guard-free CHA: a body whose guards CHA_TRUST=1 dropped (cfg->wasm_cha_elided) gets a per-body dependency word, and after
+ * every call instruction a hinted-cold `i32.load <word>; if unreachable end`. In the design it prices, a flip of any word the body
+ * relies on stops the world before the overriding class's vtable is published, sets the body's word, and a set word sends the
+ * activation (at entry, after a call, after a poll's slow path) into a guarded copy of the same body; here nothing ever sets the
+ * word, and the cold edge is `unreachable`, so the body keeps no fallback and no join. `[wasm-jit chadep]` counts the bodies and
+ * the checks emitted. A bit mask: 1 gives each body its own word (g_new0: ~900 scattered lines on mctick); 2 gives every body
+ * one word on a line of its own, as a design with one word per flip shard would (findings g63: u at 1 cost ~70 k L1D misses a
+ * tick); 4 places checks where the design needs them (the emitter's wj_dep_plan: after a call only when an elided site, marked
+ * in the IR, is reachable before the next call; at entry when one is reachable before any call); 8 counts executed checks (an
+ * i64 add each: reach runs, not timing). 0 = off. */
+int mono_wasm_jit_cha_depchk = 0;
+gint32 mono_wasm_jit_cha_depchk_bodies, mono_wasm_jit_cha_depchk_sites, mono_wasm_jit_cha_depchk_entries, mono_wasm_jit_cha_depchk_marks,
+	mono_wasm_jit_cha_depchk_handler;
+gint64 mono_wasm_jit_cha_depchk_exec;
+const char mono_wasm_jit_cha_elide_tag [] = "wj-cha-elide";
+/* MONO_WASM_JIT_CHA_CENSUS: AN INSTRUMENT, a bit mask; each bit emits an i64 increment before every CHA guard, and
+ * `[wasm-jit chacensus]` prints at a stats dump. 0 = off.
+ *   1  by whether an earlier CHA guard of the same body ran on every path to it with no effective GC point (call, poll,
+ *      raise) since: the guards a region rule could drop under a flip protocol that stops the world before an overriding
+ *      class's vtable is published (wj_cha_census_plan, emitter; findings 2026-12-05).
+ *   2  by the receiver: a root argument the body never writes, a field read of one, a deeper field read, other
+ *      (method-to-ir.c wj_vfact_*). A guard on a root argument could be checked once at entry: the receiver existed then,
+ *      so its class was loaded, and a class that overrides the method sets the word before its vtable is published. Also
+ *      counts the entries of bodies holding such guards and the distinct own words an entry check would read. */
+int mono_wasm_jit_cha_census = 0;
+gint64 mono_wasm_jit_cha_census_n [2];      /* & 1 executions: [0] first in their region, [1] dominated */
+gint32 mono_wasm_jit_cha_census_sites [2];  /* emitted sites, the same split */
+gint64 mono_wasm_jit_cha_recv_n [4];        /* & 2 executions: [0] root argument, [1] its field, [2] deeper, [3] other */
+gint32 mono_wasm_jit_cha_recv_sites [4];    /* emitted sites, the same split */
+gint64 mono_wasm_jit_cha_recv_entry [4];    /* & 2: entries of bodies with [0] argument guards, [1] their words; [2] / [3] with fields too */
 /* MONO_WASM_JIT_CHA_MISS_MID, a bit mask: a CHA-guarded inline whose word reads set does not go straight to the callvirt.
  *   1  the miss path loads the receiver's vtable and runs the inlined body when klass->vtable [slot] is still the target
  *      (R311's method-identity check; class-virtual bases only);
@@ -919,6 +955,51 @@ int mono_wasm_jit_cha_trust = 0;
  * arrays rescue more mcgen but cost mctick 6-12% of its L1D load misses on Gracemont (findings g23, g24). */
 int mono_wasm_jit_cha_miss_mid = 3;
 gint32 mono_wasm_jit_cha_rescued;
+/* MONO_WASM_JIT_MEM_MIN: the memory import's declared minimum (wasm-encoder.c emit_import_section). 0 declares 256 pages;
+ * 1 declares the heap's size when the module is emitted. The heap never shrinks, so every later instantiation links.
+ * Why it matters: V8 treats a load at a constant address below the declared minimum as in bounds
+ * (`BoundsCheckMem`, wasm/turboshaft-graph-interface.cc). Every other load is a trap-handler load, and such a load is
+ * required even when unused (`CanLeaveCurrentFunction`, compiler/turboshaft/operations.h). x64's
+ * `VisitCompareWithMemoryOperand` (compiler/backend/x64/instruction-selector-x64.cc) folds a single-use load into `cmp
+ * [mem], x` without marking it for removal, so the load is emitted a second time: `mov r, [W]; cmp [W], 0` at every CHA
+ * guard, IC probe and constant-address check. In g42's getBlockState that is 132 sites and ~415 k loads a tick, 21% of its
+ * loads (N100, build60), ~156 k of them at constant addresses. Loads of object fields stay duplicated; arm64 has no
+ * memory-operand compare and emits one load (V8 14.1, 2026-12-05).
+ * Measured and not shipped (findings g62, N100 mctick n=3 a side, 2026-12-05): the doubles go (loads -5.7% a tick, with
+ * CMP_SINK -10.6%) and cycles do not move (-0.5% / -0.75%, ranges overlapping; jbox2d level): the second read hits the line
+ * the first one brought in. Trap: with 1 the bytes depend on when the module was emitted. That is process-wide, so every
+ * worker still instantiates the same bytes, but V8's in-process cache is keyed on wire bytes and two emissions of one body
+ * no longer share an entry. */
+int mono_wasm_jit_mem_min = 0;
+/* MONO_WASM_JIT_CMP_SINK, a bit mask, for the doubled loads MEM_MIN cannot reach (the address is not a constant): a compare
+ * whose operand the instruction just before it loaded (a non-atomic load with a non-constant base, into a plain local)
+ * branches to its cold target through `if (cond) { local.get v; global.set <sink>; br target } end`. The load then has a
+ * second use, so x64 does not fold it into the compare and emits `mov r, [m]; cmp r, x`: one load instead of two, at the
+ * price of a module-global store on the cold edge (wj_cmp_sink_vreg, the emitter).
+ *   1  conditional branches whose taken edge is hinted unlikely (COND_BRANCH);
+ *   2  throw branches (OP_COND_EXC_*: bounds checks and the like).
+ * `[wasm-jit cmpsink]` counts the sites. 0 = off. Not shipped with MEM_MIN (findings g62: no cycles on the N100). V8 14.1
+ * still folds some sunk compares (the R311 identity guard's `vtable[slot]` read, findings 2026-12-05), not chased. */
+int mono_wasm_jit_cmp_sink = 0;
+/* MONO_WASM_JIT_CHA_FB_SLIM: the callvirt in a CHA-guarded inline's fallback block (bb->wasm_cha_fb, tier 2) runs only when the
+ * guard's word is set and CHA_MISS_MID did not rescue the receiver, yet as an ordinary compact site it carries devirt arms, the
+ * PIC_L0 globals, image dispatch, way 0 and the F9 probe: about a quarter of the hot B4 bodies' wasm on mctick (e114, 2026-12-05:
+ * 5.39 MB against 4.02 MB with CHA_TRUST=2). 1 = way 0 inline, then the site's stub; 2 = the stub alone. Either keeps the
+ * miss-mid checks, the join and the call. Compact sites only (MONO_WASM_JIT_VSITE_COMPACT); `[wasm-jit chafb] sites=`, and
+ * `seen=` counts the virtual sites the emitter met in a fallback (equal on mctick, e117: S3's larger `emitted=` counts guarded
+ * inlines that never reach the emitter). The flag is copied across mono_replace_ins's block splits (branch-opts.c).
+ * 0 = the full site. */
+int mono_wasm_jit_cha_fb_slim = 0;
+gint32 mono_wasm_jit_cha_fb_slim_sites;   /* slimmed */
+gint32 mono_wasm_jit_cha_fb_slim_seen;    /* virtual call sites in a CHA fallback the emitter met (slimmed or not compact) */
+/* MONO_WASM_JIT_CHA_FB_NOGC: AN INSTRUMENT, NEVER A CONFIGURATION -- 1: a call in a CHA-guarded inline's fallback arm
+ * (MonoCallInst.wasm_cha_fb_call, marked in method-to-ir.c where the diamond closes) is not an effective GC point
+ * (wj_ins_is_effective_gcpoint): no frame, pin or no-GC publication is owed to it. Wrong whenever a collection happens inside
+ * such a call while a reference it did not pin is live (mctick takes a fallback ~1.6 times a tick, e113). Built to split g59's
+ * CHA_TRUST=2 reading between the fallback as a GC point and its call and join; that reading priced the check instead (see
+ * CHA_TRUST), and this arm reads near level against 0 (g61, findings 2026-12-05). `[wasm-jit chafb] ... nogc calls=`. 0 = off. */
+int mono_wasm_jit_cha_fb_nogc = 0;
+gint32 mono_wasm_jit_cha_fb_nogc_calls;
 
 /* MONO_WASM_JIT_IDHASH, a bit mask (2026-11-17): a virtual call to System.Object::GetHashCode (1) or ::Equals(object) (2)
  * that no profile or receiver class predicts gets System.Object's own method as its guarded-inline target, behind the
@@ -1593,7 +1674,9 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_s2_cold, "MONO_WASM_JIT_S2_COLD", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_s2_bb, "MONO_WASM_JIT_S2_BB", 0, 2)
 	WJ_T2_KNOB (mono_wasm_jit_s3, "MONO_WASM_JIT_S3", 0, 31)
-	WJ_T2_KNOB (mono_wasm_jit_s4, "MONO_WASM_JIT_S4", 0, 127)
+	WJ_T2_KNOB (mono_wasm_jit_s4, "MONO_WASM_JIT_S4", 0, 255)
+	WJ_T2_KNOB (mono_wasm_jit_mem_min, "MONO_WASM_JIT_MEM_MIN", 0, 1)
+	WJ_T2_KNOB (mono_wasm_jit_cmp_sink, "MONO_WASM_JIT_CMP_SINK", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_t2_strict, "MONO_WASM_JIT_T2_STRICT", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_t2_strict_limit, "MONO_WASM_JIT_T2_STRICT_LIMIT", 1, 1000)
 	{ extern void mono_wasm_jit_s2_init (void); mono_wasm_jit_s2_init (); }
@@ -1623,6 +1706,7 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_consol_max, "MONO_WASM_JIT_CONSOL_MAX", 2, 1024)
 	WJ_T2_KNOB (mono_wasm_jit_consol_bytes, "MONO_WASM_JIT_CONSOL_BYTES", 4096, 16777216)
 	WJ_T2_KNOB (mono_wasm_jit_consol_once, "MONO_WASM_JIT_CONSOL_ONCE", 0, 1)
+	WJ_T2_KNOB (mono_wasm_jit_b4_pack, "MONO_WASM_JIT_B4_PACK", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_walk_poll_ms, "MONO_WASM_JIT_WALK_POLL_MS", 0, 1000)
 	WJ_T2_KNOB (mono_wasm_jit_t2_until_ms, "MONO_WASM_JIT_T2_UNTIL_MS", 0, 3600000)
 	WJ_T2_KNOB (mono_wasm_jit_gi_share, "MONO_WASM_JIT_GI_SHARE", 0, 100)
@@ -1674,7 +1758,8 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_cast_census, "MONO_WASM_JIT_CAST_CENSUS", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_cast_elim, "MONO_WASM_JIT_CAST_ELIM", 0, 255)
 	WJ_T2_KNOB (mono_wasm_jit_cast_ic, "MONO_WASM_JIT_CAST_IC", 0, 3)
-	WJ_T2_KNOB (mono_wasm_jit_pin_cold, "MONO_WASM_JIT_PIN_COLD", 0, 7)
+	WJ_T2_KNOB (mono_wasm_jit_pin_cold, "MONO_WASM_JIT_PIN_COLD", 0, 15)
+	WJ_T2_KNOB (mono_wasm_jit_slot_share, "MONO_WASM_JIT_SLOT_SHARE", 0, 7)
 	WJ_T2_KNOB (mono_wasm_jit_hash_inline, "MONO_WASM_JIT_HASH_INLINE", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_select, "MONO_WASM_JIT_SELECT", 0, 127)
 	WJ_T2_KNOB (mono_wasm_jit_arraycopy_on, "MONO_WASM_JIT_ARRAYCOPY", 0, 1)
@@ -1683,8 +1768,12 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_eh_slim, "MONO_WASM_JIT_EH_SLIM", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_recv_class, "MONO_WASM_JIT_RECV_CLASS", 0, 31)
 	WJ_T2_KNOB (mono_wasm_jit_cha_novt, "MONO_WASM_JIT_CHA_NOVT", 0, 1)
-	WJ_T2_KNOB (mono_wasm_jit_cha_trust, "MONO_WASM_JIT_CHA_TRUST", 0, 2)
+	WJ_T2_KNOB (mono_wasm_jit_cha_trust, "MONO_WASM_JIT_CHA_TRUST", 0, 3)
+	WJ_T2_KNOB (mono_wasm_jit_cha_depchk, "MONO_WASM_JIT_CHA_DEPCHK", 0, 15)
+	WJ_T2_KNOB (mono_wasm_jit_cha_census, "MONO_WASM_JIT_CHA_CENSUS", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_cha_miss_mid, "MONO_WASM_JIT_CHA_MISS_MID", 0, 3)
+	WJ_T2_KNOB (mono_wasm_jit_cha_fb_slim, "MONO_WASM_JIT_CHA_FB_SLIM", 0, 2)
+	WJ_T2_KNOB (mono_wasm_jit_cha_fb_nogc, "MONO_WASM_JIT_CHA_FB_NOGC", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_idhash, "MONO_WASM_JIT_IDHASH", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_pred_verify, "MONO_WASM_JIT_PRED_VERIFY", 0, 2)
 	WJ_T2_KNOB (mono_wasm_jit_prof_serial, "MONO_WASM_JIT_PROF_SERIAL", 0, 1)
@@ -1912,8 +2001,23 @@ int mono_wasm_jit_pin_alias = 1;   /* (the 2026-11-20 set; measured at MONO_WASM
  * verify modes 0), so not the default. 4 = a call in a guarded inline's fallback block (bb->wasm_cold, which is NOT
  * out_of_line: the M2 plan treated those calls as hot) is cold too: mctick (M4, goal protocol, one binary, n=3 a side,
  * both orders, 2026-11-23, findings M12b) 15.81 -> 15.28 M cycles a tick, 3.95 -> 3.81 ms (ranges touch), instructions
- * -2.3%; jbox2d level; cold refs 55 k -> 69 k; 262u / mcsr mcbench clean. 1 = clause-free methods only. 0 = off. */
+ * -2.3%; jbox2d level; cold refs 55 k -> 69 k; 262u / mcsr mcbench clean. 8 = a call in a block that mono_replace_ins
+ * split off a fallback or an out_of_line block (bb->wasm_cold_tail, branch-opts.c) is cold too: decomposition splits a block
+ * and the tail carries neither flag, so bit 4 and out_of_line miss every such call behind a decomposed instruction (how
+ * many calls that is on mctick is not measured). 1 = clause-free methods only. 0 = off. */
 int mono_wasm_jit_pin_cold = 5;
+/* MONO_WASM_JIT_SLOT_SHARE: write-through pin slots are shared by refs never live at the same time (wj_slot_share,
+ * emitter: block liveness over the slotted write-through refs, an interference graph, greedy colouring). Without it
+ * every slotted ref vreg has a slot of its own, and the linear-memory frames under an entity tick are KB deep on a 32 KB
+ * L1D (e108's census of mctick's B4 bodies: LivingEntity.baseTick 3,360 B, ServerPlayer.doTick 3,392, Entity.move 928,
+ * findings 2026-12-05). Refs live into a handler or touched in one, PIN_COLD's cold refs, volatile / indirect variables
+ * and address-taken or slot-homed refs keep private slots; a SLOTZERO kill, the prologue's argument copies, a dreg's own
+ * sources and PIN_ALIAS's sources are the constraints beyond liveness (the function's comment). Eager-frame methods
+ * without address slots or debug guards only; shared refs are LCSE-unpinned. A bit mask: 1 = on; 2 = the positive control
+ * (every candidate in one slot, interference ignored: GC stress must fail); 4 (with 1) = PIN_COLD's cold refs share too: a
+ * cold ref's slot is written only by the flush before each cold GC point that observes it and read only during that point,
+ * so it interferes with what that point observes and with nothing at defs. Unmeasured. 0 = off. */
+int mono_wasm_jit_slot_share = 0;
 /* MONO_WASM_JIT_HASH_INLINE: RuntimeHelpers.GetHashCode (object) / TryGetHashCode (object) -- Java's identity hash under
  * IKVM, Object.GetHashCode -- read the lock word inline (null, no hash yet or inflated: InternalGetHashCode / 0), as the
  * interpreter's MINT_INTRINS_GET_HASHCODE does with a C call. The managed ObjectHeader.TryGetHashCode takes `ref o` and an
@@ -2083,7 +2187,10 @@ int mono_wasm_jit_t2_strict_limit = 20;   /* MONO_WASM_JIT_T2_STRICT_LIMIT: IL b
  * one value kind (f32 / f64 / i64 / 4-byte int-or-ref / sub-word) does not kill a cached load of another kind on an object base
  * (wj_s4_kind; not in CoreLib methods). 64 (findings M53) = a load's base is matched through single-def copies. 32 (G3, findings M49) = a load the S4 loop summary proves invariant (no call, no
  * aliasing store; the loop's own safepoint poll exempt) moves to the loop's preheader; its null check stays in the loop, since
- * a wasm load from a null base reads low memory instead of trapping. Default 1. */
+ * a wasm load from a null base reads low memory instead of trapping. 128 = cold-edge compensation: a join whose other
+ * predecessors are cold one-successor blocks (a guarded inline's fallback) keeps what its hot predecessors hold, and the first
+ * hit on such an entry reloads it at the end of each cold predecessor (wj_s4_cold_pred, mini-wasm-ir.inc); it moves S4 to the
+ * emitter's early call. Default 1. */
 int mono_wasm_jit_s4 = 1;
 /* MONO_WASM_JIT_S4_SEL="lo-hi" (diagnostic, R432): S4 applies only to methods whose full-name hash (g_str_hash % 4096)
  * lies in [lo, hi], and every compile it rewrote prints WASM_JIT_S4_APPLIED <tier> <loads> <hash> <method>. For
@@ -2427,6 +2534,12 @@ int mono_wasm_jit_consol_deadline_s = 600;
 int mono_wasm_jit_consol_max = 1024;
 int mono_wasm_jit_consol_bytes = 4194304;
 int mono_wasm_jit_consol_once = 1;
+/* MONO_WASM_JIT_B4_PACK=1: in the consolidation plan, after the edge union, the hot sets -- edge-joined components and lone
+ * bodies with tier-2 heat (megamorphic IC targets, lambda wrappers: no edge reaches them) -- are packed first-fit, hottest
+ * first, into as few groups as CONSOL_MAX / CONSOL_BYTES allow (mini-wasm-batching.inc wj_b4_partition). The same hot code
+ * in fewer instances and code spaces: the per-module plumbing misses (instance memory start, instance fields, code pointer
+ * table) that are about a fifth of mctick's L1D-miss excess over TeaVM on the N100's core (findings g42). Default 0. */
+int mono_wasm_jit_b4_pack = 0;
 /* MONO_WASM_JIT_B4_ONCE=1: after the first B4 plan's groups are framed, no further plan (deferred re-frames still run), and
  * modules assembled from then on carry no B4 edge counters (mono_wasm_jit_b4_final). A layout that keeps changing in a
  * timing window measures the changes: between the window's edges a layout-only mctick run re-planned twice and framed 7

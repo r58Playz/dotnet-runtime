@@ -1787,6 +1787,15 @@ wj_b4_hot (int desc, gboolean take)
 static WjB4Group *wj_b4_hot_partition (int *out_ngroups, int *out_ndesc, int *out_nedges, int *out_nest, guint64 *out_total,
                                        guint64 *out_inside, gboolean take, guint64 **out_hot, WjB4Dup *dup);
 
+/* MONO_WASM_JIT_B4_PACK's candidates: a set's root and its heat, hottest first */
+typedef struct { gint32 root; guint64 w; } WjB4PackCand;
+static int
+wj_b4_pack_cmp (gconstpointer x, gconstpointer y)
+{
+	guint64 a = ((const WjB4PackCand *) x)->w, b = ((const WjB4PackCand *) y)->w;
+	return a < b ? 1 : a > b ? -1 : 0;
+}
+
 static WjB4Group *
 wj_b4_partition (int *out_ngroups, int *out_ndesc, int *out_nedges, int *out_nest, guint64 *out_total, guint64 *out_inside,
                  gboolean take, guint64 **out_hot, WjB4Dup *dup)
@@ -1886,6 +1895,51 @@ wj_b4_partition (int *out_ngroups, int *out_ndesc, int *out_nedges, int *out_nes
 		if (sz [ra] < sz [rb]) { gint32 t = ra; ra = rb; rb = t; }
 		par [rb] = ra; sz [ra] += sz [rb]; by [ra] += by [rb]; mx [ra] = m;
 	}
+	/* MONO_WASM_JIT_B4_PACK (mini-wasm.c): the consolidation plan packs its hot sets into as few groups as the caps allow.
+	 * A set's heat is read without taking (the group heat below takes); a set over the anchor bound or frozen is left. A
+	 * packed group may hold no internal edge, so pk [] stands in for gw [] when groups are chosen. */
+	guint8 *pk = NULL;
+	{
+		extern int mono_wasm_jit_b4_pack, mono_wasm_jit_consol;
+		if (mono_wasm_jit_b4_pack && mono_wasm_jit_consol > 0 && wj_consol_phase == 0) {
+			guint64 *rh = g_new0 (guint64, n + 1);
+			WjB4PackCand *pc = g_new (WjB4PackCand, n + 1);
+			gint32 *bins = g_new (gint32, n + 1);
+			int npc = 0, nb = 0, nlone = 0, npacked = 0;
+			pk = g_new0 (guint8, n + 1);
+			for (i = 1; i <= n; ++i) {
+				WjRegEntry *re = wj_reg_at (i - 1);
+				gint32 h;
+				if (!re || !re->body || re->e <= 0 || re->f <= 0 || wj_desc_for_fslot (re->f) != i)
+					continue;
+				h = wj_b4_hot (i, FALSE);
+				if (h > 0)
+					rh [wj_b4_find (par, i)] += (guint64) h;
+			}
+			for (i = 1; i <= n; ++i)
+				if (par [i] == i && rh [i] && !fz [i] && mx [i] <= mono_wasm_jit_b4_anchor) {
+					pc [npc].root = i; pc [npc].w = rh [i]; npc++;
+				}
+			qsort (pc, npc, sizeof (WjB4PackCand), wj_b4_pack_cmp);
+			for (k = 0; k < npc; ++k) {
+				gint32 r = pc [k].root, j;
+				if (sz [r] == 1)
+					nlone++;
+				for (j = 0; j < nb; ++j) {
+					gint32 b = bins [j], m = MAX (mx [b], mx [r]);
+					if (sz [b] + sz [r] <= cap && by [b] + by [r] - m <= mono_wasm_jit_b4_bytes) {
+						par [r] = b; sz [b] += sz [r]; by [b] += by [r]; mx [b] = m; pk [b] = 1; npacked++;
+						break;
+					}
+				}
+				if (j == nb)
+					bins [nb++] = r;
+			}
+			printf ("[wasm-jit consol] B4_PACK packed %d hot sets (%d of them lone bodies) into %d groups (cap %d / %d)\n",
+				npc, nlone, nb, cap, mono_wasm_jit_b4_bytes);
+			g_free (rh); g_free (pc); g_free (bins);
+		}
+	}
 	for (k = 0; k < (int) edges->len; ++k) {
 		WjB4Edge *e = &g_array_index (edges, WjB4Edge, k);
 		gint32 ra = wj_b4_find (par, e->a);
@@ -1949,14 +2003,14 @@ wj_b4_partition (int *out_ngroups, int *out_ndesc, int *out_nedges, int *out_nes
 		slot = g_new (gint32, n + 1);
 		for (i = 0; i <= n; ++i) slot [i] = -1;
 		for (i = 1; i <= n; ++i)
-			if (par [i] == i && sz [i] >= 2 && gw [i] && heat [i] && !fz [i])
+			if (par [i] == i && sz [i] >= 2 && (gw [i] || (pk && pk [i])) && heat [i] && !fz [i])
 				ngroups++;
 		groups = g_new0 (WjB4Group, ngroups ? ngroups : 1);
 		*out_hot = g_new0 (guint64, ngroups ? ngroups : 1);
 		for (k = 0; k < ngroups; ++k) {
 			gint32 best = -1;
 			for (i = 1; i <= n; ++i)
-				if (par [i] == i && sz [i] >= 2 && gw [i] && heat [i] && !fz [i] && slot [i] < 0 &&
+				if (par [i] == i && sz [i] >= 2 && (gw [i] || (pk && pk [i])) && heat [i] && !fz [i] && slot [i] < 0 &&
 				    (best < 0 || heat [i] > heat [best] || (heat [i] == heat [best] && gw [i] > gw [best])))
 					best = i;
 			slot [best] = k;
@@ -1972,7 +2026,7 @@ wj_b4_partition (int *out_ngroups, int *out_ndesc, int *out_nedges, int *out_nes
 	}
 	*out_ngroups = ngroups; *out_ndesc = ndesc; *out_nedges = (int) edges->len; *out_nest = nest;
 	*out_total = total; *out_inside = inside;
-	g_free (par); g_free (sz); g_free (by); g_free (gw); g_free (slot); g_free (mx); g_free (fz);
+	g_free (par); g_free (sz); g_free (by); g_free (gw); g_free (slot); g_free (mx); g_free (fz); g_free (pk);
 	g_array_free (edges, TRUE);
 	return groups;
 }

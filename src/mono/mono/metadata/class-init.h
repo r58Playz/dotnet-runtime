@@ -80,6 +80,14 @@ gint32
 mono_class_cha_late_flips (void);
 int
 mono_class_cha_shared (gint32 *rotations);
+int
+mono_class_cha_rta_on (void);
+void
+mono_class_cha_rta_note (MonoClass *klass);
+int
+mono_class_cha_rta_state (MonoMethod *m, MonoClass **by);
+void
+mono_class_cha_rta_census (gint32 *classes, gint32 *marks, gint32 *skipped, gint32 *set, gint32 *set_rta, gint32 *set_guarded, gint32 *set_guarded_clear);
 
 int
 mono_class_cha_dense (void);

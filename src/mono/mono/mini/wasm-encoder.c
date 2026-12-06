@@ -890,7 +890,19 @@ emit_import_section (WasmBuf *out, gboolean import_table, gboolean import_eh_tag
 #else
 	wasm_u8 (&sec, 0x03);
 #endif
-	wasm_uleb (&sec, 256);
+	{
+		/* the minimum: MONO_WASM_JIT_MEM_MIN (mini-wasm.c) */
+		guint32 min_pages = 256;
+#ifdef HOST_BROWSER
+		extern int mono_wasm_jit_mem_min;
+		if (mono_wasm_jit_mem_min) {
+			guint32 cur = (guint32) __builtin_wasm_memory_size (0);
+			if (cur > min_pages && cur <= 65535)
+				min_pages = cur;
+		}
+#endif
+		wasm_uleb (&sec, min_pages);
+	}
 	wasm_uleb (&sec, 65535);   /* must be >= the runtime heap's max (65535 pages); 32768 fails to match */
 
 	if (import_table) {

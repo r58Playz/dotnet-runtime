@@ -108,7 +108,8 @@ gpointer mono_wasm_jit_prof_ancestor (MonoCompile *cfg, MonoMethod *base);   /* 
  * for a frame whose IL never writes an argument, so a load of the argument anywhere in the frame reads the value the
  * frame was entered with. Nothing here trusts MonoInst.klass: a stack merge types its temporary from the first branch. */
 extern int mono_wasm_jit_recv_class;
-extern int mono_wasm_jit_cha_novt, mono_wasm_jit_cha_trust, mono_wasm_jit_cha_miss_mid;
+extern int mono_wasm_jit_cha_novt, mono_wasm_jit_cha_trust, mono_wasm_jit_cha_miss_mid, mono_wasm_jit_cha_fb_nogc, mono_wasm_jit_cha_depchk;
+extern int mono_wasm_jit_cha_census;   /* MONO_WASM_JIT_CHA_CENSUS (an instrument, mini-wasm.c) */
 extern gint32 *mono_class_cha_word (MonoMethod *m);   /* class-init.h: a method's own CHA word */
 extern int mono_wasm_jit_idhash;   /* MONO_WASM_JIT_IDHASH (knob comment in mini-wasm.c) */
 extern gboolean mono_wasm_jit_recv_compatible (MonoClass *k, MonoMethod *target);
@@ -197,6 +198,68 @@ wj_recv_static_target (MonoClass *k, MonoMethod *base, int *out_slot)
 		return NULL;
 	*out_slot = slot;
 	return m;
+}
+
+/* MONO_WASM_JIT_CHA_CENSUS & 2 (fields' comment in mini.h): a vreg's fact, and setting one (the array grows on demand) */
+static inline int
+wj_vfact_get (MonoCompile *cfg, int vreg)
+{
+	return (cfg->wasm_vfact && vreg >= 0 && vreg < cfg->wasm_vfact_n) ? cfg->wasm_vfact [vreg] : 0;
+}
+
+static void
+wj_vfact_set (MonoCompile *cfg, int vreg, int f)
+{
+	if (vreg < 0)
+		return;
+	if (vreg >= cfg->wasm_vfact_n) {
+		int n = MAX (vreg + 1, MAX (256, cfg->wasm_vfact_n * 2));
+		guint8 *a = (guint8 *) mono_mempool_alloc0 (cfg->mempool, n);
+		if (cfg->wasm_vfact)
+			memcpy (a, cfg->wasm_vfact, cfg->wasm_vfact_n);
+		cfg->wasm_vfact = a;
+		cfg->wasm_vfact_n = n;
+	}
+	cfg->wasm_vfact [vreg] = (guint8) f;
+}
+
+/* ... the root frame: every argument is the value the activation was entered with, if the IL writes none */
+static void
+wj_stable_root_args (MonoCompile *cfg, MonoMethod *method, MonoMethodSignature *sig, MonoMethodHeader *header)
+{
+	int n;
+	cfg->wasm_arg_stable = NULL;
+	cfg->wasm_arg_stable_n = 0;
+	cfg->wasm_vfact = NULL;
+	cfg->wasm_vfact_n = 0;
+	if (!(mono_wasm_jit_cha_census & 2) || !COMPILE_WASM (cfg) || !sig || method->wrapper_type != MONO_WRAPPER_NONE || !header ||
+	    wj_il_writes_args (header->code, header->code_size))
+		return;
+	n = (int) sig->param_count + (sig->hasthis ? 1 : 0);
+	if (n <= 0)
+		return;
+	cfg->wasm_arg_stable = (guint8 *) mono_mempool_alloc (cfg->mempool, n);
+	memset (cfg->wasm_arg_stable, 1, n);
+	cfg->wasm_arg_stable_n = n;
+}
+
+/* ... an inlinee's frame: argument i has the fact of the caller's value sp [i], if the inlinee's IL writes no argument */
+static guint8 *
+wj_stable_inline_args (MonoCompile *cfg, MonoMethodSignature *fsig, MonoInst **sp, MonoMethodHeader *cheader, int *out_n)
+{
+	int n = fsig ? (int) fsig->param_count + (fsig->hasthis ? 1 : 0) : 0, found = 0;
+	guint8 *res;
+	*out_n = 0;
+	if (!cfg->wasm_vfact || n <= 0 || !sp || !cheader || wj_il_writes_args (cheader->code, cheader->code_size))
+		return NULL;
+	res = (guint8 *) mono_mempool_alloc0 (cfg->mempool, n);
+	for (int i = 0; i < n; ++i)
+		if (sp [i] && (res [i] = (guint8) wj_vfact_get (cfg, sp [i]->dreg)))
+			found++;
+	if (!found)
+		return NULL;
+	*out_n = n;
+	return res;
 }
 
 /* The root frame (tier 2): `this` of an instance method of a plain class is an instance of that class. */
@@ -6857,6 +6920,8 @@ inline_method (MonoCompile *cfg, MonoMethod *cmethod, MonoMethodSignature *fsig,
 #ifdef HOST_BROWSER
 	MonoClass **prev_arg_class, **inl_arg_class;   /* MONO_WASM_JIT_RECV_CLASS */
 	int prev_arg_class_n, inl_arg_class_n = 0;
+	guint8 *prev_arg_stable;   /* MONO_WASM_JIT_CHA_CENSUS & 2 */
+	int prev_arg_stable_n;
 #endif
 	double prev_s2_ctx, prev_eh_ctx;
 	gboolean s2_hot;
@@ -7024,11 +7089,17 @@ inline_method (MonoCompile *cfg, MonoMethod *cmethod, MonoMethodSignature *fsig,
 	inl_arg_class = wj_recv_inline_args (cfg, cmethod, fsig, sp, cheader, &inl_arg_class_n);
 	cfg->wasm_arg_class = inl_arg_class;
 	cfg->wasm_arg_class_n = inl_arg_class_n;
+	/* MONO_WASM_JIT_CHA_CENSUS & 2: the same for the arguments' facts */
+	prev_arg_stable = cfg->wasm_arg_stable;
+	prev_arg_stable_n = cfg->wasm_arg_stable_n;
+	cfg->wasm_arg_stable = wj_stable_inline_args (cfg, fsig, sp, cheader, &cfg->wasm_arg_stable_n);
 #endif
 	costs = mono_method_to_ir (cfg, cmethod, sbblock, ebblock, rvar, sp, real_offset, virtual_);
 #ifdef HOST_BROWSER
 	cfg->wasm_arg_class = prev_arg_class;
 	cfg->wasm_arg_class_n = prev_arg_class_n;
+	cfg->wasm_arg_stable = prev_arg_stable;
+	cfg->wasm_arg_stable_n = prev_arg_stable_n;
 #endif
 	cfg->wasm_eh_want = FALSE;
 	eh_self = cfg->wasm_eh_inline && cfg->wasm_eh_base > 0 ? cfg->wasm_eh_cur : 0;   /* before the restore below */
@@ -8886,8 +8957,10 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 
 	cfg->dont_inline = g_list_prepend (cfg->dont_inline, method);
 #ifdef HOST_BROWSER
-	if (cfg->method == method)
+	if (cfg->method == method) {
 		wj_recv_root_args (cfg, method, sig, header);   /* MONO_WASM_JIT_RECV_CLASS; an inlinee's come from inline_method */
+		wj_stable_root_args (cfg, method, sig, header);   /* MONO_WASM_JIT_CHA_CENSUS & 2; likewise */
+	}
 #endif
 	if (cfg->method == method) {
 		/* ENTRY BLOCK */
@@ -9634,6 +9707,10 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 				EMIT_NEW_ARGLOADA (cfg, ins, n);
 			} else {
 				EMIT_NEW_ARGLOAD (cfg, ins, n);
+#ifdef HOST_BROWSER
+				if (G_UNLIKELY (cfg->wasm_arg_stable != NULL) && n < cfg->wasm_arg_stable_n && cfg->wasm_arg_stable [n])
+					wj_vfact_set (cfg, ins->dreg, cfg->wasm_arg_stable [n]);   /* MONO_WASM_JIT_CHA_CENSUS & 2 */
+#endif
 			}
 			*sp++ = ins;
 			/*if (!m_method_is_icall (method)) */{
@@ -10631,7 +10708,10 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						gi_pred = TRUE; gi_target = cmethod; gi_vt = NULL; gi_mid_slot = -1;
 						wj_gi_count (WJC_S3_GI_PRED);
 					} else if (gi_cand) {
+						extern void mono_wasm_jit_cha_rta_site (MonoMethod *m, int kind);
 						wj_gi_count (WJC_S3_GI_OVERRIDDEN);
+						if (cfg->wasm_jit_tier >= 2)
+							mono_wasm_jit_cha_rta_site (cmethod, 0);   /* MONO_WASM_JIT_CHA_RTA, a census */
 					}
 				  } else if (gi_pred && wj_gi_static && gi_target == cmethod && (mono_wasm_jit_s3 & 1) && s3_tier_ok) {
 					/* R329's static prediction names the base behind the method-identity guard (vtable -> klass ->
@@ -10652,7 +10732,10 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 					gboolean st_cand = FALSE;
 					gint32 *st_word = mono_wasm_jit_cha_final_word (gi_st, &st_cand);
 					if (!st_word) {
+						extern void mono_wasm_jit_cha_rta_site (MonoMethod *m, int kind);
 						wj_gi_count (WJC_RECV_OVERRIDDEN);
+						if (st_cand)
+							mono_wasm_jit_cha_rta_site (gi_st, 2);   /* MONO_WASM_JIT_CHA_RTA, a census (RECV_CLASS sites are tier 2) */
 					} else if (gi_pred && gi_vt && gi_target == gi_st) {
 						if (gi_mid_slot < 0) {
 							gi_mid_slot = gi_st_slot;
@@ -10686,6 +10769,9 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						gi_cha = pc_word; gi_vt = NULL; gi_mid_slot = -1; gi_widened = FALSE;
 						gi_profcha_slot = mono_wasm_jit_mid_slot (cmethod);
 						wj_gi_count (WJC_S3_GI_PROF);
+					} else if (pc_cand && cfg->wasm_jit_tier >= 2) {
+						extern void mono_wasm_jit_cha_rta_site (MonoMethod *m, int kind);
+						mono_wasm_jit_cha_rta_site (cmethod, 1);   /* MONO_WASM_JIT_CHA_RTA, a census */
 					}
 				  } }
 				/* MONO_WASM_JIT_IDHASH (knob comment in mini-wasm.c): a site nothing above predicted that calls
@@ -10888,18 +10974,20 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						/* plan2x S3: CHA GUARD -- one load of the base's word; the vtable load above stays as the
 						 * null check. */
 						int gi_areg = alloc_preg (cfg), gi_wreg = alloc_ireg (cfg);
+						/* MONO_WASM_JIT_CHA_TRUST (an instrument, mini-wasm.c): 3 is 1 in a body without EH clauses and 0 in one with */
+						int gi_trust = mono_wasm_jit_cha_trust == 3 ? (cfg->header->num_clauses ? 0 : 1) : mono_wasm_jit_cha_trust;
 						/* MONO_WASM_JIT_CHA_MISS_MID & 1 (mini-wasm.c): a set word sends the receiver to the method-identity
 						 * check below, not straight to the callvirt. Every CHA target here is a class-virtual base's slot
 						 * occupant (S3 & 1 and & 16: the base itself; RECV_CLASS & 1: the known class's method, in the
 						 * base's slot), so klass->vtable [base slot] == gi_target is exactly "this receiver dispatches to
 						 * the inlined body". */
-						int gi_cm_slot = ((mono_wasm_jit_cha_miss_mid & 1) && mono_wasm_jit_cha_trust == 0) ? mono_wasm_jit_mid_slot (cmethod) : -1;
+						int gi_cm_slot = ((mono_wasm_jit_cha_miss_mid & 1) && gi_trust == 0) ? mono_wasm_jit_mid_slot (cmethod) : -1;
 						/* CHA_MISS_MID & 2: first the guarded method's OWN word (gi_cha is its shard's under CHA_SHARED): 0
 						 * means no loaded class overrides it, so a set shard word was another method's flip and the body is
 						 * right for every receiver -- one constant-address load instead of the receiver's header chain. The
 						 * guard was taken for gi_st under RECV_CLASS (the one place gi_recv and gi_cha are both set), else
 						 * for cmethod. With per-method words the guard already read that word. */
-						gint32 *gi_cm_own = ((mono_wasm_jit_cha_miss_mid & 2) && mono_wasm_jit_cha_trust == 0)
+						gint32 *gi_cm_own = ((mono_wasm_jit_cha_miss_mid & 2) && gi_trust == 0)
 							? mono_class_cha_word (gi_recv ? gi_st : cmethod) : NULL;
 						MonoBasicBlock *gi_cm_bb = NULL, *gi_cm_hot = NULL;
 						if (gi_cm_own == gi_cha)
@@ -10909,15 +10997,18 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 							NEW_BBLOCK (cfg, gi_cm_hot);
 							gi_cm_miss_bb = gi_cm_bb;
 						}
-						if (mono_wasm_jit_cha_trust != 1) {   /* MONO_WASM_JIT_CHA_TRUST: an instrument (mini-wasm.c) */
+						if (gi_trust != 1) {   /* MONO_WASM_JIT_CHA_TRUST: an instrument (mini-wasm.c) */
 						MonoBasicBlock *gi_cha_miss = gi_cm_bb ? gi_cm_bb : gi_fallback_bb;
-						if (mono_wasm_jit_cha_trust == 2) {
-							/* 2: the guard stays, its miss traps -- the fallback callvirt leaves the method */
+						if (gi_trust == 2) {
+							/* 2: the guard stays and a miss falls into the inlined body (OP_NOT_REACHED emits nothing in the wasm
+							 * emitter); the fallback callvirt leaves the method */
 							MonoBasicBlock *gi_cont;
 							NEW_BBLOCK (cfg, gi_cha_miss);
 							NEW_BBLOCK (cfg, gi_cont);
 							MONO_EMIT_NEW_PCONST (cfg, gi_areg, gi_cha);
 							MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADI4_MEMBASE, gi_wreg, gi_areg, 0);
+							if (G_UNLIKELY (mono_wasm_jit_cha_census))
+								cfg->wasm_cha_guards = g_slist_prepend_mempool (cfg->mempool, cfg->wasm_cha_guards, cfg->cbb->last_ins);
 							MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ICOMPARE_IMM, -1, gi_wreg, 0);
 							MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_IBNE_UN, gi_cha_miss);
 							MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_BR, gi_cont);
@@ -10928,9 +11019,30 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						} else {
 						MONO_EMIT_NEW_PCONST (cfg, gi_areg, gi_cha);
 						MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADI4_MEMBASE, gi_wreg, gi_areg, 0);
+						if (G_UNLIKELY (mono_wasm_jit_cha_census))
+							cfg->wasm_cha_guards = g_slist_prepend_mempool (cfg->mempool, cfg->wasm_cha_guards, cfg->cbb->last_ins);
+						if (G_UNLIKELY (mono_wasm_jit_cha_census & 2)) {
+							/* the receiver's fact; the own word is the one an entry check would read (CHA_MISS_MID & 2's choice) */
+							gpointer *rt = (gpointer *) mono_mempool_alloc (cfg->mempool, 3 * sizeof (gpointer));
+							rt [0] = cfg->cbb->last_ins;
+							rt [1] = mono_class_cha_word (gi_recv ? gi_st : cmethod);
+							rt [2] = GINT_TO_POINTER (wj_vfact_get (cfg, gi_this->dreg));
+							cfg->wasm_cha_recv = g_slist_prepend_mempool (cfg->mempool, cfg->wasm_cha_recv, rt);
+						}
 						MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ICOMPARE_IMM, -1, gi_wreg, 0);
 						MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_IBNE_UN, gi_cha_miss);
 						}
+						} else {
+							cfg->wasm_cha_elided++;   /* CHA_TRUST=1 dropped this guard (MONO_WASM_JIT_CHA_DEPCHK's body test) */
+							if (mono_wasm_jit_cha_depchk & 4) {
+								/* ... & 4: mark the site for the emitter's check placement (wj_dep_plan); emits nothing */
+								extern const char mono_wasm_jit_cha_elide_tag [];
+								MonoInst *mk;
+								MONO_INST_NEW (cfg, mk, OP_DUMMY_USE);
+								mk->sreg1 = gi_this->dreg;
+								mk->inst_p1 = (gpointer) mono_wasm_jit_cha_elide_tag;
+								MONO_ADD_INS (cfg->cbb, mk);
+							}
 						}
 						if (gi_cm_bb) {
 							/* the word read 0: straight to the body; set: gi_cm_bb -- the method's own word (& 2), then the slot
@@ -11083,6 +11195,8 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						/* plan v3 L8: the fallback is what the guard misses. Marked only here, where the inline landed: a
 						 * late refusal above makes the fallback the only path. */
 						gi_fallback_bb->wasm_cold = 1;
+						if (gi_cha)
+							gi_fallback_bb->wasm_cha_fb = 1;   /* MONO_WASM_JIT_CHA_FB_SLIM (mini-wasm.c) */
 						/* CHA_MISS_MID: the guard's miss now lands in this block, so it carries the hint the fallback did.
 						 * Without it every CHA guard loses its unlikely-branch hint: mctick +5.1% cycles on the N100's core
 						 * (g22), level with it (g23) */
@@ -11754,6 +11868,19 @@ call_end:
 				if (gi_ret_var && ins) {
 					MonoInst *gi_store;
 					EMIT_NEW_TEMPSTORE (cfg, gi_store, gi_ret_var->inst_c0, ins);
+				}
+				if (G_UNLIKELY (mono_wasm_jit_cha_fb_nogc) && gi_fallback_bb && gi_fallback_bb->wasm_cha_fb) {
+					/* MONO_WASM_JIT_CHA_FB_NOGC (AN INSTRUMENT, mini-wasm.c): mark the fallback arm's calls, the blocks from
+					 * gi_fallback_bb to here in emission order */
+					extern gint32 mono_wasm_jit_cha_fb_nogc_calls;
+					MonoBasicBlock *fbb;
+					MonoInst *fins;
+					for (fbb = gi_fallback_bb; fbb; fbb = fbb == cfg->cbb ? NULL : fbb->next_bb)
+						MONO_BB_FOR_EACH_INS (fbb, fins)
+							if (MONO_IS_CALL (fins)) {
+								((MonoCallInst *) fins)->wasm_cha_fb_call = 1;
+								mono_atomic_inc_i32 (&mono_wasm_jit_cha_fb_nogc_calls);
+							}
 				}
 				MONO_START_BB (cfg, gi_end_bb);
 				if (gi_ret_var)
@@ -13571,6 +13698,13 @@ calli_end:
 
 					if (sp [0]->opcode != OP_LDADDR)
 						load->flags |= MONO_INST_FAULT;
+#ifdef HOST_BROWSER
+					if (G_UNLIKELY (cfg->wasm_vfact != NULL) && mini_type_is_reference (field->type)) {
+						int bf = wj_vfact_get (cfg, sp [0]->dreg);   /* MONO_WASM_JIT_CHA_CENSUS & 2: a field of a known value */
+						if (bf)
+							wj_vfact_set (cfg, load->dreg, bf == 1 ? 2 : 3);
+					}
+#endif
 					*sp++ = load;
 				}
 			}

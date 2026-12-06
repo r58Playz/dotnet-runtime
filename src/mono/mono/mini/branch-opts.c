@@ -218,6 +218,8 @@ mono_replace_ins (MonoCompile *cfg, MonoBasicBlock *bb, MonoInst *ins, MonoInst 
 		for (tmp = first_bb; tmp; tmp = tmp->next_bb) {
 			tmp->region = bb->region;
 			tmp->real_offset = bb->real_offset;
+			tmp->wasm_cha_fb = bb->wasm_cha_fb;   /* wasm JIT MONO_WASM_JIT_CHA_FB_SLIM: a split CHA fallback stays one */
+			tmp->wasm_cold_tail = bb->wasm_cold || bb->wasm_cold_tail || bb->out_of_line;   /* wasm JIT MONO_WASM_JIT_PIN_COLD & 8 */
 		}
 
 		/* Split the original bb */

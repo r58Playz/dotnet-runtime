@@ -1007,6 +1007,8 @@ typedef struct _MonoChaRec {
 	struct _MonoChaRec *volatile next;
 	volatile gint32 *wordp;   /* &word, or a slot of the dense word arena (MONO_WASM_JIT_CHA_DENSE) */
 	volatile gint32 guarded;  /* a JIT guard took this word (mono_class_cha_word_for_guard): its flip is a late invalidation */
+	volatile gint32 rta;      /* MONO_WASM_JIT_CHA_RTA (a census): a class with a runtime vtable dispatches this slot elsewhere */
+	MonoClass *by;            /* the first class whose vtable setup set the word */
 } MonoChaRec;
 
 #define CHA_BUCKETS 16384
@@ -1292,6 +1294,8 @@ cha_note_overrides (MonoClass *klass, MonoMethod **vtable)
 			return;
 		}
 		if (!*r->wordp) {
+			if (!r->by)
+				r->by = klass;
 			mono_atomic_store_i32 ((gint32 *) r->wordp, 1);
 			mono_atomic_inc_i32 (&cha_nmarked);
 			/* Findings M93: a word a compiled guard already reads, flipped -- every site guarded on it takes its fallback
@@ -1317,6 +1321,102 @@ cha_note_overrides (MonoClass *klass, MonoMethod **vtable)
 			}
 		}
 	}
+}
+
+/* MONO_WASM_JIT_CHA_RTA: AN INSTRUMENT (a census), read once; 0 = off. A CHA word is set when a class whose vtable OVERRIDES
+ * the method is set up, but a receiver needs a runtime vtable (an instance cannot exist without one), and IKVM sets up vtables
+ * for classes nothing instantiates. TeaVM's devirtualisation counts only instantiated classes (RTA). The census marks a
+ * record `rta` when a non-abstract class gets its runtime vtable (mono_class_create_runtime_vtable, before publication) and
+ * dispatches the record's slot elsewhere than an ancestor that holds the record's method: a word that is set and not `rta`
+ * would still be clear if words were set at runtime-vtable creation instead (findings 2026-12-05). The JIT counts its
+ * tier-2 sites that would gain a CHA guard that way (mini-wasm-ir.inc mono_wasm_jit_cha_rta_site). */
+static int cha_rta_on = -1;
+static gint32 cha_rta_classes, cha_rta_marks, cha_rta_skipped;
+
+int
+mono_class_cha_rta_on (void)
+{
+	if (G_UNLIKELY (cha_rta_on < 0)) {
+		char *v = g_getenv ("MONO_WASM_JIT_CHA_RTA");
+		cha_rta_on = v ? atoi (v) : 0;
+		g_free (v);
+	}
+	return cha_rta_on;
+}
+
+static MonoChaRec *
+cha_find (MonoMethod *m)
+{
+	MonoChaRec *r;
+	for (r = cha_tab [cha_hash (m)]; r; r = r->next)
+		if (r->m == m)
+			return r;
+	return NULL;
+}
+
+void
+mono_class_cha_rta_note (MonoClass *klass)
+{
+	MonoClass *a;
+	if (G_LIKELY (!mono_class_cha_rta_on ()) || !mono_class_cha_enabled () || !klass->vtable)
+		return;
+	if (mono_class_is_interface (klass) || (mono_class_get_flags (klass) & TYPE_ATTRIBUTE_ABSTRACT)) {
+		mono_atomic_inc_i32 (&cha_rta_skipped);
+		return;
+	}
+	mono_atomic_inc_i32 (&cha_rta_classes);
+	for (a = klass->parent; a; a = a->parent) {
+		int i, n;
+		if (!a->vtable)
+			continue;
+		n = MIN (a->vtable_size, klass->vtable_size);
+		for (i = 0; i < n; ++i) {
+			MonoMethod *am = a->vtable [i];
+			MonoChaRec *r;
+			if (!am || klass->vtable [i] == am)
+				continue;
+			r = cha_find (am);
+			if (r && !r->rta) {
+				r->rta = 1;
+				mono_atomic_inc_i32 (&cha_rta_marks);
+			}
+		}
+	}
+}
+
+/* m's record: -1 no record or its word clear, 1 set and `rta` (overridden by an instantiable class too), 0 set by vtable
+ * setups only (RTA would keep it clear); *by the first class that set it. */
+int
+mono_class_cha_rta_state (MonoMethod *m, MonoClass **by)
+{
+	MonoChaRec *r = m ? cha_find (m) : NULL;
+	*by = r ? r->by : NULL;
+	if (!r || !*r->wordp)
+		return -1;
+	return r->rta ? 1 : 0;
+}
+
+/* over every record: set words, set and `rta`, set and guarded (a JIT site asked for it), set, guarded and not `rta` */
+void
+mono_class_cha_rta_census (gint32 *classes, gint32 *marks, gint32 *skipped, gint32 *set, gint32 *set_rta, gint32 *set_guarded, gint32 *set_guarded_clear)
+{
+	int b;
+	MonoChaRec *r;
+	*classes = cha_rta_classes; *marks = cha_rta_marks; *skipped = cha_rta_skipped;
+	*set = *set_rta = *set_guarded = *set_guarded_clear = 0;
+	for (b = 0; b < CHA_BUCKETS; ++b)
+		for (r = cha_tab [b]; r; r = r->next) {
+			if (!*r->wordp)
+				continue;
+			++*set;
+			if (r->rta)
+				++*set_rta;
+			if (r->guarded) {
+				++*set_guarded;
+				if (!r->rta)
+					++*set_guarded_clear;
+			}
+		}
 }
 
 gboolean

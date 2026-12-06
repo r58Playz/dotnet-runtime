@@ -1632,6 +1632,14 @@ enum {
 	WJC_VOL_SCAN_PLAIN,          /* MONO_WASM_JIT_VOLATILE_LOAD=3: stores the store-reach scan passed (not flagged volatile) */
 	WJC_VSITE_W0FIRST_SITES,     /* MONO_WASM_JIT_VSITE_W0FIRST: compact sites emitted with the empty-way-0 branch to the stub */
 	WJC_PIC_W0_FILL,             /* wj_vcall_pic_publish filled an EMPTY way 0: a site's first publish on a pthread */
+	WJC_SLOT_SHARE_METHODS,      /* MONO_WASM_JIT_SLOT_SHARE: compiles whose pin slots were renumbered (compile time) */
+	WJC_SLOT_SHARE_SAVED,        /* ... pin slots removed by sharing */
+	WJC_SLOT_SHARE_BIG,          /* ... compiles left alone for having more than WJ_SLOT_SHARE_MAX candidates */
+	WJC_S4_COMP_PENDING,         /* MONO_WASM_JIT_S4 & 128: entries a join kept from its hot predecessors, owed a reload on its cold ones */
+	WJC_S4_COMP_MAT,             /* ... of those, materialized by a hit: the moves and the cold reloads inserted (the action) */
+	WJC_S4_COMP_HITS,            /* ... loads rewritten from a compensated entry (also counted in WJC_S4_REWRITTEN) */
+	WJC_CMP_SINK_BR,             /* MONO_WASM_JIT_CMP_SINK & 1: cold conditional branches emitted with the loaded value's sink */
+	WJC_CMP_SINK_EXC,            /* ... & 2: throw branches (bounds checks, ...) emitted with it */
 	WJC_MAX
 };
 

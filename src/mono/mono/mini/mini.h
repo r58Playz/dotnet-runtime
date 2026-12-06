@@ -554,6 +554,10 @@ struct MonoBasicBlock {
 	 * no IR pass; the emitter hints branches into it unlikely under MONO_WASM_JIT_GI_COLD and probes its calls under
 	 * MONO_WASM_JIT_PROF_V2 & 4. */
 	guint wasm_cold : 1;
+	/* MONO_WASM_JIT_CHA_FB_SLIM: wasm_cold, and the fallback of a CHA-guarded inline (method-to-ir.c) */
+	guint wasm_cha_fb : 1;
+	/* a block mono_replace_ins split off a wasm_cold or out_of_line block (or off such a tail): MONO_WASM_JIT_PIN_COLD & 8 */
+	guint wasm_cold_tail : 1;
 	/* MONO_WASM_JIT_EH_INLINE (plan zany-beacon E1): the block's EH position -- root IL offset, or an EH-inlined
 	 * instance's base + its own IL offset (method-to-ir.c, WjEhInst). Stamped by NEW_BBLOCK and per IL instruction
 	 * like real_offset; -1 for blocks created after import. Read only by a compile that EH-inlined something. */
@@ -871,6 +875,8 @@ struct MonoCallInst {
 	/* wasm JIT (MONO_WASM_JIT_NATIVE_CALLI): a calli to a NATIVE function pointer that method-to-ir routed around the
 	 * managed-to-native wrapper; the emitter brackets the call_indirect with the GC-safe transition itself. */
 	guint wasm_native_calli : 1;
+	/* wasm JIT (MONO_WASM_JIT_CHA_FB_NOGC, an instrument): a call in a CHA-guarded inline's fallback arm. */
+	guint wasm_cha_fb_call : 1;
 };
 
 struct MonoCallArgParm {
@@ -1494,6 +1500,17 @@ typedef struct {
 	guint8           wasm_jit_t1_down;       /* R451: mono_wasm_force_compile's ordinary-policy downgrade recompile */
 	gpointer         wasm_origin_inl;        /* MONO_WASM_JIT_ORIGIN: accepted inlinees' IL ranges (WjOriginInl list) */
 	gpointer         wasm_sw_inl;            /* R516: accepted inlinees, always (WjSwInlRec list, mempool): the stack walk's inline frames */
+	GSList          *wasm_cha_guards;        /* MONO_WASM_JIT_CHA_CENSUS: each CHA guard's word load (mempool list) */
+	/* MONO_WASM_JIT_CHA_CENSUS & 2 (an instrument): per argument of the frame being IR'd (wasm_arg_class's frames: one whose IL
+	 * writes no argument), what its value is to the ROOT activation -- 1 a root argument as entered, 2 a field read of a 1, 3 a
+	 * field read of a 2 or 3, 0 unknown -- and the same per vreg for the argument and field loads that read one; each CHA
+	 * guard as a mempool triple {word load, the guarded method's own word, GINT_TO_POINTER (receiver's fact)}. */
+	guint8          *wasm_arg_stable;
+	int              wasm_arg_stable_n;
+	guint8          *wasm_vfact;
+	int              wasm_vfact_n;
+	GSList          *wasm_cha_recv;
+	int              wasm_cha_elided;        /* MONO_WASM_JIT_CHA_TRUST=1: the guards this compile dropped (CHA_DEPCHK's body test) */
 	/* MONO_WASM_JIT_EH_INLINE (plan zany-beacon E1): importing inlinees' exception clauses. All of it is inert unless
 	 * wasm_eh_inline is set for the compile (mini.c), and an instance exists only if wasm_eh_ninst > 0. */
 	guint8           wasm_eh_inline;         /* the policy: this compile may import inlinee clauses */

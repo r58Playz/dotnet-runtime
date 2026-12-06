@@ -2695,6 +2695,8 @@ mono_class_create_runtime_vtable (MonoClass *klass, MonoError *error)
 		mono_wasm_class_record_fill (vt);
 	}
 #endif
+	/* MONO_WASM_JIT_CHA_RTA (a census, class-setup-vtable.c): the slots this instantiable class dispatches elsewhere */
+	mono_class_cha_rta_note (klass);
 	/*
 	 * Store the vtable in klass_vtable.
 	 * klass->runtime_vtable is accessed without locking, so this do this last after the vtable has been constructed.
