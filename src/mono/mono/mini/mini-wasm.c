@@ -964,6 +964,19 @@ gint64 mono_wasm_jit_cha_recv_entry [4];    /* & 2: entries of bodies with [0] a
  * rescued 747 M receivers in one mcgen run with mode 1, wrong=0 (e40). Per-method words (CHA_SHARED=0) and wider shard
  * arrays rescue more mcgen but cost mctick 6-12% of its L1D load misses on Gracemont (findings g23, g24). */
 int mono_wasm_jit_cha_miss_mid = 3;
+/* MONO_WASM_JIT_CHA_DEOPT (findings "Design: sound guard-free CHA, C' first"): a tier-2 body without EH clauses, on an eager frame,
+ * whose CHA guards have a CHA_MISS_MID block and a word still 0 at compile time is emitted twice in one wasm function: U, the
+ * structured body, in which each such miss block is a stub (set $blk to it, leave U), so V8 sees each guard with no miss path
+ * or join; and G after it, the same IR in dispatch form, guards and fallbacks as today, entered at the stub's block with U's
+ * locals and frame. 1 = on, and a body's first deopt queues its method for re-emission (mono_wasm_jit_cha_deopt_reemit,
+ * interp.c), whose compile sees the flipped word set and keeps that guard's miss path; 2 = on without the re-emission (an
+ * instrument: G keeps running); 3 = the positive control, as 2 with U reading every such guard word as set, so every activation
+ * that reaches one finishes in G. 0 = off. */
+int mono_wasm_jit_cha_deopt = 0;
+/* bodies split into U and G, deopt stubs, bodies refused, (unused: deopts are counted per body, mono_wasm_jit_ug_recs), re-emissions
+ * queued, deopts of a method with no descriptor */
+gint64 mono_wasm_jit_cha_deopt_n [6];
+WjUgRec *volatile mono_wasm_jit_ug_recs;   /* every split body's record, newest first ([wasm-jit chadeopt] top) */
 gint32 mono_wasm_jit_cha_rescued;
 /* MONO_WASM_JIT_MEM_MIN: the memory import's declared minimum (wasm-encoder.c emit_import_section). 0 declares 256 pages;
  * 1 declares the heap's size when the module is emitted. The heap never shrinks, so every later instantiation links.
@@ -1782,6 +1795,7 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_cha_depchk, "MONO_WASM_JIT_CHA_DEPCHK", 0, 31)
 	WJ_T2_KNOB (mono_wasm_jit_cha_census, "MONO_WASM_JIT_CHA_CENSUS", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_cha_miss_mid, "MONO_WASM_JIT_CHA_MISS_MID", 0, 3)
+	WJ_T2_KNOB (mono_wasm_jit_cha_deopt, "MONO_WASM_JIT_CHA_DEOPT", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_cha_fb_slim, "MONO_WASM_JIT_CHA_FB_SLIM", 0, 2)
 	WJ_T2_KNOB (mono_wasm_jit_cha_fb_nogc, "MONO_WASM_JIT_CHA_FB_NOGC", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_idhash, "MONO_WASM_JIT_IDHASH", 0, 3)

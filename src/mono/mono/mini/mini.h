@@ -1513,6 +1513,8 @@ typedef struct {
 	int              wasm_cha_elided;        /* MONO_WASM_JIT_CHA_TRUST=1: the guards this compile dropped (CHA_DEPCHK's body test) */
 	GSList          *wasm_cha_zero;          /* MONO_WASM_JIT_CHA_TRUST=4: each CHA guard's word load, emitted as the constant 0 */
 	GSList          *wasm_cha_trap;          /* MONO_WASM_JIT_CHA_TRUST=5: each CHA guard's miss block, emitted as a trap */
+	GSList          *wasm_cha_deopt;         /* MONO_WASM_JIT_CHA_DEOPT: each CHA guard's miss block, a deopt stub in U */
+	GSList          *wasm_cha_dload;         /* ... and its word load, which U reads as set under CHA_DEOPT=3 */
 	/* MONO_WASM_JIT_EH_INLINE (plan zany-beacon E1): importing inlinees' exception clauses. All of it is inert unless
 	 * wasm_eh_inline is set for the compile (mini.c), and an instance exists only if wasm_eh_ninst > 0. */
 	guint8           wasm_eh_inline;         /* the policy: this compile may import inlinee clauses */

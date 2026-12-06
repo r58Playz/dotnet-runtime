@@ -1678,6 +1678,9 @@ void mono_wasm_jit_census_note_entry (int eslot);
  * copies inst_c0 (= inst_p0) and may not copy inst_p1; the emitter then finds the slot here (MONO_WASM_JIT_LIT_RESCUE)
  * instead of failing the compile. Mempool-allocated: it dies with the compile. */
 typedef struct _WjLitNote { gpointer obj, slot; struct _WjLitNote *next; } WjLitNote;
+/* MONO_WASM_JIT_CHA_DEOPT (mini-wasm.c): one per body split into U and G, never freed (its stubs bake &count and &flag). name is the
+ * method's, copied at the compile; flag is set by the body's first deopt under CHA_DEOPT=1 (its re-emission asked for). */
+typedef struct _WjUgRec { struct _WjUgRec *next; char *name; gint64 count; gint32 flag, nstubs, tier; } WjUgRec;
 /* MONO_WASM_JIT_SITE_COUNT: this thread's select word. 1 once the thread entered a method MONO_WASM_JIT_SITE_THREAD
  * names; the census's second counter set adds it, so it counts that thread alone. */
 #define WJ_SCRATCH_SITESEL_SLOT (WJ_SCRATCH_FINSP_SLOT + 8)

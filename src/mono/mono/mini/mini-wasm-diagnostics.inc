@@ -1370,6 +1370,30 @@ mono_wasm_jit_dump_stats (void)
 				  if (mono_wasm_jit_cha_trust == 5)
 					printf ("[wasm-jit chatrap] guard miss blocks emitted as a trap=%d guards without one=%d (cha_trust=5: an instrument, 0's IR with each guard's miss a trap, its word one never set)\n",
 						mono_wasm_jit_cha_trap_n [0], mono_wasm_jit_cha_trap_n [1]); }
+				{ extern int mono_wasm_jit_cha_deopt; extern gint64 mono_wasm_jit_cha_deopt_n [6]; extern WjUgRec *volatile mono_wasm_jit_ug_recs;
+				  WjUgRec *top [8] = { 0 }, *ur;
+				  gint64 usum = 0; int unrec = 0, uhit = 0, uasked = 0, uk;
+				  for (ur = mono_wasm_jit_ug_recs; ur; ur = ur->next) {
+					WjUgRec *c = ur;
+					unrec++;
+					usum += ur->count;
+					if (ur->count) uhit++;
+					if (ur->flag) uasked++;
+					for (uk = 0; uk < 8 && c; ++uk)   /* insertion into the top 8 by count */
+						if (!top [uk] || c->count > top [uk]->count) { WjUgRec *t = top [uk]; top [uk] = c; c = t; }
+				  }
+				  mono_wasm_jit_cha_deopt_n [3] = usum;
+				  if (mono_wasm_jit_cha_deopt) {
+					printf ("[wasm-jit chadeopt] split bodies recorded=%d that deopted=%d that asked re-emission=%d\n", unrec, uhit, uasked);
+					for (uk = 0; uk < 8 && top [uk] && top [uk]->count; ++uk)
+						printf ("[wasm-jit chadeopt] top %d: deopts=%lld stubs=%d tier=%d asked=%d %s\n", uk, (long long) top [uk]->count,
+							top [uk]->nstubs, top [uk]->tier, top [uk]->flag, top [uk]->name);
+				  }
+				  if (mono_wasm_jit_cha_deopt)
+					printf ("[wasm-jit chadeopt] bodies split into U and G=%lld deopt stubs=%lld bodies refused=%lld deopts executed=%lld re-emissions queued=%lld without a descriptor=%lld (cha_deopt=%d: 1 on, 2 without re-emission, 3 U reads each such guard word as set)\n",
+						(long long) mono_wasm_jit_cha_deopt_n [0], (long long) mono_wasm_jit_cha_deopt_n [1],
+						(long long) mono_wasm_jit_cha_deopt_n [2], (long long) mono_wasm_jit_cha_deopt_n [3],
+						(long long) mono_wasm_jit_cha_deopt_n [4], (long long) mono_wasm_jit_cha_deopt_n [5], mono_wasm_jit_cha_deopt); }
 				{ extern int mono_wasm_jit_cha_fb_slim; extern gint32 mono_wasm_jit_cha_fb_slim_sites, mono_wasm_jit_cha_fb_slim_seen;
 				  extern int mono_wasm_jit_cha_fb_nogc; extern gint32 mono_wasm_jit_cha_fb_nogc_calls;
 				  printf ("[wasm-jit chafb] sites=%d seen=%d (cha_fb_slim=%d: 1 way 0 + the stub, 2 the stub alone) nogc calls=%d (cha_fb_nogc=%d)\n",

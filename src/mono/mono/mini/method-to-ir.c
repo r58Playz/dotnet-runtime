@@ -109,6 +109,7 @@ gpointer mono_wasm_jit_prof_ancestor (MonoCompile *cfg, MonoMethod *base);   /* 
  * frame was entered with. Nothing here trusts MonoInst.klass: a stack merge types its temporary from the first branch. */
 extern int mono_wasm_jit_recv_class;
 extern int mono_wasm_jit_cha_novt, mono_wasm_jit_cha_trust, mono_wasm_jit_cha_miss_mid, mono_wasm_jit_cha_fb_nogc, mono_wasm_jit_cha_depchk;
+extern int mono_wasm_jit_cha_deopt;
 extern int mono_wasm_jit_cha_census;   /* MONO_WASM_JIT_CHA_CENSUS (an instrument, mini-wasm.c) */
 extern gint32 *mono_class_cha_word (MonoMethod *m);   /* class-init.h: a method's own CHA word */
 extern gint32 mono_wasm_jit_cha_never_word, mono_wasm_jit_cha_trap_n [2];   /* mini-wasm.c: MONO_WASM_JIT_CHA_TRUST=5 */
@@ -11030,6 +11031,7 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 							mono_atomic_inc_i32 (&mono_wasm_jit_cha_trap_n [1]);
 						MONO_EMIT_NEW_PCONST (cfg, gi_areg, gi_trap ? (gpointer) &mono_wasm_jit_cha_never_word : (gpointer) gi_cha);
 						MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADI4_MEMBASE, gi_wreg, gi_areg, 0);
+						MonoInst *gi_wload = cfg->cbb->last_ins;   /* the word load (CHA_DEOPT's positive control) */
 						if (G_UNLIKELY (mono_wasm_jit_cha_trust == 4))
 							cfg->wasm_cha_zero = g_slist_prepend_mempool (cfg->mempool, cfg->wasm_cha_zero, cfg->cbb->last_ins);
 						if (G_UNLIKELY (mono_wasm_jit_cha_census))
@@ -11046,6 +11048,15 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_IBNE_UN, gi_cha_miss);
 						if (gi_trap)
 							cfg->wasm_cha_trap = g_slist_prepend_mempool (cfg->mempool, cfg->wasm_cha_trap, gi_cm_bb);
+						/* MONO_WASM_JIT_CHA_DEOPT (mini-wasm.c): the miss block becomes U's deopt stub. The emitter decides
+						 * whether the body splits (EH, lazy frame); here only what the guard itself needs: a miss block of
+						 * its own and a word still 0 (a set one would deopt every activation). The load is recorded for the
+						 * positive control (3), which has U read it as set. */
+						if (G_UNLIKELY (mono_wasm_jit_cha_deopt) && mono_wasm_jit_cha_trust == 0 && gi_cm_bb &&
+						    !*(volatile gint32 *) gi_cha && !cfg->header->num_clauses) {
+							cfg->wasm_cha_deopt = g_slist_prepend_mempool (cfg->mempool, cfg->wasm_cha_deopt, gi_cm_bb);
+							cfg->wasm_cha_dload = g_slist_prepend_mempool (cfg->mempool, cfg->wasm_cha_dload, gi_wload);
+						}
 						}
 						} else {
 							cfg->wasm_cha_elided++;   /* CHA_TRUST=1 dropped this guard (MONO_WASM_JIT_CHA_DEPCHK's body test) */

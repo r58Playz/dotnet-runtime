@@ -2968,6 +2968,15 @@ void
 mono_wasm_emit_method (MonoCompile *cfg)
 {
 	GHashTable *wj_cha_trap = NULL;   /* MONO_WASM_JIT_CHA_TRUST=5: the guards' miss blocks, each emitted as a trap */
+	/* MONO_WASM_JIT_CHA_DEOPT (mini-wasm.c): U's deopt blocks (NULL: the body is not split); the pass (0 U, 1 G); the label U's
+	 * structure adds between itself and the throw blocks; G's blocks (those a deopt block reaches); CHA_DEOPT=3's word loads,
+	 * their IR while U reads them as set, and whether they are rewritten now */
+	GHashTable *wj_ug_deopt = NULL;
+	int wj_ug_pass G_GNUC_UNUSED = 0, wj_ug_od = 0, wj_ug_ndl = 0;
+	gboolean wj_ug_edge G_GNUC_UNUSED = FALSE, wj_ug_dl_on = FALSE;
+	guint8 *wj_ug_live G_GNUC_UNUSED = NULL;
+	WjUgRec *wj_ug_rec G_GNUC_UNUSED = NULL;   /* the split body's record: its deopt count, and under CHA_DEOPT=1 its re-emission flag */
+	MonoInst **wj_ug_dl = NULL, *wj_ug_dsave = NULL;
 #ifdef HOST_BROWSER
 	if (mono_wasm_jit_verbose >= 2) { printf ("WASM_JIT_EMIT_ENTER %s opt=0x%x\n", cfg->method ? cfg->method->name : "?", (unsigned) cfg->opt); }
 	if (G_UNLIKELY (cfg->wasm_cha_zero != NULL)) {
@@ -6720,6 +6729,111 @@ co_ranges_done:
 		mono_wasm_jit_counters [WJC_SPARSE_DISPATCH_LABELS] += N;
 		mono_wasm_jit_counters [WJC_SPARSE_DISPATCH_TARGETS] += disp_n;
 	  } }
+#ifdef HOST_BROWSER
+	/* MONO_WASM_JIT_CHA_DEOPT (mini-wasm.c): U is the body in the form chosen above, inside `block $toG`, each recorded miss
+	 * block a stub that sets $blk to its index and leaves U; G follows `end $toG`, the same IR in the dispatch form with the
+	 * full table, so the stub's $blk enters it at that block with U's locals and frame. Nothing in a block's code depends on
+	 * the pass but its labels: the vreg -> local map, the frame layout and the slot-liveness ordinals are computed above,
+	 * and each block's non-null facts come from its IR dominators, which U ran. LCSE runs in U only (lcse is dropped after
+	 * the block loop), so G inherits no cached load. Not for EH (its landing pad re-dispatches through $blk) or a lazy ref
+	 * frame (G would not know whether U materialised it). */
+	if (G_UNLIKELY (cfg->wasm_cha_deopt != NULL)) {
+		extern int mono_wasm_jit_cha_deopt, mono_wasm_jit_outline_census;
+		extern gint64 mono_wasm_jit_cha_deopt_n [6];
+		GSList *dl;
+		int nd = 0;
+		if (cfg->wasm_jit_tier >= 2 && !eh_on && !lazy_ref_frame && !mono_wasm_jit_outline_census && N > 1) {
+			wj_ug_deopt = g_hash_table_new (NULL, NULL);
+			for (dl = cfg->wasm_cha_deopt; dl; dl = dl->next) {
+				MonoBasicBlock *db = (MonoBasicBlock *) dl->data;
+				if (db->code && db->block_num >= 0 && db->block_num <= (int) cfg->max_block_num && bbidx [db->block_num] >= 0 &&
+				    !g_hash_table_lookup (wj_ug_deopt, db)) {
+					g_hash_table_insert (wj_ug_deopt, db, db);
+					nd++;
+				}
+			}
+		}
+		if (nd == 0) {
+			if (wj_ug_deopt)
+				g_hash_table_destroy (wj_ug_deopt);
+			wj_ug_deopt = NULL;
+			mono_atomic_inc_i64 (&mono_wasm_jit_cha_deopt_n [2]);
+		} else {
+			/* G's blocks: what a deopt block reaches, over-approximated (every IR successor, every branch target in the code,
+			 * and the next block in layout). The rest of G is an `unreachable` apiece. */
+			MonoBasicBlock **ub = (MonoBasicBlock **) mono_mempool_alloc0 (cfg->mempool, sizeof (gpointer) * N);
+			int *ustk = (int *) mono_mempool_alloc (cfg->mempool, sizeof (int) * N);
+			int usp = 0, uk = 0;
+			MonoBasicBlock *b;
+			wj_ug_live = (guint8 *) mono_mempool_alloc0 (cfg->mempool, N);
+			for (b = cfg->bb_entry; b && uk < N; b = b->next_bb)
+				ub [uk++] = b;
+#define WJ_UG_MARK(B) do { MonoBasicBlock *_mb = (B); int _mj; \
+		if (_mb && _mb->block_num >= 0 && _mb->block_num <= (int) cfg->max_block_num && (_mj = bbidx [_mb->block_num]) >= 0 && \
+		    _mj < N && !wj_ug_live [_mj]) { wj_ug_live [_mj] = 1; ustk [usp++] = _mj; } } while (0)
+			for (uk = 0; uk < N; ++uk)
+				if (ub [uk] && g_hash_table_lookup (wj_ug_deopt, ub [uk]) && !wj_ug_live [uk]) {
+					wj_ug_live [uk] = 1;
+					ustk [usp++] = uk;
+				}
+			while (usp > 0) {
+				int uj = ustk [--usp], uo;
+				MonoInst *ui;
+				if (!ub [uj])
+					continue;
+				if (uj + 1 < N)
+					WJ_UG_MARK (ub [uj + 1]);
+				for (uo = 0; uo < ub [uj]->out_count; ++uo)
+					WJ_UG_MARK (ub [uj]->out_bb [uo]);
+				MONO_BB_FOR_EACH_INS (ub [uj], ui) {
+					if (ui->opcode == OP_BR) {
+						WJ_UG_MARK (ui->inst_target_bb);
+					} else if (MONO_IS_COND_BRANCH_OP (ui)) {
+						WJ_UG_MARK (ui->inst_true_bb);
+						WJ_UG_MARK (ui->inst_false_bb);
+					} else if (ui->opcode == OP_SWITCH) {
+						guint us, unsw = GPOINTER_TO_UINT (ui->klass);
+						for (us = 0; us < unsw; ++us)
+							WJ_UG_MARK (ui->inst_many_bb [us]);
+					}
+				}
+			}
+#undef WJ_UG_MARK
+			/* CHA_DEOPT=3, the positive control: U reads each recorded guard word as set (whatever a pass made of the load,
+			 * its dreg is the word), so every activation that reaches such a guard finishes in G; G reads the real word */
+			if (mono_wasm_jit_cha_deopt == 3) {
+				int nl = g_slist_length (cfg->wasm_cha_dload);
+				wj_ug_dl = (MonoInst **) mono_mempool_alloc0 (cfg->mempool, sizeof (gpointer) * (nl ? nl : 1));
+				wj_ug_dsave = (MonoInst *) mono_mempool_alloc0 (cfg->mempool, sizeof (MonoInst) * (nl ? nl : 1));
+				for (dl = cfg->wasm_cha_dload; dl; dl = dl->next) {
+					MonoInst *di = (MonoInst *) dl->data;
+					if (di->opcode == OP_NOP || di->opcode == OP_ICONST || di->dreg < 0)
+						continue;
+					wj_ug_dsave [wj_ug_ndl] = *di;
+					wj_ug_dl [wj_ug_ndl++] = di;
+					di->opcode = OP_ICONST;
+					di->inst_c0 = 1;
+					di->sreg1 = di->sreg2 = -1;
+					di->type = STACK_I4;
+				}
+				wj_ug_dl_on = TRUE;
+			}
+			{ extern WjUgRec *volatile mono_wasm_jit_ug_recs;
+			  WjUgRec *old;
+			  wj_ug_rec = g_new0 (WjUgRec, 1);
+			  wj_ug_rec->name = g_strdup (mname ? mname : "?");
+			  wj_ug_rec->tier = cfg->wasm_jit_tier;
+			  do {   /* lock-free prepend: a retry means another compile's push landed */
+				old = mono_wasm_jit_ug_recs;
+				wj_ug_rec->next = old;
+			  } while (mono_atomic_cas_ptr ((gpointer volatile *) &mono_wasm_jit_ug_recs, wj_ug_rec, old) != old); }
+			wasm_op (&body, WASM_OP_BLOCK); wasm_u8 (&body, 0x40);   /* $toG */
+			wj_ug_od = 1;
+			mono_atomic_inc_i64 (&mono_wasm_jit_cha_deopt_n [0]);
+		}
+	}
+wj_ug_again:
+#endif
 	if (!skip_dispatch) {
 		wasm_op (&body, WASM_OP_LOOP); wasm_u8 (&body, 0x40);
 		for (i = 0; i < N; ++i) { wasm_op (&body, WASM_OP_BLOCK); wasm_u8 (&body, 0x40); }
@@ -6856,7 +6970,7 @@ co_ranges_done:
 		WJ_OC_THROWBR (); \
 		WJ_HINT (0); \
 		wasm_op (&body, WASM_OP_BR_IF); \
-		wasm_uleb (&body, (guint32) (_od + wj_throw_slot [(EXC_ID)] + (EXTRA))); \
+		wasm_uleb (&body, (guint32) (_od + wj_ug_od + wj_throw_slot [(EXC_ID)] + (EXTRA))); \
 	} while (0)
 #ifdef HOST_BROWSER
 #define WJ_OC_THROWBR() do { if (G_UNLIKELY (wj_oc != NULL)) wj_oc->throwbr [i] = 1; } while (0)
@@ -7131,6 +7245,10 @@ co_ranges_done:
 		wj_vol_atomic = NULL;
 #ifdef HOST_BROWSER
 		wj_dep_after_call = 0;   /* MONO_WASM_JIT_CHA_DEPCHK: a call that ends a block gets no check (its successor may be laid out anywhere) */
+		if (G_UNLIKELY (wj_ug_pass == 1) && !wj_ug_live [i]) {
+			wasm_op (&body, WASM_OP_UNREACHABLE);   /* MONO_WASM_JIT_CHA_DEOPT: no deopt block reaches this block of G */
+			terminated = TRUE;
+		}
 #endif
 		MONO_BB_FOR_EACH_INS (bb, ins) {
 			int my_ord = sl_ord++;   /* bump for EVERY ins (incl. terminated-skipped) to stay aligned with the SLOTLIVE walk */
@@ -7140,6 +7258,49 @@ co_ranges_done:
 				extern gint32 mono_wasm_jit_cha_trap_n [2];   /* MONO_WASM_JIT_CHA_TRUST=5: this miss block is a trap */
 				wasm_op (&body, WASM_OP_UNREACHABLE);
 				mono_atomic_inc_i32 (&mono_wasm_jit_cha_trap_n [0]);
+				terminated = TRUE;
+				continue;
+			}
+			if (G_UNLIKELY (wj_ug_deopt != NULL) && wj_ug_pass == 0 && ins == bb->code && g_hash_table_lookup (wj_ug_deopt, bb)) {
+				/* MONO_WASM_JIT_CHA_DEOPT: U's stub. Count it (an i64 add, cold), $blk = this block, leave U by $toG, the
+				 * first label outside U's structure (WJ_THROW_BR's depth less the label itself). */
+				extern gint64 mono_wasm_jit_cha_deopt_n [6];
+				guint32 _xa = (guint32) (gsize) &wj_ug_rec->count;
+				int _od = structured_cfg_kind == WJ_CFG_NESTED ? nest.stk_len [i]
+					: structured_cfg ? wj_structured_outer_depth (structured_cfg_kind, structured_loop_h,
+					structured_loop_l, N, i) : ((N - 1 - i) + (skip_dispatch ? 0 : 1));
+				if (_od < 0) { fail = "cha deopt depth"; goto done; }
+				wasm_i32_const (&body, 0); wasm_i32_const (&body, 0);
+				wasm_op (&body, WASM_OP_I64_LOAD); wasm_memarg (&body, 3, _xa);
+				wasm_i64_const (&body, 1); wasm_op (&body, WASM_OP_I64_ADD);
+				wasm_op (&body, WASM_OP_I64_STORE); wasm_memarg (&body, 3, _xa);
+				wj_ug_rec->nstubs++;
+				if (mono_wasm_jit_cha_deopt == 1 && cfg->wasm_jit_caller_imethod) {
+					/* CHA_DEOPT=1: the body's first deopt queues its re-emission. Not a GC point: the helper only enqueues. */
+					extern void mono_wasm_jit_cha_deopt_reemit (gpointer imethod);
+					WasmFuncType _st; int _sti = -1, _sk;
+					guint32 _fa = (guint32) (gsize) &wj_ug_rec->flag;
+					memset (&_st, 0, sizeof (_st)); _st.params [0] = WASM_I32; _st.nparams = 1; _st.ret = WASM_VOID;
+					for (_sk = 0; _sk < nextra; ++_sk) if (functype_eq (&extra_types [_sk], &_st)) { _sti = ti_base + _sk; break; }
+					if (_sti < 0) {
+						if (nextra >= WJ_EXTRA_TYPES_MAX) { fail = "too many callee types"; goto done; }
+						extra_types [nextra] = _st; _sti = ti_base + nextra++;
+					}
+					uses_calls = TRUE;
+					wasm_i32_const (&body, 0);
+					wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, _fa);
+					wasm_op (&body, WASM_OP_I32_EQZ);
+					wasm_op (&body, WASM_OP_IF); wasm_u8 (&body, 0x40);
+					wasm_i32_const (&body, 0); wasm_i32_const (&body, 1);
+					wasm_op (&body, WASM_OP_I32_STORE); wasm_memarg (&body, 2, _fa);
+					wasm_i32_const (&body, (gint32) (gsize) cfg->wasm_jit_caller_imethod);
+					wj_emit_helper_call (&body, (gpointer) mono_wasm_jit_cha_deopt_reemit, (guint32) _sti);
+					wasm_op (&body, WASM_OP_END);
+				}
+				wasm_i32_const (&body, i);
+				wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) dispatch_idx);
+				wasm_op (&body, WASM_OP_BR); wasm_uleb (&body, (guint32) _od);
+				mono_atomic_inc_i64 (&mono_wasm_jit_cha_deopt_n [1]);
 				terminated = TRUE;
 				continue;
 			}
@@ -8847,7 +9008,7 @@ co_ranges_done:
 					if (_od < 0) { fail = "structured throw depth"; goto done; }
 					WJ_OC_THROWBR ();
 					WJ_HINT (0);
-					WJ_CMP_SINK_ARM (sv, _od + wj_throw_slot [exc_id]);
+					WJ_CMP_SINK_ARM (sv, _od + wj_ug_od + wj_throw_slot [exc_id]);
 					wj_count (WJC_CMP_SINK_EXC);
 				  } else
 					WJ_THROW_BR (exc_id, 0); }
@@ -12188,6 +12349,33 @@ vcall_compact_done:   /* typed-spindle C1: a compact site skips straight here, i
 		wasm_op (&body, WASM_OP_END);          /* close loop */
 		wasm_op (&body, WASM_OP_UNREACHABLE);  /* loop never falls through */
 	}
+#ifdef HOST_BROWSER
+	if (G_UNLIKELY (wj_ug_deopt != NULL)) {
+		if (wj_ug_pass == 0) {
+			/* MONO_WASM_JIT_CHA_DEOPT: U is done; G next, in the dispatch form, its edges unrecorded (B4 would weigh each
+			 * call site twice) and its guard words real */
+			int _k;
+			wasm_op (&body, WASM_OP_UNREACHABLE);   /* U never falls out of its structure */
+			wasm_op (&body, WASM_OP_END);           /* end $toG: a stub left U with $blk set */
+			for (_k = 0; _k < wj_ug_ndl; ++_k) {
+				MonoInst *_di = wj_ug_dl [_k], *_dn = _di->next, *_dp = _di->prev;
+				*_di = wj_ug_dsave [_k];
+				_di->next = _dn; _di->prev = _dp;
+			}
+			wj_ug_dl_on = FALSE;
+			wj_ug_pass = 1;
+			wj_ug_od = 0;
+			wj_ug_edge = wj_edge_on;
+			wj_edge_on = FALSE;
+			structured_cfg_kind = WJ_CFG_DISPATCH;
+			structured_cfg = FALSE;
+			skip_dispatch = FALSE;
+			disp_id = NULL;
+			goto wj_ug_again;
+		}
+		wj_edge_on = wj_ug_edge;
+	}
+#endif
 
 	wasm_origin_push (&body, WJO_THROW_SITES);
 	wasm_site_set (&body, 0, -1);   /* R516: shared raise sites serve many instructions: no one IL offset */
@@ -12888,6 +13076,16 @@ done:
 		g_hash_table_destroy (wj_cha_cens);
 	if (wj_cha_trap)
 		g_hash_table_destroy (wj_cha_trap);
+	if (wj_ug_deopt)
+		g_hash_table_destroy (wj_ug_deopt);
+	if (wj_ug_dl_on) {   /* MONO_WASM_JIT_CHA_DEOPT=3: a compile that failed in U leaves the IR as it found it */
+		int _k;
+		for (_k = 0; _k < wj_ug_ndl; ++_k) {
+			MonoInst *_di = wj_ug_dl [_k], *_dn = _di->next, *_dp = _di->prev;
+			*_di = wj_ug_dsave [_k];
+			_di->next = _dn; _di->prev = _dp;
+		}
+	}
 	if (wj_cha_rcls)
 		g_hash_table_destroy (wj_cha_rcls);
 	wj_sp_out_local = wj_sp_saved_local;

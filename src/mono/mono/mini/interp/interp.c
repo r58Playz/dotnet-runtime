@@ -3610,6 +3610,23 @@ mono_wasm_jit_request_reemit (int desc_id)
 		(void) wj_reemit_enqueue (desc_id, TRUE);
 }
 
+/* MONO_WASM_JIT_CHA_DEOPT=1 (mini-wasm.c): called from a split body's deopt stub, once per body (the stub's own flag), with
+ * the compile's InterpMethod, which is running. Its re-emission sees the flipped CHA word set and keeps that guard's miss path.
+ * Enqueue only, as above: no lock but the queue's, no allocation but its overflow node, no safepoint. */
+void
+mono_wasm_jit_cha_deopt_reemit (gpointer imethod)
+{
+	extern gint64 mono_wasm_jit_cha_deopt_n [6];
+	InterpMethod *im = (InterpMethod *) imethod;
+	gint32 desc_id = im ? mono_atomic_load_i32 (&im->wasm_jit_desc) : 0;
+	if (desc_id > 0) {
+		(void) wj_reemit_enqueue (desc_id, TRUE);
+		mono_atomic_inc_i64 (&mono_wasm_jit_cha_deopt_n [4]);
+	} else {
+		mono_atomic_inc_i64 (&mono_wasm_jit_cha_deopt_n [5]);
+	}
+}
+
 /*
  * PLAN H5/H6: a behaviour-altering swap (MONO_BODY_HOOK) of a method whose JIT generation `desc_id` is live. Route
  * its f-slot to a stub that runs the hook in the interpreter, on every worker; queue the new body's compile; then wait
