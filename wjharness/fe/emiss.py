@@ -222,6 +222,7 @@ def analyse(rundir, top, focus='L1D miss', consumers=False):
     tot = {nm: collections.Counter() for _, nm in EVKEYS}
     fn = {nm: collections.Counter() for _, nm in EVKEYS}
     lines = collections.Counter(); insns = collections.Counter(); in_lm = collections.Counter(); nsamp = collections.Counter()
+    pages = collections.defaultdict(collections.Counter)   # the focus event by region, then 4 KB page
     ckind = collections.Counter(); ctext = collections.Counter(); cfn = collections.defaultdict(collections.Counter)
     for ai, ip, t, stid, _ch, _lbr, (ad, _ds) in perfread.samples(os.path.join(rundir, 'perf.data'), t0=t0, t1=t1,
                                                                    want_chain=False, want_lbr=False, want_addr=True):
@@ -243,6 +244,8 @@ def analyse(rundir, top, focus='L1D miss', consumers=False):
         in_lm[nm] += region.startswith('wasm')
         if nm == focus:
             insns[(f, txt)] += v
+            if ad:
+                pages[region][ad >> 12] += v
             if AM is not None and region.startswith('wasm'):
                 owners[(f, AM.owner(ad - R.base))] += v
             if f == 'const':
@@ -251,7 +254,7 @@ def analyse(rundir, top, focus='L1D miss', consumers=False):
                 kind, ctxt = D.consumer(j, r, ip)
                 kk = kind if not kind.startswith('deref') else ('deref+0 (klass)' if kind == 'deref+0x0' else kind)
                 ckind[kk] += v; ctext[(kk, re.sub(r'0x[0-9a-f]{5,}', 'IMM', ctxt))] += v; cfn[kk][name] += v
-    return dict(rundir=rundir, arm=w.get('arm'), steps=steps, tot=tot, fn=fn, lines=lines, insns=insns, in_lm=in_lm,
+    return dict(rundir=rundir, arm=w.get('arm'), steps=steps, tot=tot, fn=fn, lines=lines, insns=insns, in_lm=in_lm, pages=pages,
                 nsamp=nsamp, lm=(R.base, R.lm_hi), sp_init=R.sp_init, owners=owners, focus=focus,
                 am=AM.n if AM else 0, ckind=ckind, ctext=ctext, cfn=cfn)
 
@@ -272,13 +275,24 @@ def show(a, top):
     nm = a['focus']
     s = sum(a['tot'][nm].values()) or 1
     if a['owners']:
-        print(f"  L1D miss owners in linear memory (WJ_AM map, {a['am']} intervals), per form:")
+        print(f"  {nm} owners in linear memory (WJ_AM map, {a['am']} intervals), per form:")
         forms = collections.defaultdict(collections.Counter)
         for (f, o), v in a['owners'].items():
             forms[f][o] += v
         for f, c in sorted(forms.items(), key=lambda kv: -sum(kv[1].values())):
             t = sum(c.values())
             print(f"    {f:6s} {t/1e3:7.1f}k: " + "  ".join(f"{o} {v/1e3:.1f}k ({v/t:.0%})" for o, v in c.most_common()))
+    pg = a.get('pages') or {}
+    if pg:
+        print(f"  {nm} by region over distinct 4 KB pages (sampled; pages holding 50 / 90%):")
+        for rg, c in sorted(pg.items(), key=lambda kv: -sum(kv[1].values()))[:8]:
+            t = sum(c.values()); srt = sorted(c.values(), reverse=True); acc = 0; cov = {}
+            for i, v in enumerate(srt):
+                acc += v
+                for q in (0.5, 0.9):
+                    if q not in cov and acc >= q * t:
+                        cov[q] = i + 1
+            print(f"    {rg:14s} {t/1e3:8.1f}k on {len(c):6d} pages: {cov.get(0.5)} / {cov.get(0.9)}")
     print(f"  {nm} top functions:")
     for f, v in a['fn'][nm].most_common(top):
         print(f"    {v/1e3:8.1f}k {v/s:5.1%}  {f[:110]}")
