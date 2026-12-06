@@ -980,11 +980,15 @@ int mono_wasm_jit_cha_deopt = 0;
  * that is dead at the stub's own block, so V8 sees only that block's live-ins flow from the stub into G. Without it every value G
  * might read is live at every stub, i.e. at every split guard of U (CHA_DEOPT=5 prices that). A block-level backward liveness over
  * G's blocks, per wasm local (coalesced vregs share one), from the IR's sources, store bases and call arguments (wj_pc_uses) and its
- * defining dregs; parameters are never zeroed. 0 = off. */
+ * defining dregs. A block's layout successor counts only if the block ends without a terminator the emitter honours (br, a
+ * conditional branch, switch, throw, rethrow, call_handler, endfinally); counting it always made every later use live at every
+ * stub (e148's uL, +2.7% on mctick against n5's -1.1%). Parameters and cfg->ret (the epilogue reads it outside the IR) are never
+ * zeroed. 0 = off. */
 int mono_wasm_jit_cha_deopt_live = 0;
 /* bodies split into U and G, deopt stubs, bodies refused, (unused: deopts are counted per body, mono_wasm_jit_ug_recs), re-emissions
- * queued, deopts of a method with no descriptor; CHA_DEOPT_LIVE: locals zeroed at stubs, bodies whose liveness was skipped (size) */
-gint64 mono_wasm_jit_cha_deopt_n [8];
+ * queued, deopts of a method with no descriptor; CHA_DEOPT_LIVE: locals zeroed at stubs, bodies whose liveness was skipped (size),
+ * locals a stub left live that G may read */
+gint64 mono_wasm_jit_cha_deopt_n [9];
 WjUgRec *volatile mono_wasm_jit_ug_recs;   /* every split body's record, newest first ([wasm-jit chadeopt] top) */
 gint32 mono_wasm_jit_cha_rescued;
 /* MONO_WASM_JIT_MEM_MIN: the memory import's declared minimum (wasm-encoder.c emit_import_section). 0 declares 256 pages;

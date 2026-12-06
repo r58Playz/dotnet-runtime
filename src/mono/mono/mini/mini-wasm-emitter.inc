@@ -6743,7 +6743,7 @@ co_ranges_done:
 	 * frame (G would not know whether U materialised it). */
 	if (G_UNLIKELY (cfg->wasm_cha_deopt != NULL)) {
 		extern int mono_wasm_jit_cha_deopt, mono_wasm_jit_outline_census;
-		extern gint64 mono_wasm_jit_cha_deopt_n [8];
+		extern gint64 mono_wasm_jit_cha_deopt_n [9];
 		GSList *dl;
 		int nd = 0;
 		if (cfg->wasm_jit_tier >= 2 && !eh_on && !lazy_ref_frame && !mono_wasm_jit_outline_census && N > 1) {
@@ -6806,8 +6806,9 @@ co_ranges_done:
 			/* CHA_DEOPT_LIVE (mini-wasm.c): live-in locals of G's blocks, from the real IR (before mode 3's rewrite). Mentions as the
 			 * coalescer enumerates them (WJ_COB_MENTIONS: sources, a store's base, a call's arguments and vret); a def is a non-store
 			 * dreg with a destination, taken only before the block's first terminator (the emitter skips what follows one). A local
-			 * stands for every vreg coalesced into it; an address-taken or slot-homed vreg has none. Successors are the reachability
-			 * walk's: the next block in layout, out_bb and every branch target, so liveness only over-approximates. */
+			 * stands for every vreg coalesced into it; an address-taken or slot-homed vreg has none. Successors: out_bb, every branch
+			 * target, and the next block in layout when the block ends without a terminator the emitter honours (it falls through to
+			 * next_bb, or out_bb [0] after wj_cfg_sort). OP_NOT_REACHED emits nothing, so it does not end a block here. */
 			{ extern int mono_wasm_jit_cha_deopt_live;
 			  int nloc = nwparams + (int) (groups [0].count + groups [1].count + groups [2].count + groups [3].count);
 			  int W = (nloc + 63) / 64;
@@ -6855,17 +6856,19 @@ co_ranges_done:
 						MonoInst *si;
 						guint64 *ij = llin + (gsize) lj * W;
 						int lo;
+						gboolean lfall = TRUE;
 						if (!wj_ug_live [lj] || !ub [lj])
 							continue;
 						memset (lout, 0, sizeof (guint64) * W);
 #define WJ_UG_OR(B) do { MonoBasicBlock *_sb = (B); int _sj; \
 		if (_sb && _sb->block_num >= 0 && _sb->block_num <= (int) cfg->max_block_num && (_sj = bbidx [_sb->block_num]) >= 0 && _sj < N) { \
 			const guint64 *_si = llin + (gsize) _sj * W; int _w; for (_w = 0; _w < W; ++_w) lout [_w] |= _si [_w]; } } while (0)
-						if (lj + 1 < N)
-							WJ_UG_OR (ub [lj + 1]);
 						for (lo = 0; lo < ub [lj]->out_count; ++lo)
 							WJ_UG_OR (ub [lj]->out_bb [lo]);
 						MONO_BB_FOR_EACH_INS (ub [lj], si) {
+							if (si->opcode == OP_BR || MONO_IS_COND_BRANCH_OP (si) || si->opcode == OP_SWITCH || si->opcode == OP_THROW ||
+							    si->opcode == OP_RETHROW || si->opcode == OP_CALL_HANDLER || si->opcode == OP_ENDFINALLY)
+								lfall = FALSE;   /* the emitter's `terminated`: nothing after it runs, and no fallthrough */
 							if (si->opcode == OP_BR) {
 								WJ_UG_OR (si->inst_target_bb);
 							} else if (MONO_IS_COND_BRANCH_OP (si)) {
@@ -6877,6 +6880,8 @@ co_ranges_done:
 									WJ_UG_OR (si->inst_many_bb [us]);
 							}
 						}
+						if (lfall && lj + 1 < N)
+							WJ_UG_OR (ub [lj + 1]);
 #undef WJ_UG_OR
 						for (lw = 0; lw < W; ++lw) {
 							guint64 nv = luse [(gsize) lj * W + lw] | (lout [lw] & ~ldef [(gsize) lj * W + lw]);
@@ -6896,6 +6901,8 @@ co_ranges_done:
 						wj_ug_cand [lj >> 6] &= ~(1ULL << (lj & 63));
 					if (dispatch_idx >= 0 && dispatch_idx < nloc)
 						wj_ug_cand [dispatch_idx >> 6] &= ~(1ULL << (dispatch_idx & 63));
+					if (cfg->ret && cfg->ret->dreg >= 0 && cfg->ret->dreg < nvreg && li [cfg->ret->dreg] >= 0 && li [cfg->ret->dreg] < nloc)
+						wj_ug_cand [li [cfg->ret->dreg] >> 6] &= ~(1ULL << (li [cfg->ret->dreg] & 63));   /* the epilogue's read */
 				} else {
 					mono_atomic_inc_i64 (&mono_wasm_jit_cha_deopt_n [7]);
 				}
@@ -7368,7 +7375,7 @@ wj_ug_again:
 			if (G_UNLIKELY (wj_ug_deopt != NULL) && wj_ug_pass == 0 && ins == bb->code && g_hash_table_lookup (wj_ug_deopt, bb)) {
 				/* MONO_WASM_JIT_CHA_DEOPT: U's stub. Count it (an i64 add, cold), $blk = this block, leave U by $toG, the
 				 * first label outside U's structure (WJ_THROW_BR's depth less the label itself). */
-				extern gint64 mono_wasm_jit_cha_deopt_n [8];
+				extern gint64 mono_wasm_jit_cha_deopt_n [9];
 				guint32 _xa = (guint32) (gsize) &wj_ug_rec->count;
 				int _od = structured_cfg_kind == WJ_CFG_NESTED ? nest.stk_len [i]
 					: structured_cfg ? wj_structured_outer_depth (structured_cfg_kind, structured_loop_h,
@@ -7404,9 +7411,10 @@ wj_ug_again:
 				if (wj_ug_lin) {
 					/* CHA_DEOPT_LIVE: what G may read but this block has dead leaves U as a constant, not a live value */
 					const guint64 *_lk = wj_ug_lin + (gsize) i * wj_ug_W;
-					int _w, _nz = 0;
+					int _w, _nz = 0, _nk = 0;
 					for (_w = 0; _w < wj_ug_W; ++_w) {
 						guint64 _z = wj_ug_cand [_w] & ~_lk [_w];
+						_nk += __builtin_popcountll (wj_ug_cand [_w] & _lk [_w]);
 						while (_z) {
 							int _L = _w * 64 + __builtin_ctzll (_z), _x = _L - nwparams;
 							_z &= _z - 1;
@@ -7419,6 +7427,7 @@ wj_ug_again:
 						}
 					}
 					mono_atomic_add_i64 (&mono_wasm_jit_cha_deopt_n [6], _nz);
+					mono_atomic_add_i64 (&mono_wasm_jit_cha_deopt_n [8], _nk);
 				}
 				wasm_i32_const (&body, i);
 				wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) dispatch_idx);

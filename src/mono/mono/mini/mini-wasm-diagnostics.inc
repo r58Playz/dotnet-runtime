@@ -1371,7 +1371,7 @@ mono_wasm_jit_dump_stats (void)
 				  if (mono_wasm_jit_cha_trust == 5)
 					printf ("[wasm-jit chatrap] guard miss blocks emitted as a trap=%d guards without one=%d (cha_trust=5: an instrument, 0's IR with each guard's miss a trap, its word one never set)\n",
 						mono_wasm_jit_cha_trap_n [0], mono_wasm_jit_cha_trap_n [1]); }
-				{ extern int mono_wasm_jit_cha_deopt, mono_wasm_jit_cha_deopt_live; extern gint64 mono_wasm_jit_cha_deopt_n [8]; extern WjUgRec *volatile mono_wasm_jit_ug_recs;
+				{ extern int mono_wasm_jit_cha_deopt, mono_wasm_jit_cha_deopt_live; extern gint64 mono_wasm_jit_cha_deopt_n [9]; extern WjUgRec *volatile mono_wasm_jit_ug_recs;
 				  WjUgRec *top [8] = { 0 }, *ur;
 				  gint64 usum = 0; int unrec = 0, uhit = 0, uasked = 0, uk;
 				  for (ur = mono_wasm_jit_ug_recs; ur; ur = ur->next) {
@@ -1391,11 +1391,12 @@ mono_wasm_jit_dump_stats (void)
 							top [uk]->nstubs, top [uk]->tier, top [uk]->flag, top [uk]->name);
 				  }
 				  if (mono_wasm_jit_cha_deopt)
-					printf ("[wasm-jit chadeopt] bodies split into U and G=%lld deopt stubs=%lld bodies refused=%lld deopts executed=%lld re-emissions queued=%lld without a descriptor=%lld locals zeroed at stubs=%lld liveness skipped=%lld (cha_deopt=%d: 1 on, 2 without re-emission, 3 U reads each such guard word as set, 4 and 5 G code only; cha_deopt_live=%d)\n",
+					printf ("[wasm-jit chadeopt] bodies split into U and G=%lld deopt stubs=%lld bodies refused=%lld deopts executed=%lld re-emissions queued=%lld without a descriptor=%lld locals zeroed at stubs=%lld left live=%lld liveness skipped=%lld (cha_deopt=%d: 1 on, 2 without re-emission, 3 U reads each such guard word as set, 4 and 5 G code only; cha_deopt_live=%d)\n",
 						(long long) mono_wasm_jit_cha_deopt_n [0], (long long) mono_wasm_jit_cha_deopt_n [1],
 						(long long) mono_wasm_jit_cha_deopt_n [2], (long long) mono_wasm_jit_cha_deopt_n [3],
 						(long long) mono_wasm_jit_cha_deopt_n [4], (long long) mono_wasm_jit_cha_deopt_n [5],
-						(long long) mono_wasm_jit_cha_deopt_n [6], (long long) mono_wasm_jit_cha_deopt_n [7], mono_wasm_jit_cha_deopt,
+						(long long) mono_wasm_jit_cha_deopt_n [6], (long long) mono_wasm_jit_cha_deopt_n [8],
+						(long long) mono_wasm_jit_cha_deopt_n [7], mono_wasm_jit_cha_deopt,
 						mono_wasm_jit_cha_deopt_live); }
 				{ extern int mono_wasm_jit_cha_fb_slim; extern gint32 mono_wasm_jit_cha_fb_slim_sites, mono_wasm_jit_cha_fb_slim_seen;
 				  extern int mono_wasm_jit_cha_fb_nogc; extern gint32 mono_wasm_jit_cha_fb_nogc_calls;

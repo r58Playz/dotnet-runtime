@@ -3623,7 +3623,7 @@ mono_wasm_jit_request_reemit (int desc_id)
 void
 mono_wasm_jit_cha_deopt_reemit (gpointer imethod)
 {
-	extern gint64 mono_wasm_jit_cha_deopt_n [8];
+	extern gint64 mono_wasm_jit_cha_deopt_n [9];
 	InterpMethod *im = (InterpMethod *) imethod;
 	gint32 desc_id = im ? mono_atomic_load_i32 (&im->wasm_jit_desc) : 0;
 	if (desc_id > 0) {
