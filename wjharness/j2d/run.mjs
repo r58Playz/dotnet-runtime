@@ -1,6 +1,6 @@
 // jbox2d three-way capture: ONE run of one arm under perf, windowed on the bench's own batch lines.
 //
-//   wj j2d/run <ours|teavm|hotspot> <outdir> [--events A|A4|B|C|D|L|E|ET|EB|EF|EM|ED|ES|EL|EI] [--timeout 240] [--no-attr]
+//   wj j2d/run <ours|teavm|hotspot> <outdir> [--events A|A4|B|C|D|L|E|ET|EB|EF|EM|ED|EW|ES|EL|EI] [--timeout 240] [--no-attr]
 //   wj j2d/run <ours|tvfull|hs<N>> <outdir> --bench mctick ...   the Minecraft 26.2 server tick (wjharness/bench/mctick):
 //           the same arms, windows and event sets over mctick's batches of ticks instead of jbox2d's steps. ours runs
 //           ?bench&jar=mctick.jar on a copy of the 262n seed (its OPFS holds 26.2 and the save), HotSpot runs
@@ -91,7 +91,7 @@ const CJ = /^cj(gc)?(\d+)$/.exec(arm || "");
 const CLR_ENVS = { clr: "ikvm-clr10/env.sh", clrrelink: "ikvm-clr10-relink/env-relink.sh", clrclassic: "ikvm-clr10/env-classic.sh" };
 const CLR = MC ? CLR_ENVS[arm] : undefined;
 if (!(["ours", ...Object.keys(TEAVM_DIRS)].includes(arm) || /^hs\d+$/.test(arm || "") || CJ || CLR) || !outdir) {
-  console.error("usage: run.mjs <ours|tvfull|tvsimple|tvfull60|tvsimple60|teavm|hs<N>|cj<V>|cjgc<V>|clr|clrrelink|clrclassic (mctick)> <outdir> [--events A|A4|B|C|D|L|E|ET|EB|EF|EM|ED|ES|EL|EI] [--timeout S] [--no-attr] [--no-perf] [--no-jitdump]"
+  console.error("usage: run.mjs <ours|tvfull|tvsimple|tvfull60|tvsimple60|teavm|hs<N>|cj<V>|cjgc<V>|clr|clrrelink|clrclassic (mctick)> <outdir> [--events A|A4|B|C|D|L|E|ET|EB|EF|EM|ED|EW|ES|EL|EI] [--timeout S] [--no-attr] [--no-perf] [--no-jitdump]"
     + " [--stop-after N] [--knob K=V (ours)] [--dumps (ours: dumpWasmJit at batch 1 and 12)] [--perf-extra 'ARGS'] [--js-flags-extra 'F1,F2' (browser arms: appended to V8's --js-flags)] [--tv-dir DIR (a TeaVM arm's served directory, e.g. a split-teavm.py output)]");
   process.exit(1);
 }
@@ -270,6 +270,16 @@ const EVENTS = {
     `${A}/dtlb_load_misses.walk_completed,period=20011/u`,
     `${A}/mem_bound_stalls.load_dram_hit,period=2000003/u`,
   ],
+  // EW: where Gracemont's dTLB walks come from (fe/emiss --event stlb_miss), PEBS with data addresses as EM and a jitdump: loads
+  // that missed the second-level TLB (each a page walk; ~55 k a tick on mctick against TeaVM's ~7 k, findings g57b), the completed
+  // walks as a count, and the L1D misses as in EM.
+  EW: [
+    `${A}/instructions,period=20000003/u`,
+    `${A}/cycles,period=8000009/u`,
+    `${A}/mem_uops_retired.stlb_miss_loads,period=2003/upp`,
+    `${A}/dtlb_load_misses.walk_completed,period=20011/u`,
+    `${A}/mem_load_uops_retired.l1_miss,period=100003/upp`,
+  ],
   // ES: where the stores go and whether they stall (fe/stores.py), PEBS with data addresses as EM and a jitdump: every store
   // sampled (~0.6-0.8 G stores / s on mctick at ~12 ms a tick: 400009 is ~1.5-2 k samples / s, under the 3,000 / s throttle), the L1D load misses as in EM, and
   // the cycles the scheduler held uops because the store buffer was full (and for any reason). The question (2026-12-05): how much
@@ -352,7 +362,7 @@ function onLine(text) {
     // stop at STOP_AFTER when the build runs more batches than that (teavm-baseline: 600; no checksum then)
     if (Number(m[1]) === STOP_AFTER && STOP_AFTER < Number(m[2])) { done = true; stoppedEarly = true; }
     if (DUMPS && (Number(m[1]) === WA || Number(m[1]) === WB)) dumpQueue.push(Number(m[1]));
-    if ((SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI") && (Number(m[1]) === WA || Number(m[1]) === WB)) snapMaps(Number(m[1]) === WA ? "benchStart" : "benchEnd");
+    if ((SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EW") && (Number(m[1]) === WA || Number(m[1]) === WB)) snapMaps(Number(m[1]) === WA ? "benchStart" : "benchEnd");
   }
   m = text.match(/\[bench\] mean ([\d.]+) ms\/(step|tick|chunk)/); if (m) mean = Number(m[1]);
   m = text.match(/\[bench\] checksum (-?\d+)/); if (m) { checksum = m[1]; done = true; }
@@ -501,7 +511,7 @@ if (HS && MC) {
   env.__J2D_PROFILE = prof;
 }
 
-const perfArgs = PERF ? ["record", "-q", "-k", "1", ...(SET === "L" ? ["-j", "any_call,u"] : []), ...(SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" ? ["-d"] : []), ...PERF_EXTRA, "-e", EVENTS.join(","), "-o", join(outdir, "perf.data"), "--", ...cmd] : cmd;
+const perfArgs = PERF ? ["record", "-q", "-k", "1", ...(SET === "L" ? ["-j", "any_call,u"] : []), ...(SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EW" ? ["-d"] : []), ...PERF_EXTRA, "-e", EVENTS.join(","), "-o", join(outdir, "perf.data"), "--", ...cmd] : cmd;
 const exe = PERF ? "perf" : perfArgs.shift();
 writeFileSync(join(outdir, "cmd.txt"), [exe, ...perfArgs].join(" ") + "\n");
 // detached: perf and the workload get their own process group, so the teardown signals exactly them. cwd outdir: the

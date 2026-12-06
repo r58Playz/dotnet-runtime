@@ -42,6 +42,8 @@ NAMES = {   # perf evlist names -> short keys
     'mem_bound_stalls.load_dram_hit': 'load_stall_dram_cycles',
     # ES (Gracemont): cycles the scheduler blocked uops on a full store buffer / for any reason
     'mem_scheduler_block.st_buf': 'stbuf_block_cyc', 'mem_scheduler_block.all': 'sched_block_cyc',
+    # EW (Gracemont): loads that missed the STLB (PEBS, a page walk each)
+    'mem_uops_retired.stlb_miss_loads': 'stlb_miss_loads',
 }
 
 

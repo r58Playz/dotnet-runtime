@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""fe/emiss.py <rundir> [<rundir> ...] [--top N] [--event l1_miss|l2_miss|all_loads] [--json] [--consumers] -- where an x86 run's load misses land, by DATA REGION and by the
+"""fe/emiss.py <rundir> [<rundir> ...] [--top N] [--event l1_miss|l2_miss|all_loads|stlb_miss] [--json] [--consumers] -- where an x86 run's load misses land, by DATA REGION and by the
 x86 MEMORY OPERAND of the load that missed (j2d/run --events EM: Gracemont PEBS with data addresses; findings M93).
 
 Per run: the bench thread (j2d/counts.py's pick) inside window.json's window; every sample of an event whose name has
-`l1_miss`, `l2_miss` or `all_loads`, scaled to events a step (samples x period / steps). For each sample:
+`l1_miss`, `l2_miss`, `all_loads` or `stlb_miss` (--events EW: a load that missed the STLB, i.e. a page walk), scaled to events a step (samples x period / steps). For each sample:
   region  j2d/addrregion.py's name of the data address (wasm:static / wasm:sstack / wasm:heap, v8 = trusted space:
           instance data and dispatch tables, v8-sandbox, v8-code, v8-ptrtable, native-stack, ...). Linear memory is
           the rw [anon:v8-sandbox] mapping nearest phases.json's heapMb, else the largest: name it right before trusting
@@ -50,7 +50,7 @@ except ImportError:
 
 MD = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
 MD.detail = True
-EVKEYS = (('l1_miss', 'L1D miss'), ('l2_miss', 'L2 miss'), ('all_loads', 'loads'))
+EVKEYS = (('l1_miss', 'L1D miss'), ('l2_miss', 'L2 miss'), ('all_loads', 'loads'), ('stlb_miss', 'STLB miss'))
 
 
 class Dumps:
