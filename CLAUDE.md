@@ -87,6 +87,12 @@ version). Line numbers drift: if something surprising turns up, re-check the tre
   (`WasmSites.kd`) instead of trusting positions.
 * Classifier trap: a case-insensitive "compile" matches the `-turbofan` suffix of every symbol. Strip
   `-\d+-(turbofan|liftoff)$` first.
+* **A dead module's code is freed only after EVERY isolate that made a `WebAssembly.Module` for it collects that
+  object.** The NativeModule is shared across isolates; its release is a second-pass weak callback, posted as a task
+  (`handles/global-handles.cc` 892-902, never run on a pthread worker) unless the GC was forced, else run at the start of
+  that isolate's next GC (`heap/heap.cc` 1509); then `FreeNativeModule` unmaps the code space
+  (`wasm/wasm-code-manager.cc`). Pthread workers allocate little JS, so superseded modules outlive their last table
+  reference (2026-12-07 note: `[wasm-jit modfree]` 0 held, code mappings never decreased).
 
 ## Verified mono, emscripten and IKVM facts
 
@@ -218,6 +224,16 @@ callee (`mono_wasm_jit_late_fslot`) or runs it in the interpreter.
 * "Bank instantiated" is per pthread, and a bank bakes no TLS (the stub gets scratch from a helper, never `s.b`).
 * Must read 0: `[wasm-jit lazy]` orphan, bank_fail, repair, notreal, drift, dead. `residual` counts callees the pool
   refused, which run through the interpreter.
+
+### OSR bodies (MONO_WASM_JIT_OSR)
+
+An OSR body is a registry entry on its own e/f pair with `osr` set and NO `logical_imethod`: nothing dispatches to it,
+admission patches no adapter for it, it records no B4 edges and is never re-emitted. Only a transfer calls it, and it
+first takes the transfer state (`mono_wasm_jit_osr_take`, a per-thread conservative root); reaching its slot any other
+way is a `g_error`. Its `WjOsrEntry` (interp.c) is never freed: tier-1 bodies bake the address of its countdown word.
+A transfer leaves the old frame under the OSR body's (a stack trace shows the method twice), so the leaving frame
+must run no handler for what escapes: interpreter frames are made unprotected for the call, tier-1 points stay
+outside protected ranges.
 
 ### mono's rare paths are our common ones
 
