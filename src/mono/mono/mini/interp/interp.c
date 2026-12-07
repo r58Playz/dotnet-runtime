@@ -7638,7 +7638,7 @@ typedef struct {
 #if HOST_BROWSER
 #define WJ_SCRATCH_ARG_SLOTS 16
 #define WJ_SCRATCH_MAX_ARGS 24   /* = WASM_FUNCTYPE_MAX_PARAMS (wasm-encoder.h): the most MONO_WASM_JIT_MAX_PARAMS allows */
-#define WJ_SCRATCH_RET_OFF 192   /* result slot; past the max args (WASM_FUNCTYPE_MAX_PARAMS*8 = 128) */
+#define WJ_SCRATCH_RET_OFF 192   /* result slot; past the max args (WASM_FUNCTYPE_MAX_PARAMS*8 = 192) */
 #define WJ_SCRATCH_VRET_OFF 232  /* hidden-vret: the CALLER's return-buffer address; the VT result is
                                   * memcpy'd through it (never via the 8-byte ret slot at 192, which a
                                   * large struct would overrun into the 200..231 control fields) */
