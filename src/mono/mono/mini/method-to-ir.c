@@ -14119,8 +14119,9 @@ calli_end:
 				MonoInst *store;
 
 				if (m_class_get_mem_manager (m_field_get_parent (field))->collectible && (mini_type_is_reference (ftype) || m_class_has_references (mono_class_from_mono_type_internal (ftype)))) {
-					/* These are stored on the GC heap, so they need GC barriers */
-					mini_emit_memory_store (cfg, ftype, ins, store_val, 0);
+					/* These are stored on the GC heap, so they need GC barriers. A `volatile.` prefix stays on the store's
+					 * flags, as it does on the other path (the wasm JIT's VOLATILE_LOAD scan reads it: review 2026-12-06) */
+					mini_emit_memory_store (cfg, ftype, ins, store_val, ins_flag & MONO_INST_VOLATILE);
 				} else {
 					EMIT_NEW_STORE_MEMBASE_TYPE (cfg, store, ftype, ins->dreg, 0, store_val->dreg);
 					store->flags |= ins_flag;

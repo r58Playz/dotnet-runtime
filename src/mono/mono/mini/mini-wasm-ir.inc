@@ -2742,14 +2742,17 @@ wj_vol_java_method (MonoMethod *m)
  * num_bblocks for every block by emission time: a bitset by number refused 14 scans of vsb's 2026-12-04 run), so each block is scanned at most once (without it a chain of guard diamonds is walked once per path and runs out
  * of the budget: M6), and a store mono did not flag MONO_INST_VOLATILE is passed over (WJC_VOL_SCAN_PLAIN). That is the
  * Java memory model's rule: only a volatile store needs a StoreLoad fence before a later volatile load (JSR-133 cookbook:
- * a normal store followed by a volatile load needs no barrier), and every store with volatile semantics reaches this IR
- * flagged or as something else this scan stops at -- `volatile.` stfld / stsfld / stind keep the prefix in the store's
- * flags (method-to-ir.c `store->flags |= ins_flag`, memory-access.c mini_emit_memory_store), cprop's _IMM rewrite is in
- * place, and Volatile.Write and Interlocked are seq-cst wasm atomics or calls. Two stores lose the prefix and are
- * stopped at regardless: a float Volatile.Write (OP_ATOMIC_STORE_R4 / R8, lowered as a plain store) and a static of a
- * COLLECTIBLE class (stsfld's mini_emit_memory_store (..., 0)): IKVM defines Java classes in Run assemblies, never
- * collectible, and its RunAndCollect module holds dynamic methods, which have no statics. OP_MEMCPY / OP_MEMSET stop it
- * too. */
+ * a normal store followed by a volatile load needs no barrier). It holds only if every store with volatile semantics
+ * reaches this IR flagged, or followed by its own fence, or as something else this scan stops at:
+ *   - `volatile.` stfld / stsfld / stind keep the prefix in the store's flags (method-to-ir.c `store->flags |= ins_flag`,
+ *     memory-access.c mini_emit_memory_store, a collectible class's static included since 2026-12-07); cprop's _IMM
+ *     rewrite is in place; Volatile.Write and Interlocked are seq-cst wasm atomics or calls;
+ *   - a float Volatile.Write (OP_ATOMIC_STORE_R4 / R8, lowered as a plain store) is stopped at; so are OP_MEMCPY / MEMSET;
+ *   - IKVM's Unsafe put*Volatile / putReferenceVolatile and VarHandle setVolatile intrinsics store WITHOUT the prefix
+ *     (a plain stfld / stsfld / stelem) and fence after it, and that fence must survive CodeEmitter's barrier merge, or
+ *     this scan passes the store and drops the one fence ordering it (review 2026-12-06): IKVM emits it with
+ *     EmitMemoryBarrierKeep, which RemoveRedundantMemoryBarriers never removes (the IKVM fork's wasm-perf, 2026-12-07).
+ * An IKVM.Runtime without that change makes mode 3 unsound for those intrinsics; mode 1 stops at every store. */
 static gboolean
 wj_vol_store_reaches (MonoBasicBlock *bb, MonoInst *from, int *budget, GHashTable *seen)
 {
@@ -2763,6 +2766,18 @@ wj_vol_store_reaches (MonoBasicBlock *bb, MonoInst *from, int *budget, GHashTabl
 	for (n = from; n; n = n->prev) {
 		if (MONO_IS_CALL (n)) {
 			MonoMethod *cm = ((MonoCallInst *) n)->method;
+			if (cm && cm->wrapper_type == MONO_WRAPPER_STELEMREF) {
+				/* the stelemref wrapper IS an array store (stelem.ref's, not inlined): a store, plain to mode 3, stopped
+				 * at by mode 1 -- passing it as an added call let mode 1 drop the fence after one (review 2026-12-06) */
+				if (seen && mono_wasm_jit_volatile_load != 4) {
+					wj_count (WJC_VOL_SCAN_PLAIN);
+					continue;
+				}
+				if (mono_wasm_jit_volatile_load == 4)
+					continue;
+				wj_count (WJC_VOL_SCAN_STORE);
+				return TRUE;
+			}
 			if (!cm || cm->wrapper_type != MONO_WRAPPER_NONE) {
 				wj_count (WJC_VOL_SCAN_CALL_SKIPPED);
 				continue;
