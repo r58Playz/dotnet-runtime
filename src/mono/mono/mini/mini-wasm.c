@@ -2651,9 +2651,12 @@ int mono_wasm_jit_t1_unit = 0;
 int mono_wasm_jit_t1_unit_bytes = 65536;
 int mono_wasm_jit_t1_unit_warm = 50;
 int mono_wasm_jit_t1_unit_nbr = 3;
-/* MONO_WASM_JIT_T1_UNIT_LOCAL=1: a unit's members call each other module-locally (`call <funcidx>`, V8-inlinable) instead
- * of through the table; exposes the unit to R337's stale-instance hazard when a member is re-framed. 0 = table calls. */
-int mono_wasm_jit_t1_unit_local = 0;
+/* MONO_WASM_JIT_T1_UNIT_LOCAL=1: a unit's members call each other module-locally (`call <funcidx>`, V8-inlinable), guarded
+ * by S1's generation word under B4 >= 2 (the default) or S1 & 1, so a re-frame sends a frame still running the old copies
+ * through the table (R337); plain local calls otherwise. 0 = table calls. A unit is provisional since 2026-12-07: a B4 /
+ * CONSOL plan that takes a member absorbs the whole unit into its edge group (WjBatchDesc.unit, WJC_T1U_ABSORBED); the
+ * 2026-11-22 measurement above had table calls and units the planner could never take. */
+int mono_wasm_jit_t1_unit_local = 1;
 gint32 mono_wasm_jit_inline_alloc_sites;   /* emit-time count of allocations lowered inline */
 /* MONO_WASM_JIT_FRAME_ZERO: 0 = leave a frame's write-through ref region unzeroed (the emitter's eager
  * prologue carries the argument). ~3.5 M instr/tick (R294f, R299); its cost is more conservative stack pins,
@@ -4223,6 +4226,8 @@ typedef struct {
 	guint32 payload; /* W1 C0: the id of `bytes`, immutable; what a member's install test compares against */
 	gint64 framed_ms;   /* when this generation was bound (MONO_WASM_JIT_REFRAME_MS) */
 	int reframe_due;    /* a member's re-emission was deferred to this group's next re-frame (the re-emission drainer's) */
+	guint8 unit;        /* MONO_WASM_JIT_T1_UNIT: a tier-1 unit (or a pure re-frame of one), PROVISIONAL: a B4 / CONSOL
+	                     * plan that takes one member absorbs the whole unit into its edge group (mini-wasm-batching.inc) */
 } WjBatchDesc;
 
 /* An immutable dependency set: the f-slots a body reaches by call_indirect, with the functype hash

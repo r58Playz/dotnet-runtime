@@ -1643,6 +1643,7 @@ enum {
 	WJC_CMP_SINK_EXC,            /* ... & 2: throw branches (bounds checks, ...) emitted with it */
 	WJC_REEMIT_KNOB_OFF,         /* re-emission drains dropped at the broker's first gate: optional, with MONO_WASM_JIT_REEMIT=0 */
 	WJC_REEMIT_DEFERRED,         /* ... compiled, and the group's re-frame deferred (MONO_WASM_JIT_REFRAME_MS; refresh_batch -2) */
+	WJC_T1U_ABSORBED,            /* MONO_WASM_JIT_T1_UNIT: unit members a landed B4 / CONSOL framing took into an edge group */
 	WJC_MAX
 };
 

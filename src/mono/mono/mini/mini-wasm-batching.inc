@@ -476,6 +476,8 @@ mono_wasm_jit_dump_dep_graph (void)
  * `desc_ids` are the descriptor ids returned by mono_wasm_jit_register for the members, in the same
  * order as e_slots/f_slots. Returns 0 (and frees nothing) if any id is bad — the caller then still owns
  * `bytes`. */
+/* MONO_WASM_JIT_T1_UNIT: set by mono_wasm_jit_rebatch_unit around its one framing; tags the new WjBatchDesc a unit */
+static int wj_rebatch_unit_tag;
 int mono_wasm_jit_batch_bind (const int *desc_ids, const int *e_slots, const int *f_slots, int n,
                               void *bytes, int len, gint32 *guard, guint32 payload);
 int
@@ -502,6 +504,21 @@ mono_wasm_jit_batch_bind (const int *desc_ids, const int *e_slots, const int *f_
 		saved = g_new0 (WjRegSaved, n);
 	bd = g_new0 (WjBatchDesc, 1);
 	bd->n = n;
+	/* MONO_WASM_JIT_T1_UNIT: a unit framing, or a pure re-frame of one (a member's promotion re-frames its unit), is a unit;
+	 * anything that absorbed a unit into a bigger request is an edge group. Read before the members' batch is replaced. */
+	bd->unit = wj_rebatch_unit_tag;
+	if (!bd->unit) {
+		WjRegEntry *r0 = wj_reg_at (desc_ids [0] - 1);
+		WjBatchDesc *ob = r0 ? r0->batch : NULL;
+		if (ob && ob->unit && ob->n == n) {
+			bd->unit = 1;
+			for (i = 1; i < n && bd->unit; i++) {
+				WjRegEntry *ri = wj_reg_at (desc_ids [i] - 1);
+				if (!ri || ri->batch != ob)
+					bd->unit = 0;
+			}
+		}
+	}
 	bd->e = (int *) g_malloc (sizeof (int) * n);
 	bd->f = (int *) g_malloc (sizeof (int) * n);
 	bd->desc = (int *) g_malloc (sizeof (int) * n);
@@ -1107,16 +1124,20 @@ mono_wasm_jit_rebatch (const int *desc_ids, int n, void **out_bytes, int *out_le
 	return wj_rebatch_core (desc_ids, n, NULL, 0, NULL, NULL, out_bytes, out_len);
 }
 
-/* MONO_WASM_JIT_T1_UNIT: frame a tier-1 unit. With `local_calls` 0 its members call each other through the table, so a
- * later re-frame (a member's tier-2 body, an IKVM swap) cannot leave a frame that never returns calling the old copies
- * module-locally (R337, the reason R338 turned tier-1 co-location off under tier 2). Inside the compile section. */
+/* MONO_WASM_JIT_T1_UNIT: frame a tier-1 unit. With `local_calls` its members call each other module-locally, guarded
+ * (S1's word, which wj_rebatch_core allocates whenever B4 >= 2 or S1 & 1): a later re-frame sets the old generation's word,
+ * so a frame still running the old copies calls through the table (R337). Without the guard (B4 < 2 and S1 & 1 clear) a
+ * local call is plain. With `local_calls` 0 they call through the table. The new descriptor is tagged a unit, so a B4 /
+ * CONSOL plan may absorb it (mono_wasm_jit_b4_step). Inside the compile section. */
 int mono_wasm_jit_rebatch_unit (const int *desc_ids, int n, int local_calls);
 int
 mono_wasm_jit_rebatch_unit (const int *desc_ids, int n, int local_calls)
 {
 	int ok;
 	wj_rebatch_table_calls = !local_calls;
+	wj_rebatch_unit_tag = 1;
 	ok = wj_rebatch_core (desc_ids, n, NULL, 0, NULL, NULL, NULL, NULL);
+	wj_rebatch_unit_tag = 0;
 	wj_rebatch_table_calls = 0;
 	return ok;
 }
@@ -1867,8 +1888,8 @@ wj_b4_partition (int *out_ngroups, int *out_ndesc, int *out_nedges, int *out_nes
 			WjRegEntry *re = wj_reg_at (i - 1);
 			WjBatchDesc *bt = re ? re->batch : NULL;
 			gint32 r0, ri, d0;
-			if (!bt || bt->n < 1)
-				continue;
+			if (!bt || bt->n < 1 || bt->unit)
+				continue;   /* a T1_UNIT unit is provisional: its members are free singletons to the plan */
 			d0 = bt->desc [0];
 			if (d0 < 1 || d0 > n)
 				continue;
@@ -2348,7 +2369,7 @@ mono_wasm_jit_b4_step (void)
 	gint32 *descs;
 	/* a merge may absorb whole groups, so the framed set is bounded at twice the planner's: 2 x B4_MAX members (R195:
 	 * 32 clean, 64 + 128 KB crashed) and 2 x B4_BYTES */
-	int n = 0, i, k, bytes = 0, ok, cap = MIN (2 * mono_wasm_jit_b4_max, WJ_BATCH_MAX), same = 1, ncopy = 0;
+	int n = 0, i, k, bytes = 0, ok, cap = MIN (2 * mono_wasm_jit_b4_max, WJ_BATCH_MAX), same = 1, ncopy = 0, nunit = 0;
 	int copies [WJ_B4_COPY_CAP];
 	WjBody *copy_bodies [WJ_B4_COPY_CAP];
 	gint32 *guard = NULL;
@@ -2480,9 +2501,11 @@ mono_wasm_jit_b4_step (void)
 		WjRegEntry *re = wj_reg_at (g->desc [i] - 1);
 		if (!re || !re->body || re->e <= 0 || re->f <= 0 || wj_desc_for_fslot (re->f) != g->desc [i])
 			continue;   /* re-registered or retired since the plan: leave it out */
-		if (re->batch && !mono_wasm_jit_b4_merge)
+		if (re->batch && !mono_wasm_jit_b4_merge && !re->batch->unit)
 			continue;   /* fresh groups only (R445): a member already framed stays where it is */
 		if (re->batch) {
+			/* B4_MERGE, or a T1_UNIT unit: the whole group comes along (rebatch refuses a split), so a unit member that
+			 * turned hot joins its edge group and takes its unit's siblings with it. */
 			if (!first) first = re->batch; else if (re->batch != first) same = 0;
 			for (k = 0; k < re->batch->n; ++k) {
 				int sd = re->batch->desc [k], j;
@@ -2574,6 +2597,11 @@ mono_wasm_jit_b4_step (void)
 			}
 		}
 	}
+	for (i = 0; i < n; ++i) {   /* MONO_WASM_JIT_T1_UNIT: members this framing takes out of a unit (counted if it lands) */
+		WjRegEntry *re = wj_reg_at (descs [i] - 1);
+		if (re && re->batch && re->batch->unit)
+			nunit++;
+	}
 	{ extern int mono_wasm_jit_img_dispatch;   /* G: the first group of at least 32 members framed becomes the image */
 	  wj_img_want = mono_wasm_jit_img_dispatch && !mono_wasm_jit_img_batch && n >= 32; }
 	ok = ncopy > 0 ? wj_rebatch_core (descs, n, copies, ncopy, guard, copy_bodies, NULL, NULL)
@@ -2599,6 +2627,8 @@ mono_wasm_jit_b4_step (void)
 	}
 	mono_wasm_jit_counters [WJC_B4_FRAMED]++;
 	mono_wasm_jit_add (WJC_B4_MEMBERS, n);
+	if (nunit)
+		mono_wasm_jit_add (WJC_T1U_ABSORBED, nunit);
 	k = descs [0];
 	g_free (descs);
 	return k;
