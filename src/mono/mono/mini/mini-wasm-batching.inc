@@ -84,13 +84,40 @@ wj_reframe_forget (WjBatchDesc *b)
 	}
 }
 
-/* Is the oldest deferred group due (its interval passed)? */
+/* A group's hold before its deferred re-frame: MONO_WASM_JIT_REFRAME_MS plus up to a quarter of it, by the group's
+ * generation. One plan frames every group within seconds, and the same hold made them all fall due in the same few drainer
+ * visits -- a 1,024-member re-frame is 180-355 ms on the draining thread and an adoption on every worker (review
+ * 2026-12-06). */
+static gint64
+wj_reframe_hold (WjBatchDesc *b)
+{
+	extern int mono_wasm_jit_reframe_ms;
+	gint64 h = mono_wasm_jit_reframe_ms;
+	if (h >= 4)
+		h += (gint64) ((b->generation * 2654435761u) % (guint32) (h / 4));
+	return h;
+}
+
+/* The first deferred group whose hold has passed, or -1. */
+static int
+wj_reframe_due_index (void)
+{
+	extern int mono_wasm_jit_reframe_ms;
+	gint64 now;
+	int q;
+	if (wj_reframe_npend <= 0 || mono_wasm_jit_reframe_ms <= 0)
+		return -1;
+	now = mono_msec_ticks ();
+	for (q = 0; q < wj_reframe_npend; ++q)
+		if (now - wj_reframe_pend [q]->framed_ms >= wj_reframe_hold (wj_reframe_pend [q]))
+			return q;
+	return -1;
+}
+
 static gboolean
 wj_reframe_due (void)
 {
-	extern int mono_wasm_jit_reframe_ms;
-	return wj_reframe_npend > 0 && mono_wasm_jit_reframe_ms > 0 &&
-		mono_msec_ticks () - wj_reframe_pend [0]->framed_ms >= mono_wasm_jit_reframe_ms;
+	return wj_reframe_due_index () >= 0;
 }
 
 int mono_wasm_jit_img_on (void);
@@ -1198,7 +1225,7 @@ mono_wasm_jit_refresh_batch (int desc_id, void **out_bytes, int *out_len, gboole
 		/* MONO_WASM_JIT_REFRAME_MS: a large group is re-framed at most once an interval, taking every deferred member */
 		extern int mono_wasm_jit_reframe_ms;
 		WjBatchDesc *b = re->batch;
-		if (allow_defer && mono_wasm_jit_reframe_ms > 0 && b->n >= WJ_REFRAME_MIN && mono_msec_ticks () - b->framed_ms < mono_wasm_jit_reframe_ms &&
+		if (allow_defer && mono_wasm_jit_reframe_ms > 0 && b->n >= WJ_REFRAME_MIN && mono_msec_ticks () - b->framed_ms < wj_reframe_hold (b) &&
 		    (b->reframe_due || wj_reframe_npend < WJ_REFRAME_PEND_MAX)) {
 			if (!b->reframe_due) {
 				b->reframe_due = 1;
@@ -2379,11 +2406,12 @@ mono_wasm_jit_b4_step (void)
 	while (wj_reframe_due ()) {
 		/* MONO_WASM_JIT_REFRAME_MS: one re-frame takes every member re-emitted since the group's framing (refresh_batch
 		 * deferred them). The image stays the image (wj_rebatch_core's wj_img_same). */
-		WjBatchDesc *b = wj_reframe_pend [0];
+		int qd = wj_reframe_due_index ();
+		WjBatchDesc *b = wj_reframe_pend [qd];
 		WjRegEntry *r0;
 		int bn = b->n, ok, first, q;
 		gint32 *bdescs;
-		for (q = 1; q < wj_reframe_npend; ++q)
+		for (q = qd + 1; q < wj_reframe_npend; ++q)
 			wj_reframe_pend [q - 1] = wj_reframe_pend [q];
 		wj_reframe_npend--;
 		b->reframe_due = 0;   /* a failed re-frame below lets the next deferral queue it again */

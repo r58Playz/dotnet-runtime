@@ -2693,7 +2693,8 @@ int mono_wasm_jit_img_dispatch = 0;
  * An hour since 2026-12-04, with CONSOL_MAX / CONSOL_BYTES at 1024 / 4 MB (below): at 60 s the 1,024-member groups
  * re-framed every minute on the thread that adopts them, 347-355 ms each on the N100's core, and a freshly framed group
  * runs V8's baseline code until tier-up (g35: mctick +2.4% cycles against 256 / 2 MB). Held for the hour, nothing re-frames
- * in a bench run, and promotions after the settle keep their group's code. */
+ * in a bench run, and promotions after the settle keep their group's code. Each group's hold is this plus up to a quarter
+ * more, by its generation (mini-wasm-batching.inc wj_reframe_hold), so the groups one plan framed do not fall due at once. */
 int mono_wasm_jit_reframe_ms = 3600000;
 /* MONO_WASM_JIT_CONSOL=<pct> (plan v3, findings M70/M71): one-shot hot-set consolidation. B4 frames nothing until the tier
  * SETTLES -- over the last MONO_WASM_JIT_CONSOL_WINDOWS windows of MONO_WASM_JIT_CONSOL_WIN tier-2-body samples together, the
