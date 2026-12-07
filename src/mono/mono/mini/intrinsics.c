@@ -1225,8 +1225,13 @@ mini_emit_inst_for_method (MonoCompile *cfg, MonoMethod *cmethod, MonoMethodSign
 				ERROR_DECL (hash_err);
 				slow_m = mono_class_get_method_from_name_checked (runtime_helpers_class, "InternalGetHashCode", 1, 0, hash_err);
 				mono_error_cleanup (hash_err);
+			} else {
+				/* TryGetHashCode's slow path is TryGetHashCode itself, not 0: an object that has a hash and was then
+				 * locked keeps the hash in its inflated monitor (mono_object_try_get_hash_internal), and 0 there made
+				 * ConditionalWeakTable miss the key and add it again (review 2026-12-06) */
+				slow_m = cmethod;
 			}
-			if (try_only || slow_m) {
+			if (slow_m) {
 				MonoBasicBlock *slow_bb, *end_bb;
 				MonoInst *var, *hins, *store, *sres;
 				int lw = alloc_preg (cfg), st = alloc_ireg (cfg), h = alloc_ireg (cfg);
@@ -1244,10 +1249,17 @@ mini_emit_inst_for_method (MonoCompile *cfg, MonoMethod *cmethod, MonoMethodSign
 				EMIT_NEW_TEMPSTORE (cfg, store, var->inst_c0, hins);
 				MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_BR, end_bb);
 				MONO_START_BB (cfg, slow_bb);
-				if (try_only)
+				if (try_only) {
+					/* null: 0 without the call, as the method answers */
+					MonoBasicBlock *call_bb;
+					NEW_BBLOCK (cfg, call_bb);
 					EMIT_NEW_ICONST (cfg, sres, 0);
-				else
-					sres = mono_emit_method_call (cfg, slow_m, args, NULL);
+					EMIT_NEW_TEMPSTORE (cfg, store, var->inst_c0, sres);
+					MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, args [0]->dreg, 0);
+					MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_PBEQ, end_bb);
+					MONO_START_BB (cfg, call_bb);
+				}
+				sres = mono_emit_method_call (cfg, slow_m, args, NULL);
 				EMIT_NEW_TEMPSTORE (cfg, store, var->inst_c0, sres);
 				MONO_START_BB (cfg, end_bb);
 				EMIT_NEW_TEMPLOAD (cfg, ins, var->inst_c0);
