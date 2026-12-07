@@ -3591,10 +3591,10 @@ int mono_wasm_jit_imethod_tier_want (gpointer p);
 int
 mono_wasm_jit_imethod_tier_want (gpointer p)
 {
-	extern int mono_wasm_jit_osr_req_il (void);
+	extern int mono_wasm_jit_osr_req_il (void), mono_wasm_jit_osr_req_tier (void);
 	InterpMethod *im = p ? interp_imethod_current ((InterpMethod *) p, TRUE) : NULL;
 	if (mono_wasm_jit_osr_req_il () >= 0)
-		return 2;   /* MONO_WASM_JIT_OSR: an OSR body is a tier-2 compile */
+		return mono_wasm_jit_osr_req_tier ();   /* MONO_WASM_JIT_OSR: the tier the transfer asked for */
 	return (im && (im->wasm_jit_t2_want || im->wasm_jit_tier == 2)) ? 2 : 1;
 }
 
@@ -14538,7 +14538,7 @@ mono_interp_profiler_raise_tail_call (InterpFrame *frame, MonoMethod *new_method
  * patchpoint, NEVER FREED: a tier-1 body bakes its address (the countdown word is its first field). The InterpMethod is the
  * canonical one (mono_interp_get_imethod); InterpMethods are never freed on this workload, and a body swap retires one
  * rather than reusing it, which the transfer checks. */
-extern int mono_wasm_jit_osr, mono_wasm_jit_osr_interp_count, mono_wasm_jit_osr_t1_count, mono_wasm_jit_osr_max;
+extern int mono_wasm_jit_osr, mono_wasm_jit_osr_interp_count, mono_wasm_jit_osr_t1_count, mono_wasm_jit_osr_max, mono_wasm_jit_osr_max_il;
 extern gboolean mono_wasm_jit_osr_scan (MonoMethod *method, MonoMethodHeader *header, guint8 *headers, gboolean in_try, const char **why);
 extern void mono_wasm_jit_thread_state_note (void);
 extern int mono_wasm_jit_verbose;
@@ -14550,6 +14550,7 @@ typedef struct {
 	int il_offset;
 	int desc, e, f;          /* the OSR body's descriptor and slots once ready */
 	int nlocals, size;
+	int tier;                /* the body's policy: 1 asked by an interpreter frame, 2 by a tier-1 one (wj_osr_compile) */
 	guint32 *offs;           /* mono_wasm_jit_osr_layout */
 	MonoMethodHeader *ih;    /* the interpreter's header for its stackval copies (wj_osr_from_interp); kept */
 	gboolean checked;        /* the interpreter checked this header's eligibility (mono_wasm_jit_osr_scan) */
@@ -14586,6 +14587,16 @@ int
 mono_wasm_jit_osr_req_il (void)
 {
 	return wj_osr_req ? wj_osr_req->il_offset : -1;
+}
+
+/* ... and its tier (mono_wasm_jit_imethod_tier_want): the ordinary tier-1 policy for an interpreter frame's body -- the
+ * method was cold until this loop, and tier 2's inlining on a big once-run method made mono_optimize_branches, quadratic
+ * in blocks, spin for minutes at mctick's server start (2026-12-07) -- and tier 2 for a tier-1 frame's */
+int mono_wasm_jit_osr_req_tier (void);
+int
+mono_wasm_jit_osr_req_tier (void)
+{
+	return wj_osr_req ? wj_osr_req->tier : 1;
 }
 
 /* The entry for (IM, IL_OFFSET), made on first use with its layout from HEADER (NULL: the interpreter's header is
@@ -14653,7 +14664,7 @@ mono_wasm_jit_osr_budget_addr (gpointer entry)
 /* Compile E's OSR body (the ordinary compile section: wj_compiling, the H3 epoch). 1 = ready; 0 = not now (another
  * compile holds the section, or a retriable failure); -1 = refused for good (E->why). */
 static int
-wj_osr_compile (WjOsrEntry *e)
+wj_osr_compile (WjOsrEntry *e, int tier)
 {
 	extern void mono_wasm_force_compile (MonoMethod *m, MonoWasmJitResult *out);
 	extern gboolean mono_wasm_jit_method_denied (MonoMethod *m);
@@ -14673,6 +14684,7 @@ wj_osr_compile (WjOsrEntry *e)
 		return e->state;
 	}
 	memset (&r, 0, sizeof (r));
+	e->tier = tier;
 	wj_osr_req = e;
 	mono_wasm_jit_snap_begin (e->method);
 	mono_wasm_force_compile (e->method, &r);
@@ -14715,7 +14727,7 @@ wj_osr_refuse (WjOsrEntry *e, const char *why)
 
 /* E's body admitted and live on this thread: its e-slot (WANT_E) or f-slot, compiling it first if need be; 0 = not now */
 static int
-wj_osr_ready (WjOsrEntry *e, gboolean want_e)
+wj_osr_ready (WjOsrEntry *e, gboolean want_e, int tier)
 {
 	extern int mono_wasm_jit_admit_live (int desc_id);
 	extern int mono_wasm_jit_slot_live (int slot);
@@ -14732,7 +14744,7 @@ wj_osr_ready (WjOsrEntry *e, gboolean want_e)
 			e->budget = G_MAXINT32;
 			return 0;
 		}
-		r = wj_osr_compile (e);
+		r = wj_osr_compile (e, tier);
 		if (r < 0) {
 			wj_osr_refuse (e, e->why ? e->why : "compile failed");
 			return 0;
@@ -14741,6 +14753,12 @@ wj_osr_ready (WjOsrEntry *e, gboolean want_e)
 			mono_wasm_jit_count (WJC_OSR_BUSY);
 			return 0;
 		}
+	}
+	if (e->tier < tier) {
+		/* a tier-1 frame gains nothing from a body an interpreter frame had compiled at the tier-1 policy */
+		mono_wasm_jit_count (WJC_OSR_TIER_LOW);
+		e->budget = G_MAXINT32;
+		return 0;
 	}
 	if (!mono_wasm_jit_admit_live (e->desc)) {
 		mono_wasm_jit_count (WJC_OSR_NOT_LIVE);
@@ -14787,7 +14805,7 @@ mono_wasm_jit_osr_prepare (gpointer entry)
 	int f;
 	mono_wasm_jit_count (WJC_OSR_T1_TRIES);
 	e->budget = mono_wasm_jit_osr_t1_count;
-	f = wj_osr_ready (e, FALSE);
+	f = wj_osr_ready (e, FALSE, 2);
 	if (f <= 0)
 		return NULL;
 	wj_osr_state_ready (e->size);
@@ -14881,6 +14899,10 @@ wj_osr_from_interp (InterpFrame *frame, int bb_index)
 			wj_osr_refuse (e, "no interpreter header");
 			return 0;
 		}
+		if (h->code_size > (guint32) mono_wasm_jit_osr_max_il) {
+			wj_osr_refuse (e, "over MONO_WASM_JIT_OSR_MAX_IL");
+			return 0;
+		}
 		hdrs = (guint8 *) g_malloc0 (MAX (1, h->code_size));
 		ok = mono_wasm_jit_osr_scan (im->method, h, hdrs, TRUE, &why) && (guint32) il < h->code_size && hdrs [il];
 		g_free (hdrs);
@@ -14891,7 +14913,7 @@ wj_osr_from_interp (InterpFrame *frame, int bb_index)
 		e->checked = TRUE;
 	}
 	mono_wasm_jit_count (WJC_OSR_INTERP_TRIES);
-	eslot = wj_osr_ready (e, TRUE);
+	eslot = wj_osr_ready (e, TRUE, 1);
 	if (eslot <= 0)
 		return 0;
 	st = wj_osr_state_ready (e->size);

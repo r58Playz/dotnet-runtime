@@ -1662,6 +1662,7 @@ enum {
 	WJC_OSR_INTERP_TRIES,        /* MONO_WASM_JIT_OSR & 1: interpreter patchpoints that asked for an OSR body */
 	WJC_OSR_INTERP_ENTERED,      /* ... of them, activations that ran on in it */
 	WJC_MOD_GC_FORCED,           /* MONO_WASM_JIT_MODFREE_GC (an instrument): forced V8 collections on workers */
+	WJC_OSR_TIER_LOW,            /* MONO_WASM_JIT_OSR: tier-1 transfers declined (the body is a tier-1-policy one) */
 	WJC_MAX
 };
 
