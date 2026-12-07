@@ -17,6 +17,8 @@ bench/
                       teavm-patch/ (build-time bytecode patches), web/, build.sh, build-teavm.sh
   mcgen/              Minecraft 26.2's world generation, over mctick's sources: src/ (all arms), src-jvm/, src-teavm/,
                       build.sh
+  dnperf/             dotnet/performance's MicroBenchmarks in a browser page: chrome-engine.mjs (a BenchmarkDotNet
+                      wasm engine), benchmark-main.mjs (BDN's main.mjs template + hooks), mt-shim/ (see "dnperf")
 ```
 
 ## jbox2d
@@ -197,3 +199,22 @@ section. Each patch file starts with a paragraph saying what it changes and in w
 |---|---|---|
 | `seg` | sgen marksweep's layout: objects up to 8 KB bump-allocated in 64 KB blocks of one size class (23 classes) | mctick on Gracemont: L1D misses +7%, field miss rate 6.4 -> 7.5%, cycles level (g52, findings "tvseg") |
 | `gccount` | stock allocation plus `seg`'s collection counter: its control | |
+
+## dnperf
+
+dotnet/performance's MicroBenchmarks, run by BenchmarkDotNet as that repo's CI runs them, with every wasm arm in the pinned
+Chrome instead of d8 / node (findings M96, `runs/2026-12-06-dnperf`, whose `run-arm.sh` is the launcher and names each
+arm's SDK, packs and knobs). Pass BDN
+
+```
+--wasmEngine <bench/dnperf/chrome-engine.mjs> --wasmMainJsTemplate <bench/dnperf/benchmark-main.mjs>
+```
+
+and for a multithreaded mono runtime (ours) `--msbuild-arguments /p:WasmEnableThreads=true
+/p:CustomAfterMicrosoftCommonTargets=<bench/dnperf/mt-shim/BdnMtShim.targets>` with `WJB_MT_SHIM=1`: BDN's main.mjs
+delivers host messages through a synchronous JSExport, which a multithreaded runtime refuses on the page thread.
+chrome-engine.mjs's header lists its environment (`WJB_RUNTIME_OPTIONS`, `WJB_ENV`, `WJB_CONFIG`, `WJB_JIT_DUMP`,
+`WJB_TRACE`, ...). Two traps it documents: CoreCLR's per-assembly R2R deadlocks the page at load unless
+`WJB_CONFIG={"maxParallelDownloads":4}`, and the page clock is 5 us granular, so BDN's pilot overflows on near-empty
+cases (`Operations < 0` in a case's pilot measurements: not a measurement).
+

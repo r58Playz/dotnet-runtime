@@ -1,0 +1,7 @@
+<Project>
+  <!-- CustomAfterMicrosoftCommonTargets for the ours arm (run-arm.sh): adds BdnMtShim.cs to BenchmarkDotNet's generated
+       browser project (.bdn/<id>/gen.csproj) and to nothing else the build reaches (MicroBenchmarks itself). -->
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'gen' and '$(RuntimeIdentifier)' == 'browser-wasm'">
+    <Compile Include="$(MSBuildThisFileDirectory)BdnMtShim.cs" />
+  </ItemGroup>
+</Project>
