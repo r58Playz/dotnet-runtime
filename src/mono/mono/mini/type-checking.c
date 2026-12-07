@@ -901,6 +901,9 @@ wj_cc_type_erased (MonoType *t)
 static void
 wj_cc_reset (MonoCompile *cfg)
 {
+	/* the key alone cannot tell two compiles apart -- a compile restarted at once (the gshared-failure restart, the
+	 * downgrade retries in mono_wasm_force_compile) gets a fresh cfg very likely at the freed one's address, for the same
+	 * method, and would read the old compile's instruction-keyed entries; mono_wasm_jit_cast_elim_begin clears per compile */
 	if (wj_cc_cfg == cfg && wj_cc_method == cfg->method)
 		return;
 	wj_cc_cfg = cfg;
@@ -910,6 +913,17 @@ wj_cc_reset (MonoCompile *cfg)
 	if (wj_cc_why) g_hash_table_remove_all (wj_cc_why); else wj_cc_why = g_hash_table_new (NULL, NULL);
 	if (wj_cc_elem) g_hash_table_remove_all (wj_cc_elem); else wj_cc_elem = g_hash_table_new (NULL, NULL);
 	if (wj_cc_as) g_hash_table_remove_all (wj_cc_as); else wj_cc_as = g_hash_table_new (NULL, NULL);
+}
+
+/* mini.c, the start of every wasm compile: forget the previous compile's tables (review 2026-12-06: entries keyed by
+ * MonoInst * outlived a compile whose cfg the next one reused, and could hand a new instruction an old class) */
+void mono_wasm_jit_cast_elim_begin (MonoCompile *cfg);
+void
+mono_wasm_jit_cast_elim_begin (MonoCompile *cfg)
+{
+	wj_cc_cfg = NULL;
+	wj_cc_method = NULL;
+	wj_cc_reset (cfg);
 }
 
 /* method-to-ir.c, field_access_end: VAL is what an ldfld / ldsfld of a field of type FTYPE pushed. MonoInst.klass is
@@ -1420,7 +1434,7 @@ gint32 mono_wasm_jit_cast_movechk_proved;
 static gboolean
 wj_md_move_checked (WjCcMd *m, MonoClass *klass, MonoInst *k, MonoBasicBlock *kb)
 {
-	int u, i, kpos = -1, pos;
+	int u, i;
 	MonoInst *x;
 	if (!m->casts || !m->ndef || !m->def || k->sreg1 < 0 || k->sreg1 >= m->nv)
 		return FALSE;
@@ -1435,14 +1449,13 @@ wj_md_move_checked (WjCcMd *m, MonoClass *klass, MonoInst *k, MonoBasicBlock *kb
 		if (p->ins->opcode != OP_CASTCLASS || p->root != u || !p->ins->klass || !wj_cc_proves (klass, p->ins->klass))
 			continue;
 		if (p->bb == kb) {
-			if (kpos < 0) {
-				pos = 0;
-				MONO_BB_FOR_EACH_INS (kb, x) {
-					if (x == k) { kpos = pos; break; }
-					pos++;
-				}
+			/* the block's order NOW, not p->pos: that was counted before wj_md_sink inserted checks into this block, and
+			 * a cast after K could read as before it (review 2026-12-06) */
+			dom = FALSE;
+			MONO_BB_FOR_EACH_INS (kb, x) {
+				if (x == p->ins) { dom = TRUE; break; }
+				if (x == k) break;
 			}
-			dom = kpos >= 0 && p->pos < kpos;
 		} else {
 			dom = m->dom && ((m->dom [(gsize) kb->block_num * m->words + p->bb->block_num / 64] >> (p->bb->block_num % 64)) & 1);
 		}

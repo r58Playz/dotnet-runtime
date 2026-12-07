@@ -3548,6 +3548,9 @@ mini_method_compile (MonoMethod *method, guint32 opts, JitFlags flags, int parts
 		if (cfg->method && cfg->method->name && ((flags & JIT_FLAG_WASM_FORCE) || mono_wasm_jit_name_targeted (cfg->method->name))
 			&& !mono_wasm_jit_name_denied (cfg->method->name)) {
 			cfg->compile_wasm = TRUE;
+#ifdef HOST_BROWSER   /* type-checking.c defines it for the browser only; this file also links into mono-aot-cross */
+			{ extern void mono_wasm_jit_cast_elim_begin (MonoCompile *cfg); mono_wasm_jit_cast_elim_begin (cfg); }
+#endif
 			/* Forced (auto-JIT / virtual-miss) vs name-targeted bring-up: the in-emitter raw-indirect bail
 			 * (mini-wasm.c) only fires on the forced path. Per-compile, so a nested compile starts clean. */
 			cfg->wasm_jit_forced = (flags & JIT_FLAG_WASM_FORCE) ? 1 : 0;
