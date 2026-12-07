@@ -2104,7 +2104,7 @@ mono_wasm_jit_b4_plan (void)
 			(long long) wj_b4_copy_bytes, (int) wj_b4_ncopyref, (long long) wj_b4_copy_inval,
 			(long long) wj_b4_copy_stale, (long long) wj_b4_copy_dropped, (long long) wj_b4_copy_refull,
 			(long long) wj_b4_copy_exportfail, (long long) wj_b4_copy_depchecked, (long long) wj_b4_copy_undeclared); }
-		printf ("[wasm-jit b4] asm: co-member calls kept indirect on a functype mismatch=%lld | local through another slot=%lld\n",
+		printf ("[wasm-jit b4] asm: co-member calls kept indirect on a functype mismatch=%lld | local through another slot=%lld (that slot admitted as a dependency)\n",
 			(long long) wj_asm_member_type_mismatch, (long long) wj_asm_member_other_slot);
 	}
 	for (k = 0; k < ng && k < 6; ++k) {

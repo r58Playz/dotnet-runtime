@@ -6008,10 +6008,14 @@ wj_asm_resolve_body (const WasmBuf *b, WasmRelocFix *fix, guint32 ti_base, int s
 					mono_wasm_jit_counters [WJC_S1_GUARDED]++;
 				}
 				st->nlocal++;
-				/* ...EXCEPT a call into a private copy (B4 leaf copies, R452): this module does NOT install that f-slot,
-				 * and it is exactly what the guarded fallback calls once the guard is set -- so it is admitted like any
-				 * other dependency, or the fallback lands on the placeholder. */
-				if (pol->nexport > 0 && member >= pol->nexport)
+				/* ...EXCEPT where the guarded fallback calls a slot this module does not install: a call into a private
+				 * copy (B4 leaf copies, R452), and a site that baked ANOTHER slot than the member's own -- a tier-1 caller
+				 * compiled before its callee had an f-slot bakes a lazy pool slot (mini-wasm-lazy.inc), and a T1_UNIT
+				 * unit then frames both. The fallback is `i32.const <the site's slot>; call_indirect`, so that slot is
+				 * admitted like any other dependency, or it lands on the placeholder: T1_UNIT=16 with local calls trapped
+				 * `function signature mismatch` at mctick boot in UnixFileDispatcherImpl.pread -> pread0, 4 of 4
+				 * (2026-12-07, runs/2026-12-07-t1). */
+				if ((pol->nexport > 0 && member >= pol->nexport) || mem [member].f_slot != (int) r->table_index)
 					wj_asm_deps_add (dp, (int) r->table_index, wj_functype_hash (&self_types [r->tpool]),
 					                 (MonoMethod *) r->sym);
 				continue;   /* module-local: no dependency, nothing to admit */

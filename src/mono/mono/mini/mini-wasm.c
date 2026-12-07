@@ -5172,21 +5172,35 @@ wj_modfree_census_print (void)
 		for (i = 0; i < MIN (h->n, WJ_MOD_HOLDERS); ++i)
 			g_hash_table_insert (per, h->tid [i], GINT_TO_POINTER (GPOINTER_TO_INT (g_hash_table_lookup (per, h->tid [i])) + 1));
 	}
-	printf ("[wasm-jit modfree] superseded but held: %d modules, %d (pthread, instance) pairs, by %d pthreads of %d that installed any\n",
-		sup, pairs, (int) g_hash_table_size (per), (int) g_hash_table_size (wj_mod_threads));
-	g_hash_table_iter_init (&it, per);
-	i = 0;
-	while (g_hash_table_iter_next (&it, &k, &v) && i++ < 12) {
-		WjModThread *t = (WjModThread *) g_hash_table_lookup (wj_mod_threads, k);
-		printf ("[wasm-jit modfree]   pthread %p holds %d superseded%s%s: up %.1f s, last drain %s%.1f s ago, last install %.1f s ago\n",
-			k, GPOINTER_TO_INT (v), t && t->is_main ? " (main browser thread)" : "", t && t->exited ? " (exited)" : "",
-			t ? (double) (now - t->first_ms) / 1000.0 : -1.0, t && !t->last_drain_ms ? "never, " : "",
-			t && t->last_drain_ms ? (double) (now - t->last_drain_ms) / 1000.0 : 0.0,
-			t ? (double) (now - t->last_install_ms) / 1000.0 : -1.0);
+	{
+		/* copied out under the lock, printed after it: a worker's stdout may be proxied to the page */
+		int nthreads = (int) g_hash_table_size (wj_mod_threads), nper = (int) g_hash_table_size (per), nrow = 0;
+		WjModThread rows [12];
+		int held [12];
+		g_hash_table_iter_init (&it, per);
+		while (g_hash_table_iter_next (&it, &k, &v) && nrow < 12) {
+			WjModThread *t = (WjModThread *) g_hash_table_lookup (wj_mod_threads, k);
+			if (t)
+				rows [nrow] = *t;
+			else
+				memset (&rows [nrow], 0, sizeof (WjModThread));
+			rows [nrow].tid = k;
+			held [nrow++] = GPOINTER_TO_INT (v);
+		}
+		mono_os_mutex_unlock (&wj_mod_lock);
+		g_hash_table_destroy (per);
+		g_free (cur);
+		printf ("[wasm-jit modfree] superseded but held: %d modules, %d (pthread, instance) pairs, by %d pthreads of %d that installed any\n",
+			sup, pairs, nper, nthreads);
+		for (i = 0; i < nrow; ++i) {
+			WjModThread *t = &rows [i];
+			printf ("[wasm-jit modfree]   pthread %p holds %d superseded%s%s: up %.1f s, last drain %s%.1f s ago, last install %.1f s ago\n",
+				t->tid, held [i], t->is_main ? " (main browser thread)" : "", t->exited ? " (exited)" : "",
+				t->first_ms ? (double) (now - t->first_ms) / 1000.0 : -1.0, !t->last_drain_ms ? "never, " : "",
+				t->last_drain_ms ? (double) (now - t->last_drain_ms) / 1000.0 : 0.0,
+				t->last_install_ms ? (double) (now - t->last_install_ms) / 1000.0 : -1.0);
+		}
 	}
-	mono_os_mutex_unlock (&wj_mod_lock);
-	g_hash_table_destroy (per);
-	g_free (cur);
 }
 
 /* The stored bodies now, for the stats dump's [wasm-jit bodies] line. */

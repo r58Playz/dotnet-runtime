@@ -14600,48 +14600,70 @@ mono_wasm_jit_osr_req_tier (void)
 }
 
 /* The entry for (IM, IL_OFFSET), made on first use with its layout from HEADER (NULL: the interpreter's header is
- * fetched). NULL when OSR is off or the method is refused. */
+ * fetched). NULL when OSR is off or the method is refused.
+ * WJ_OSR_LOCK COVERS TABLE OPERATIONS ONLY. It is a raw mutex, so a waiter blocks in the RUNNING state, where a
+ * stop-the-world cannot suspend it; anything under it that can reach a GC-safe transition (a header fetch, which can
+ * run IKVM's lazy body generation; mono_type_size, which can initialise a class under the coop loader lock) would let
+ * the holder park while waiters block the collection (CLAUDE.md, "Nothing that blocks properly is safe under a JIT
+ * lock"). So the header and the layout are computed first, and a racing thread's duplicate is discarded (leaked). */
+static WjOsrEntry *
+wj_osr_entry_find_locked (InterpMethod *im, int il_offset)
+{
+	GSList *l;
+	for (l = (GSList *) g_hash_table_lookup (wj_osr_tab, im); l; l = l->next)
+		if (((WjOsrEntry *) l->data)->il_offset == il_offset)
+			return (WjOsrEntry *) l->data;
+	return NULL;
+}
+
 static WjOsrEntry *
 wj_osr_entry_get (InterpMethod *im, MonoMethod *method, MonoMethodHeader *header, int il_offset)
 {
 	extern int mono_wasm_jit_osr_layout (MonoMethodHeader *header, guint32 *offs);
-	GSList *l;
-	WjOsrEntry *e = NULL;
+	WjOsrEntry *e, *ne;
+	MonoMethodHeader *h = header;
 	if (!im || !method)
 		return NULL;
 	wj_osr_lock_init ();
 	mono_os_mutex_lock (&wj_osr_lock);
-	for (l = (GSList *) g_hash_table_lookup (wj_osr_tab, im); l; l = l->next)
-		if (((WjOsrEntry *) l->data)->il_offset == il_offset) {
-			e = (WjOsrEntry *) l->data;
-			break;
-		}
-	if (!e) {
+	e = wj_osr_entry_find_locked (im, il_offset);
+	mono_os_mutex_unlock (&wj_osr_lock);
+	if (e)
+		return e;
+	if (!h) {
 		ERROR_DECL (error);
-		MonoMethodHeader *h = header;
-		if (!h) {
-			h = im->bound_header ? im->bound_header : mono_method_get_header_internal (method, error);
-			if (!is_ok (error)) {
-				mono_error_cleanup (error);
-				h = NULL;
-			}
+		h = im->bound_header ? im->bound_header : mono_method_get_header_internal (method, error);
+		if (!is_ok (error)) {
+			mono_error_cleanup (error);
+			return NULL;
 		}
-		if (h) {
-			e = g_new0 (WjOsrEntry, 1);
-			e->im = im;
-			e->method = method;
-			e->il_offset = il_offset;
-			e->nlocals = h->num_locals;
-			e->offs = g_new0 (guint32, MAX (1, h->num_locals));
-			e->size = mono_wasm_jit_osr_layout (h, e->offs);
-			e->budget = mono_wasm_jit_osr_t1_count;
-			if (!header)
-				e->ih = h;   /* fetched for the interpreter, which reads its local types at every transfer */
-			g_hash_table_insert (wj_osr_tab, im, g_slist_prepend ((GSList *) g_hash_table_lookup (wj_osr_tab, im), e));
-			mono_wasm_jit_count (WJC_OSR_ENTRIES);
-		}
+		if (!h)
+			return NULL;
+	}
+	ne = g_new0 (WjOsrEntry, 1);
+	ne->im = im;
+	ne->method = method;
+	ne->il_offset = il_offset;
+	ne->nlocals = h->num_locals;
+	ne->offs = g_new0 (guint32, MAX (1, h->num_locals));
+	ne->size = mono_wasm_jit_osr_layout (h, ne->offs);
+	ne->budget = mono_wasm_jit_osr_t1_count;
+	if (!header)
+		ne->ih = h;   /* fetched for the interpreter, which reads its local types at every transfer */
+	mono_os_mutex_lock (&wj_osr_lock);
+	e = wj_osr_entry_find_locked (im, il_offset);
+	if (!e) {
+		g_hash_table_insert (wj_osr_tab, im, g_slist_prepend ((GSList *) g_hash_table_lookup (wj_osr_tab, im), ne));
+		e = ne;
+		ne = NULL;
 	}
 	mono_os_mutex_unlock (&wj_osr_lock);
+	if (ne) {
+		g_free (ne->offs);   /* never published */
+		g_free (ne);
+	} else {
+		mono_wasm_jit_count (WJC_OSR_ENTRIES);
+	}
 	return e;
 }
 
@@ -14882,19 +14904,19 @@ wj_osr_from_interp (InterpFrame *frame, int bb_index)
 		 * before interning is checked here once per entry */
 		ERROR_DECL (error);
 		const char *why = NULL;
-		MonoMethodHeader *h;
+		MonoMethodHeader *h = e->ih;
 		guint8 *hdrs;
 		gboolean ok;
-		mono_os_mutex_lock (&wj_osr_lock);
-		if (!e->ih) {
-			e->ih = im->bound_header ? im->bound_header : mono_method_get_header_internal (im->method, error);
+		if (!h) {
+			/* outside wj_osr_lock (wj_osr_entry_get has why); a racing thread stores the same header */
+			h = im->bound_header ? im->bound_header : mono_method_get_header_internal (im->method, error);
 			if (!is_ok (error)) {
 				mono_error_cleanup (error);
-				e->ih = NULL;
+				h = NULL;
 			}
+			if (h)
+				e->ih = h;
 		}
-		h = e->ih;
-		mono_os_mutex_unlock (&wj_osr_lock);
 		if (!h || h->num_locals != e->nlocals) {
 			wj_osr_refuse (e, "no interpreter header");
 			return 0;
