@@ -510,6 +510,7 @@ again:
 	if (wj_my_ack && wj_rv_retry_n == 0)
 		mono_atomic_store_i32 (wj_my_ack, wj_local_epoch);
 	wj_draining = 0;
+	wj_mod_note_drain ();
 	wj_modfree_gc ();
 
 	mono_wasm_jit_counters [WJC_RV_DRAIN]++;

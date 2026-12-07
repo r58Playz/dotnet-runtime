@@ -721,7 +721,8 @@ mono_wasm_jit_dump_stats (void)
 		"table still reaches, current modules included) | exit slots reset=%lld (exit_release=%d) | forced GCs=%lld (modfree_gc=%d)\n",
 		WJC_(WJC_MOD_HELD), WJC_(WJC_MOD_DROPPED), WJC_(WJC_MOD_EXIT_DROPPED),
 		WJC_(WJC_MOD_HELD) - WJC_(WJC_MOD_DROPPED) - WJC_(WJC_MOD_EXIT_DROPPED), WJC_(WJC_MOD_EXIT_SLOTS), mono_wasm_jit_exit_release,
-		WJC_(WJC_MOD_GC_FORCED), mono_wasm_jit_modfree_gc); }
+		WJC_(WJC_MOD_GC_FORCED), mono_wasm_jit_modfree_gc);
+	  wj_modfree_census_print (); }
 	printf ("[wasm-jit bounds] closure_max=%lld install_budget_out=%lld walk_gc_pending=%lld"
 		" | rv_retry ok=%lld maxn=%lld full=%lld dropped=%lld try_max=%lld"
 		" | worker_slots=%lld full=%lld | retired=%lld freed=%lld reclaims=%lld depth_max=%lld | payload_torn=%lld"

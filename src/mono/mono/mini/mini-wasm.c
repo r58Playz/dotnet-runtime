@@ -30,6 +30,7 @@ static int mono_wasm_debug_level = 0;
  * allocation of that state; defined after the .inc files, where every array it frees is declared. */
 #ifdef HOST_BROWSER
 static void wj_thread_state_note (void);
+static void wj_modfree_census_print (void);   /* MODFREE: defined after the registry */
 #else
 static inline void wj_thread_state_note (void) {}
 #endif
@@ -41,6 +42,7 @@ static inline void wj_thread_state_note (void) {}
 int mono_wasm_jit_get_callee_fslot (MonoMethod *m); /* interp/transform.c */
 #ifdef HOST_BROWSER
 #include <emscripten.h>
+#include <emscripten/threading.h>   /* emscripten_is_main_browser_thread: the modfree census */
 int mono_jiterp_allocate_table_entry (int type); /* interp/jiterpreter.c */
 gpointer mono_interp_get_imethod (MonoMethod *method); /* interp/interp.c; kept opaque in this emitter */
 gboolean mono_wasm_jit_prof_predict (gpointer caller, MonoMethod *base, MonoVTable **out_vt,
@@ -3434,6 +3436,92 @@ wj_payload_window (void)
  * current modules included ([wasm-jit modfree]). Superseded modules are freed only once every pair is dropped. */
 static __thread GHashTable *wj_payload_refs;
 
+/* MODFREE census, process-wide: which pthreads still reach each module (payload -> WjModHold), and when each such
+ * pthread last drained a publication (WjModThread), for [wasm-jit modfree] superseded-but-held (mono_wasm_jit_modfree_census).
+ * V8 shares a NativeModule across isolates, so ONE pthread that still reaches a superseded module keeps its code. */
+#define WJ_MOD_HOLDERS 4
+typedef struct { int n; gpointer tid [WJ_MOD_HOLDERS]; } WjModHold;
+typedef struct { gpointer tid; gint64 first_ms, last_drain_ms, last_install_ms; gboolean is_main; int exited; } WjModThread;
+static GHashTable *wj_mod_hold;      /* payload -> WjModHold */
+static GHashTable *wj_mod_threads;   /* tid -> WjModThread */
+static mono_mutex_t wj_mod_lock;
+static gint32 wj_mod_lock_state;
+
+static void
+wj_mod_lock_take (void)
+{
+	if (G_UNLIKELY (mono_atomic_load_i32 (&wj_mod_lock_state) != 2)) {
+		if (mono_atomic_cas_i32 (&wj_mod_lock_state, 1, 0) == 0) {
+			mono_os_mutex_init (&wj_mod_lock);
+			wj_mod_hold = g_hash_table_new (g_direct_hash, g_direct_equal);
+			wj_mod_threads = g_hash_table_new (g_direct_hash, g_direct_equal);
+			mono_atomic_store_i32 (&wj_mod_lock_state, 2);
+		} else {
+			while (mono_atomic_load_i32 (&wj_mod_lock_state) != 2)
+				;
+		}
+	}
+	mono_os_mutex_lock (&wj_mod_lock);
+}
+
+static WjModThread *
+wj_mod_thread_locked (void)
+{
+	gpointer tid = (gpointer) (gsize) pthread_self ();
+	WjModThread *t = (WjModThread *) g_hash_table_lookup (wj_mod_threads, tid);
+	if (!t) {
+		t = g_new0 (WjModThread, 1);
+		t->tid = tid;
+		t->first_ms = mono_msec_ticks ();
+#ifdef HOST_BROWSER
+		t->is_main = emscripten_is_main_browser_thread ();
+#endif
+		g_hash_table_insert (wj_mod_threads, tid, t);
+	}
+	return t;
+}
+
+/* this pthread's first (D > 0) or last (D < 0) table slot of PAYLOAD */
+static void
+wj_mod_hold_note (guint32 payload, int d)
+{
+	gpointer k = GUINT_TO_POINTER (payload), tid = (gpointer) (gsize) pthread_self ();
+	WjModHold *h;
+	int i;
+	wj_mod_lock_take ();
+	h = (WjModHold *) g_hash_table_lookup (wj_mod_hold, k);
+	if (d > 0) {
+		if (!h) {
+			h = g_new0 (WjModHold, 1);
+			g_hash_table_insert (wj_mod_hold, k, h);
+		}
+		if (h->n < WJ_MOD_HOLDERS)
+			h->tid [h->n] = tid;
+		h->n++;
+		wj_mod_thread_locked ()->last_install_ms = mono_msec_ticks ();
+	} else if (h) {
+		for (i = 0; i < MIN (h->n, WJ_MOD_HOLDERS); ++i)
+			if (h->tid [i] == tid) {
+				h->tid [i] = h->tid [MIN (h->n, WJ_MOD_HOLDERS) - 1];
+				break;
+			}
+		if (--h->n <= 0) {
+			g_hash_table_remove (wj_mod_hold, k);
+			g_free (h);
+		}
+	}
+	mono_os_mutex_unlock (&wj_mod_lock);
+}
+
+/* mini-wasm-publish.inc: this pthread finished a rendezvous drain */
+static void
+wj_mod_note_drain (void)
+{
+	wj_mod_lock_take ();
+	wj_mod_thread_locked ()->last_drain_ms = mono_msec_ticks ();
+	mono_os_mutex_unlock (&wj_mod_lock);
+}
+
 static void
 wj_payload_ref (guint32 payload, int d)
 {
@@ -3448,11 +3536,15 @@ wj_payload_ref (guint32 payload, int d)
 	}
 	c = GPOINTER_TO_INT (g_hash_table_lookup (wj_payload_refs, k)) + d;
 	if (c <= 0) {
-		if (g_hash_table_remove (wj_payload_refs, k))
+		if (g_hash_table_remove (wj_payload_refs, k)) {
 			mono_wasm_jit_count (WJC_MOD_DROPPED);
+			wj_mod_hold_note (payload, -1);
+		}
 	} else {
-		if (c == 1 && d > 0)
+		if (c == 1 && d > 0) {
 			mono_wasm_jit_count (WJC_MOD_HELD);
+			wj_mod_hold_note (payload, 1);
+		}
 		g_hash_table_insert (wj_payload_refs, k, GINT_TO_POINTER (c));
 	}
 }
@@ -5025,6 +5117,70 @@ wj_reg_at (int i)
 {
 	WjRegEntry *chunk = wj_reg_chunks [i / WJ_REG_CHUNK];
 	return chunk ? &chunk [i % WJ_REG_CHUNK] : NULL;
+}
+
+/* MODFREE census (the dump's [wasm-jit modfree] superseded line): modules some pthread's table still reaches though no
+ * registry entry or batch names their payload any more, by holding pthread -- how long since it last drained a
+ * publication (or never), the main browser thread flagged. Read on the dumping thread. */
+static int
+wj_u32_cmp (const void *a, const void *b)
+{
+	guint32 x = *(const guint32 *) a, y = *(const guint32 *) b;
+	return x < y ? -1 : x > y;
+}
+static void
+wj_modfree_census_print (void)
+{
+	guint32 *cur;
+	int ncur = 0, cap, i, n = wj_reg_n, sup = 0, pairs = 0;
+	GHashTable *per = NULL;
+	GHashTableIter it;
+	gpointer k, v;
+	gint64 now = mono_msec_ticks ();
+	if (mono_atomic_load_i32 (&wj_mod_lock_state) != 2)
+		return;
+	cap = 2 * n + 1;
+	cur = g_new (guint32, cap);
+	wj_reg_read_enter ();
+	for (i = 0; i < n; ++i) {
+		WjRegEntry *re = wj_reg_at (i);
+		if (!re)
+			continue;
+		if (re->payload && ncur < cap)
+			cur [ncur++] = re->payload;
+		if (re->batch && re->batch->payload && ncur < cap)
+			cur [ncur++] = re->batch->payload;
+	}
+	wj_reg_read_leave ();
+	qsort (cur, ncur, sizeof (guint32), wj_u32_cmp);
+	per = g_hash_table_new (g_direct_hash, g_direct_equal);
+	wj_mod_lock_take ();
+	g_hash_table_iter_init (&it, wj_mod_hold);
+	while (g_hash_table_iter_next (&it, &k, &v)) {
+		guint32 p = GPOINTER_TO_UINT (k);
+		WjModHold *h = (WjModHold *) v;
+		if (bsearch (&p, cur, ncur, sizeof (guint32), wj_u32_cmp))
+			continue;
+		sup++;
+		pairs += h->n;
+		for (i = 0; i < MIN (h->n, WJ_MOD_HOLDERS); ++i)
+			g_hash_table_insert (per, h->tid [i], GINT_TO_POINTER (GPOINTER_TO_INT (g_hash_table_lookup (per, h->tid [i])) + 1));
+	}
+	printf ("[wasm-jit modfree] superseded but held: %d modules, %d (pthread, instance) pairs, by %d pthreads of %d that installed any\n",
+		sup, pairs, (int) g_hash_table_size (per), (int) g_hash_table_size (wj_mod_threads));
+	g_hash_table_iter_init (&it, per);
+	i = 0;
+	while (g_hash_table_iter_next (&it, &k, &v) && i++ < 12) {
+		WjModThread *t = (WjModThread *) g_hash_table_lookup (wj_mod_threads, k);
+		printf ("[wasm-jit modfree]   pthread %p holds %d superseded%s%s: up %.1f s, last drain %s%.1f s ago, last install %.1f s ago\n",
+			k, GPOINTER_TO_INT (v), t && t->is_main ? " (main browser thread)" : "", t && t->exited ? " (exited)" : "",
+			t ? (double) (now - t->first_ms) / 1000.0 : -1.0, t && !t->last_drain_ms ? "never, " : "",
+			t && t->last_drain_ms ? (double) (now - t->last_drain_ms) / 1000.0 : 0.0,
+			t ? (double) (now - t->last_install_ms) / 1000.0 : -1.0);
+	}
+	mono_os_mutex_unlock (&wj_mod_lock);
+	g_hash_table_destroy (per);
+	g_free (cur);
 }
 
 /* The stored bodies now, for the stats dump's [wasm-jit bodies] line. */
@@ -8628,9 +8784,19 @@ wj_thread_state_free (void *unused)
 	}
 #endif
 	if (wj_payload_refs) {
+		GHashTableIter it;
+		gpointer pk, pv;
 		mono_wasm_jit_add (WJC_MOD_EXIT_DROPPED, g_hash_table_size (wj_payload_refs));
+		g_hash_table_iter_init (&it, wj_payload_refs);
+		while (g_hash_table_iter_next (&it, &pk, &pv))
+			wj_mod_hold_note (GPOINTER_TO_UINT (pk), -1);
 		g_hash_table_destroy (wj_payload_refs);
 		wj_payload_refs = NULL;
+	}
+	if (mono_atomic_load_i32 (&wj_mod_lock_state) == 2) {
+		wj_mod_lock_take ();
+		wj_mod_thread_locked ()->exited = 1;
+		mono_os_mutex_unlock (&wj_mod_lock);
 	}
 	wj_slot_live_cap = 0; wj_slot_installed_cap = 0; wj_slot_payload_cap = 0; wj_slot_payload_lo = 0; wj_desc_state_cap = 0;
 	wj_clo_cap = 0; wj_clo_n = 0; wj_inst_cap = 0; wj_reach_cap = 0;
