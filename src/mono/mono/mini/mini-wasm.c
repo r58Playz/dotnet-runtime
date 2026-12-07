@@ -740,6 +740,9 @@ int mono_wasm_jit_thread_free = 1;
  * worker's JIT installed (Module.__wjSlotFn) and clear that map, so the worker stops referencing those instances while it
  * waits in emscripten's pool. Counted WJC_MOD_EXIT_SLOTS. 0 = leave them until the next pthread's reuse reset. */
 int mono_wasm_jit_exit_release = 1;
+/* MONO_WASM_JIT_MODFREE_GC: AN INSTRUMENT (mini-wasm-publish.inc wj_modfree_gc) -- a forced V8 collection after a drain
+ * that adopted a publication and at pthread exit, under --js-flags=--expose-gc. Counted WJC_MOD_GC_FORCED. 0 = off. */
+int mono_wasm_jit_modfree_gc = 0;
 /* MONO_WASM_JIT_LEAN_TRY_INVOKE: the interpreter's call hook (WASM_JIT_TRY_INVOKE) calls wasm_jit_maybe_compile only
  * when the callee is still compile-eligible or JIT work is pending, instead of on every interpreted call. */
 int mono_wasm_jit_lean_try_invoke = 1;
@@ -1837,6 +1840,7 @@ mono_wasm_jit_auto_init (void)
 	{ const char *v = g_getenv ("MONO_WASM_JIT_PROF_SMALL"); if (v && *v) mono_wasm_jit_prof_small = atoi (v) ? 1 : 0; }
 	{ const char *v = g_getenv ("MONO_WASM_JIT_THREAD_FREE"); if (v && *v) mono_wasm_jit_thread_free = atoi (v) ? 1 : 0; }
 	{ const char *v = g_getenv ("MONO_WASM_JIT_EXIT_RELEASE"); if (v && *v) mono_wasm_jit_exit_release = atoi (v) ? 1 : 0; }
+	{ const char *v = g_getenv ("MONO_WASM_JIT_MODFREE_GC"); if (v && *v) mono_wasm_jit_modfree_gc = atoi (v) ? 1 : 0; }
 	{ extern int mono_wasm_jit_lean_try_invoke; const char *v = g_getenv ("MONO_WASM_JIT_LEAN_TRY_INVOKE"); if (v && *v) mono_wasm_jit_lean_try_invoke = *v != '0'; }
 	{ extern int mono_wasm_jit_ic_remat; const char *v = g_getenv ("MONO_WASM_JIT_IC_REMAT"); if (v && *v) mono_wasm_jit_ic_remat = *v != '0'; }
 	{ extern int mono_wasm_jit_inline_calls; const char *v = g_getenv ("MONO_WASM_JIT_INLINE_CALLS"); if (v && *v) mono_wasm_jit_inline_calls = *v != '0'; }
@@ -8620,6 +8624,7 @@ wj_thread_state_free (void *unused)
 		}, (int) (intptr_t) &mono_jiterp_placeholder_jit_call);
 		if (nslots)
 			mono_wasm_jit_add (WJC_MOD_EXIT_SLOTS, nslots);
+		wj_modfree_gc ();
 	}
 #endif
 	if (wj_payload_refs) {

@@ -1661,6 +1661,7 @@ enum {
 	WJC_OSR_T1_ENTERED,          /* ... of them, transfers into the OSR body */
 	WJC_OSR_INTERP_TRIES,        /* MONO_WASM_JIT_OSR & 1: interpreter patchpoints that asked for an OSR body */
 	WJC_OSR_INTERP_ENTERED,      /* ... of them, activations that ran on in it */
+	WJC_MOD_GC_FORCED,           /* MONO_WASM_JIT_MODFREE_GC (an instrument): forced V8 collections on workers */
 	WJC_MAX
 };
 

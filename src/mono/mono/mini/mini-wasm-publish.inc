@@ -296,6 +296,27 @@ mono_wasm_jit_rendezvous_drain (void)
 				(unsigned) (gsize) mono_native_thread_id_get (), (int) wj_local_epoch);
 	}
 }
+/* MONO_WASM_JIT_MODFREE_GC (mini-wasm.c), AN INSTRUMENT: after a drain that adopted a publication (and at pthread
+ * exit), force a full V8 collection on this worker -- `gc`, which exists only under --js-flags=--expose-gc -- at most
+ * once a second. A forced collection runs the NativeModule release synchronously (global-handles.cc), so the renderer's
+ * code mappings (j2d/run --codemaps) then show what superseded modules our references still hold, with V8's GC
+ * scheduling on workers that allocate little JS taken out. */
+static __thread gint64 wj_modfree_gc_last;
+static void
+wj_modfree_gc (void)
+{
+	extern int mono_wasm_jit_modfree_gc;
+	gint64 now;
+	if (G_LIKELY (!mono_wasm_jit_modfree_gc))
+		return;
+	now = mono_msec_ticks ();
+	if (wj_modfree_gc_last && now - wj_modfree_gc_last < 1000)
+		return;
+	wj_modfree_gc_last = now;
+	if (EM_ASM_INT ({ if (typeof globalThis.gc !== "function") return 0; globalThis.gc (); return 1; }))
+		mono_wasm_jit_count (WJC_MOD_GC_FORCED);
+}
+
 static void
 wj_rendezvous_drain_body (void)
 {
@@ -489,6 +510,7 @@ again:
 	if (wj_my_ack && wj_rv_retry_n == 0)
 		mono_atomic_store_i32 (wj_my_ack, wj_local_epoch);
 	wj_draining = 0;
+	wj_modfree_gc ();
 
 	mono_wasm_jit_counters [WJC_RV_DRAIN]++;
 	if (!wj_drained_ever) {
