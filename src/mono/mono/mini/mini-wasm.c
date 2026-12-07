@@ -1212,10 +1212,11 @@ gint32 mono_wasm_jit_idhash_pred, mono_wasm_jit_idhash_emitted;
 
 #ifdef HOST_BROWSER
 /* MONO_WASM_JIT_ARRAYCOPY's copy (knob comment above): 1 = copied, 0 = not handled (nulls, negative or out-of-range
- * bounds, different vtables, a multi-dimensional array, a value type with references), which the caller hands to IKVM's
- * own ByteCodeHelper.arraycopy for its exceptions and store checks. One vtable for both arrays means one element type, so
- * no element needs a store check; the copy is overlap-safe either way. Registered without a wrapper: it neither
- * allocates nor throws. Two different reference vector types are copied too when no element needs a store check. */
+ * bounds, a multi-dimensional array, a value type with references, an element the destination does not take), which
+ * the caller hands to IKVM's own ByteCodeHelper.arraycopy for its exceptions and store checks. One vtable for both arrays
+ * means one element type, so no element needs a store check; the copy is overlap-safe either way. Registered without a
+ * wrapper: it neither allocates nor throws. Two different reference vector types (never the same array) are copied
+ * element by element, each value checked AS LOADED and stored with its write barrier. */
 int mono_wasm_jit_arraycopy (MonoObject *so, int sp, MonoObject *dobj, int dp, int len);
 int
 mono_wasm_jit_arraycopy (MonoObject *so, int sp, MonoObject *dobj, int dp, int len)
@@ -1233,16 +1234,25 @@ mono_wasm_jit_arraycopy (MonoObject *so, int sp, MonoObject *dobj, int dp, int l
 		goto declined;
 	if (vt != dobj->vtable) {
 		/* Two reference vector types: storable without a check into Object[]; otherwise every element must be null or
-		 * exactly the destination's element class (TimSort's Object[] tmp back into the Pair[] it sorts). Scanned before
-		 * anything is copied, so a mismatch hands the WHOLE copy to IKVM, which copies up to the bad element and throws. */
+		 * exactly the destination's element class (TimSort's Object[] tmp back into the Pair[] it sorts). CHECK WHAT IS
+		 * STORED: each element is loaded once, checked, and that value stored -- a scan followed by a bulk copy read the
+		 * source twice, so another thread's store in between put an unchecked object into a typed array (review
+		 * 2026-12-06). On a mismatch the WHOLE copy goes to IKVM, which copies again from the start (the prefix already
+		 * written is the same values, or values a racing writer stored, which Java allows) and throws at the bad element.
+		 * Different vtables are different arrays, so there is no overlap. */
 		MonoClass *se = m_class_get_element_class (vt->klass), *de = m_class_get_element_class (dobj->vtable->klass);
 		if (m_class_is_valuetype (se) || m_class_is_valuetype (de))
 			goto declined;
 		if (de != mono_defaults.object_class) {
 			MonoObject **sv = (MonoObject **) mono_array_addr_with_size_fast (src, sizeof (gpointer), sp);
-			for (int i = 0; i < len; i++)
-				if (sv [i] && sv [i]->vtable->klass != de)
+			MonoObject **dv = (MonoObject **) mono_array_addr_with_size_fast (dst, sizeof (gpointer), dp);
+			for (int i = 0; i < len; i++) {
+				MonoObject *v = *(MonoObject *volatile *) &sv [i];
+				if (v && v->vtable->klass != de)
 					goto declined;
+				mono_gc_wbarrier_set_arrayref_internal (dst, &dv [i], v);
+			}
+			goto done;
 		}
 		mono_gc_wbarrier_arrayref_copy_internal (mono_array_addr_with_size_fast (dst, sizeof (gpointer), dp),
 			mono_array_addr_with_size_fast (src, sizeof (gpointer), sp), len);
@@ -2243,9 +2253,9 @@ int mono_wasm_jit_hash_inline = 1;
  * (wj_bchain_run), float compares only unless 64 is set too: AABB.testOverlap's exits (findings M82). 0 = off. */
 int mono_wasm_jit_select = 31;
 /* MONO_WASM_JIT_ARRAYCOPY: a call to IKVM.Runtime.ByteCodeHelper.arraycopy (System.arraycopy) calls
- * mono_wasm_jit_arraycopy first, which copies when both arrays have the same vtable (a vector: same type, so every element
- * is storable) and the bounds hold -- memmove, or the bulk ref copy + card marks -- and returns 0 otherwise, so IKVM's own
- * code throws or store-checks. IKVM's is AOT'd C#: per element a loop check, two frame stores and a card mark (jbox2d's
+ * mono_wasm_jit_arraycopy first, which copies when the bounds hold and both arrays have the same vtable (a vector: same
+ * type, so every element is storable: memmove, or the bulk ref copy + card marks) or are two reference vectors whose
+ * elements it checks one by one as it stores them; it returns 0 otherwise, so IKVM's own code throws or store-checks. IKVM's is AOT'd C#: per element a loop check, two frame stores and a card mark (jbox2d's
  * TimSort: 3.5% of the step, M14). 0 = off. Default 1 since 2026-12-01, promoted with IKVM_STATIC_FINAL_CONST and
  * S2_HOT_LIMIT=240 as one combination (findings M95: on the N100 proxy jbox2d -1.4% cycles, mctick -1.9%, mcgen level, n=4
  * / 2 / 2 disjoint; M4 P-cores jbox2d level, mctick -1.7%; game gate and an 8-run mctick fault gate clean; measured
