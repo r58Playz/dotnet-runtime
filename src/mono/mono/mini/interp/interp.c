@@ -3591,7 +3591,10 @@ int mono_wasm_jit_imethod_tier_want (gpointer p);
 int
 mono_wasm_jit_imethod_tier_want (gpointer p)
 {
+	extern int mono_wasm_jit_osr_req_il (void);
 	InterpMethod *im = p ? interp_imethod_current ((InterpMethod *) p, TRUE) : NULL;
+	if (mono_wasm_jit_osr_req_il () >= 0)
+		return 2;   /* MONO_WASM_JIT_OSR: an OSR body is a tier-2 compile */
 	return (im && (im->wasm_jit_t2_want || im->wasm_jit_tier == 2)) ? 2 : 1;
 }
 
@@ -10083,6 +10086,7 @@ wj_vcall_memo_at (gpointer ic, MonoVTable *vt)
  * destructor (MONO_WASM_JIT_THREAD_FREE), on the exiting thread; all of it is __thread and read only by its owner.
  * Pointers and capacities are reset, so anything that still runs on this thread afterwards sees empty state and
  * reallocates. */
+static gint64 wj_osr_thread_free (void);   /* MONO_WASM_JIT_OSR, below */
 gint64
 mono_wasm_jit_interp_thread_free (void)
 {
@@ -10120,6 +10124,7 @@ mono_wasm_jit_interp_thread_free (void)
 		bytes += mono_wasm_jit_alloc_size (blk);
 		g_free (blk);
 	}
+	bytes += wj_osr_thread_free ();
 	if (wj_vcall_miss_frames && wj_vcall_miss_frame_depth == 0) {
 		for (gint32 i = 0; i < wj_vcall_miss_frame_cap; i++) {
 			guint8 *frame = wj_vcall_miss_frames [i];
@@ -14528,6 +14533,380 @@ mono_interp_profiler_raise_tail_call (InterpFrame *frame, MonoMethod *new_method
  * Plain braces, NOT do{}while(0): MINT_IN_BREAK is `break` under switch dispatch and must break
  * the opcode case, not a wrapper loop.
  */
+/* ---------------------------------------------------------------- MONO_WASM_JIT_OSR (mini-wasm.c has the design)
+ * One entry per (InterpMethod, loop header IL offset), interned at a tier-1 compile (method-to-ir.c) or at an interpreter
+ * patchpoint, NEVER FREED: a tier-1 body bakes its address (the countdown word is its first field). The InterpMethod is the
+ * canonical one (mono_interp_get_imethod); InterpMethods are never freed on this workload, and a body swap retires one
+ * rather than reusing it, which the transfer checks. */
+extern int mono_wasm_jit_osr, mono_wasm_jit_osr_interp_count, mono_wasm_jit_osr_t1_count, mono_wasm_jit_osr_max;
+extern gboolean mono_wasm_jit_osr_scan (MonoMethod *method, MonoMethodHeader *header, guint8 *headers, const char **why);
+extern void mono_wasm_jit_thread_state_note (void);
+extern int mono_wasm_jit_verbose;
+typedef struct {
+	gint32 budget;           /* tier-1 headers count down on it; first, so the entry's address is the word's */
+	volatile gint32 state;   /* 0 = no body yet, 1 = ready, -1 = refused for good */
+	InterpMethod *im;
+	MonoMethod *method;
+	int il_offset;
+	int desc, e, f;          /* the OSR body's descriptor and slots once ready */
+	int nlocals, size;
+	guint32 *offs;           /* mono_wasm_jit_osr_layout */
+	MonoMethodHeader *ih;    /* the interpreter's header for its stackval copies (wj_osr_from_interp); kept */
+	gboolean checked;        /* the interpreter checked this header's eligibility (mono_wasm_jit_osr_scan) */
+	const char *why;         /* the refusal, a static literal */
+} WjOsrEntry;
+
+static GHashTable *wj_osr_tab;          /* InterpMethod * -> GSList of WjOsrEntry */
+static mono_mutex_t wj_osr_lock;
+static gint32 wj_osr_lock_inited;
+static volatile gint32 wj_osr_nbodies;
+static __thread WjOsrEntry *wj_osr_req;    /* the OSR compile in progress on this thread (mini.c, method-to-ir.c read it) */
+static __thread guint8 *wj_osr_state;      /* this thread's transfer state: a conservative GC root (wj_osr_state_ready) */
+static __thread int wj_osr_state_cap;
+static __thread gpointer wj_osr_pending;   /* the state the next OSR body takes (mono_wasm_jit_osr_take) */
+
+static void
+wj_osr_lock_init (void)
+{
+	if (mono_atomic_load_i32 (&wj_osr_lock_inited) == 2)
+		return;
+	if (mono_atomic_cas_i32 (&wj_osr_lock_inited, 1, 0) == 0) {
+		mono_os_mutex_init (&wj_osr_lock);
+		wj_osr_tab = g_hash_table_new (NULL, NULL);
+		mono_atomic_store_i32 (&wj_osr_lock_inited, 2);
+	} else {
+		while (mono_atomic_load_i32 (&wj_osr_lock_inited) != 2)
+			;   /* one-time init by another thread, a few instructions long */
+	}
+}
+
+/* -1, or the IL offset of the OSR compile in progress on this thread (mini.c's cfg setup and tier choice) */
+int mono_wasm_jit_osr_req_il (void);
+int
+mono_wasm_jit_osr_req_il (void)
+{
+	return wj_osr_req ? wj_osr_req->il_offset : -1;
+}
+
+/* The entry for (IM, IL_OFFSET), made on first use with its layout from HEADER (NULL: the interpreter's header is
+ * fetched). NULL when OSR is off or the method is refused. */
+static WjOsrEntry *
+wj_osr_entry_get (InterpMethod *im, MonoMethod *method, MonoMethodHeader *header, int il_offset)
+{
+	extern int mono_wasm_jit_osr_layout (MonoMethodHeader *header, guint32 *offs);
+	GSList *l;
+	WjOsrEntry *e = NULL;
+	if (!im || !method)
+		return NULL;
+	wj_osr_lock_init ();
+	mono_os_mutex_lock (&wj_osr_lock);
+	for (l = (GSList *) g_hash_table_lookup (wj_osr_tab, im); l; l = l->next)
+		if (((WjOsrEntry *) l->data)->il_offset == il_offset) {
+			e = (WjOsrEntry *) l->data;
+			break;
+		}
+	if (!e) {
+		ERROR_DECL (error);
+		MonoMethodHeader *h = header;
+		if (!h) {
+			h = im->bound_header ? im->bound_header : mono_method_get_header_internal (method, error);
+			if (!is_ok (error)) {
+				mono_error_cleanup (error);
+				h = NULL;
+			}
+		}
+		if (h) {
+			e = g_new0 (WjOsrEntry, 1);
+			e->im = im;
+			e->method = method;
+			e->il_offset = il_offset;
+			e->nlocals = h->num_locals;
+			e->offs = g_new0 (guint32, MAX (1, h->num_locals));
+			e->size = mono_wasm_jit_osr_layout (h, e->offs);
+			e->budget = mono_wasm_jit_osr_t1_count;
+			if (!header)
+				e->ih = h;   /* fetched for the interpreter, which reads its local types at every transfer */
+			g_hash_table_insert (wj_osr_tab, im, g_slist_prepend ((GSList *) g_hash_table_lookup (wj_osr_tab, im), e));
+			mono_wasm_jit_count (WJC_OSR_ENTRIES);
+		}
+	}
+	mono_os_mutex_unlock (&wj_osr_lock);
+	return e;
+}
+
+/* method-to-ir.c, a tier-1 compile: the entry for one of its loop headers (the compile's own header gives the layout) */
+gpointer mono_wasm_jit_osr_entry_for (gpointer im, MonoMethod *method, MonoMethodHeader *header, int il_offset);
+gpointer
+mono_wasm_jit_osr_entry_for (gpointer im, MonoMethod *method, MonoMethodHeader *header, int il_offset)
+{
+	WjOsrEntry *e = wj_osr_entry_get ((InterpMethod *) im, method, header, il_offset);
+	return (e && e->state >= 0) ? e : NULL;
+}
+
+gint32 *mono_wasm_jit_osr_budget_addr (gpointer entry);
+gint32 *
+mono_wasm_jit_osr_budget_addr (gpointer entry)
+{
+	return &((WjOsrEntry *) entry)->budget;
+}
+
+/* Compile E's OSR body (the ordinary compile section: wj_compiling, the H3 epoch). 1 = ready; 0 = not now (another
+ * compile holds the section, or a retriable failure); -1 = refused for good (E->why). */
+static int
+wj_osr_compile (WjOsrEntry *e)
+{
+	extern void mono_wasm_force_compile (MonoMethod *m, MonoWasmJitResult *out);
+	extern gboolean mono_wasm_jit_method_denied (MonoMethod *m);
+	extern void mono_wasm_jit_snap_begin (MonoMethod *method);
+	extern void mono_wasm_jit_snap_end (void);
+	MonoWasmJitResult r;
+	if (mono_wasm_jit_method_denied (e->method)) {
+		e->why = "denied";
+		return -1;
+	}
+	if (mono_atomic_cas_i32 (&wj_compiling, 1, 0) != 0)
+		return 0;
+	wj_compiling_here = TRUE;
+	if (e->state != 0) {   /* another thread compiled it while this one waited for the section */
+		wj_compiling_here = FALSE;
+		mono_atomic_store_i32 (&wj_compiling, 0);
+		return e->state;
+	}
+	memset (&r, 0, sizeof (r));
+	wj_osr_req = e;
+	mono_wasm_jit_snap_begin (e->method);
+	mono_wasm_force_compile (e->method, &r);
+	mono_wasm_jit_snap_end ();
+	wj_osr_req = NULL;
+	wj_compiling_here = FALSE;
+	mono_atomic_store_i32 (&wj_compiling, 0);
+	if (r.e_slot > 0 && r.f_slot > 0 && r.desc_id > 0) {
+		e->desc = r.desc_id;
+		e->e = r.e_slot;
+		e->f = r.f_slot;
+		mono_memory_barrier ();
+		e->state = 1;
+		mono_atomic_inc_i32 (&wj_osr_nbodies);
+		mono_wasm_jit_count (WJC_OSR_COMPILED);
+		return 1;
+	}
+	if (r.retriable) {
+		mono_wasm_jit_count (WJC_OSR_RETRY);
+		return 0;
+	}
+	e->why = r.fail_reason ? r.fail_reason : "compile failed";
+	return -1;
+}
+
+static void
+wj_osr_refuse (WjOsrEntry *e, const char *why)
+{
+	if (!e->why)
+		e->why = why;
+	if (e->state != -1) {
+		e->state = -1;
+		mono_wasm_jit_count (WJC_OSR_REFUSED);
+		if (G_UNLIKELY (mono_wasm_jit_verbose) || mono_wasm_jit_counters [WJC_OSR_REFUSED] <= 8)
+			printf ("[wasm-jit osr] refused %s.%s:%s at IL_%04x: %s\n", m_class_get_name_space (e->method->klass),
+				m_class_get_name (e->method->klass), e->method->name, e->il_offset, e->why);
+	}
+	e->budget = G_MAXINT32;
+}
+
+/* E's body admitted and live on this thread: its e-slot (WANT_E) or f-slot, compiling it first if need be; 0 = not now */
+static int
+wj_osr_ready (WjOsrEntry *e, gboolean want_e)
+{
+	extern int mono_wasm_jit_admit_live (int desc_id);
+	extern int mono_wasm_jit_slot_live (int slot);
+	int r, slot;
+	if (e->state < 0)
+		return 0;
+	if (e->im->retired) {   /* a body swap since: its IL is not the frame's any more */
+		wj_osr_refuse (e, "retired by a body swap");
+		return 0;
+	}
+	if (e->state == 0) {
+		if (mono_atomic_load_i32 (&wj_osr_nbodies) >= mono_wasm_jit_osr_max) {
+			mono_wasm_jit_count (WJC_OSR_CAPPED);
+			e->budget = G_MAXINT32;
+			return 0;
+		}
+		r = wj_osr_compile (e);
+		if (r < 0) {
+			wj_osr_refuse (e, e->why ? e->why : "compile failed");
+			return 0;
+		}
+		if (r == 0) {
+			mono_wasm_jit_count (WJC_OSR_BUSY);
+			return 0;
+		}
+	}
+	if (!mono_wasm_jit_admit_live (e->desc)) {
+		mono_wasm_jit_count (WJC_OSR_NOT_LIVE);
+		return 0;
+	}
+	slot = want_e ? e->e : e->f;
+	if (!mono_wasm_jit_slot_live (slot)) {
+		mono_wasm_jit_count (WJC_OSR_NOT_LIVE);
+		return 0;
+	}
+	return slot;
+}
+
+/* This thread's transfer state, SIZE bytes, made the pending one. A conservative (pinning) root: from the leaving frame's
+ * spill to the OSR body's loads it is the only home of those references, and the body's prologue is a GC point. */
+static guint8 *
+wj_osr_state_ready (int size)
+{
+	if (size > wj_osr_state_cap || !wj_osr_state) {
+		int ncap = MAX (size, 256);
+		guint8 *nb = (guint8 *) g_malloc0 (ncap);
+		gboolean ok = mono_gc_register_root ((char *) nb, ncap, MONO_GC_DESCRIPTOR_NULL, MONO_ROOT_SOURCE_JIT, nb, "wasm-jit osr state");
+		g_assert (ok);
+		if (wj_osr_state) {
+			mono_gc_deregister_root ((char *) wj_osr_state);
+			g_free (wj_osr_state);
+		}
+		wj_osr_state = nb;
+		wj_osr_state_cap = ncap;
+		mono_wasm_jit_thread_state_note ();
+	}
+	memset (wj_osr_state, 0, size);   /* no stale reference from an earlier transfer stays pinned */
+	wj_osr_pending = wj_osr_state;
+	return wj_osr_state;
+}
+
+/* icall, a tier-1 body's transfer point when its countdown reached 0: the OSR body's f-slot, live here, with this thread's
+ * transfer state pending; NULL = keep looping (the word is re-armed: MONO_WASM_JIT_OSR_T1_COUNT, or never if refused). */
+gpointer mono_wasm_jit_osr_prepare (gpointer entry);
+gpointer
+mono_wasm_jit_osr_prepare (gpointer entry)
+{
+	WjOsrEntry *e = (WjOsrEntry *) entry;
+	int f;
+	mono_wasm_jit_count (WJC_OSR_T1_TRIES);
+	e->budget = mono_wasm_jit_osr_t1_count;
+	f = wj_osr_ready (e, FALSE);
+	if (f <= 0)
+		return NULL;
+	wj_osr_state_ready (e->size);
+	mono_wasm_jit_count (WJC_OSR_T1_ENTERED);
+	return GINT_TO_POINTER (f);
+}
+
+/* icall: the pending transfer state, for the tier-1 body's spill (mono_wasm_jit_osr_prepare made it) */
+gpointer mono_wasm_jit_osr_buf (void);
+gpointer
+mono_wasm_jit_osr_buf (void)
+{
+	return wj_osr_pending;
+}
+
+/* icall, an OSR body's first act: the transfer state it loads its IL locals from. Only a transfer calls an OSR body, so
+ * one is always pending; none means a dispatch reached an OSR body's slot, which nothing may call. */
+gpointer mono_wasm_jit_osr_take (void);
+gpointer
+mono_wasm_jit_osr_take (void)
+{
+	gpointer p = wj_osr_pending;
+	wj_osr_pending = NULL;
+	if (G_UNLIKELY (!p))
+		g_error ("[wasm-jit osr] an OSR body was entered with no transfer state pending");
+	return p;
+}
+
+/* mono_wasm_jit_interp_thread_free's part: the transfer state's root */
+static gint64
+wj_osr_thread_free (void)
+{
+	extern guint32 mono_wasm_jit_alloc_size (const void *p);
+	gint64 bytes = 0;
+	if (wj_osr_state) {
+		mono_gc_deregister_root ((char *) wj_osr_state);
+		bytes = mono_wasm_jit_alloc_size (wj_osr_state);
+		g_free (wj_osr_state);
+		wj_osr_state = NULL;
+		wj_osr_state_cap = 0;
+		wj_osr_pending = NULL;
+	}
+	return bytes;
+}
+
+/* MINT_TIER_PATCHPOINT (unoptimized code), at MONO_WASM_JIT_OSR_INTERP_COUNT: run the rest of this activation in the OSR
+ * body for this loop header. 1 = it ran (the result is in frame->retval, or an exception is in the resume state: the
+ * caller returns from the frame); 0 = keep interpreting. The frame's IL locals are copied out of their stackvals into the
+ * transfer state; the arguments go through the body's entry thunk from their usual offsets (frame->stack). */
+static int
+wj_osr_from_interp (InterpFrame *frame, int bb_index)
+{
+	extern void mono_wasm_jit_invoke_caught (MonoMethod *, gint32, gpointer, gpointer);
+	InterpMethod *im = frame->imethod;
+	WjOsrEntry *e;
+	int il = -1, k, eslot, i;
+	guint8 *st;
+	if (!im->wasm_jit_pp_il || !im->local_offsets)
+		return 0;
+	for (k = 0; im->wasm_jit_pp_il [k] != G_MAXINT32; k += 2)
+		if (im->wasm_jit_pp_il [k] == bb_index) {
+			il = im->wasm_jit_pp_il [k + 1];
+			break;
+		}
+	if (il < 0)
+		return 0;
+	if (im != mono_interp_get_imethod (im->method))
+		return 0;   /* not the canonical compilation (the entries key on it) */
+	e = wj_osr_entry_get (im, im->method, NULL, il);
+	if (!e || e->state < 0)
+		return 0;
+	if (!e->ih || !e->checked) {
+		/* an entry a tier-1 compile interned has no interpreter header yet; and the eligibility a tier-1 compile checks
+		 * before interning is checked here once per entry */
+		ERROR_DECL (error);
+		const char *why = NULL;
+		MonoMethodHeader *h;
+		guint8 *hdrs;
+		gboolean ok;
+		mono_os_mutex_lock (&wj_osr_lock);
+		if (!e->ih) {
+			e->ih = im->bound_header ? im->bound_header : mono_method_get_header_internal (im->method, error);
+			if (!is_ok (error)) {
+				mono_error_cleanup (error);
+				e->ih = NULL;
+			}
+		}
+		h = e->ih;
+		mono_os_mutex_unlock (&wj_osr_lock);
+		if (!h || h->num_locals != e->nlocals) {
+			wj_osr_refuse (e, "no interpreter header");
+			return 0;
+		}
+		hdrs = (guint8 *) g_malloc0 (MAX (1, h->code_size));
+		ok = mono_wasm_jit_osr_scan (im->method, h, hdrs, &why) && (guint32) il < h->code_size && hdrs [il];
+		g_free (hdrs);
+		if (!ok) {
+			wj_osr_refuse (e, why ? why : "not an eligible loop header");
+			return 0;
+		}
+		e->checked = TRUE;
+	}
+	mono_wasm_jit_count (WJC_OSR_INTERP_TRIES);
+	eslot = wj_osr_ready (e, TRUE);
+	if (eslot <= 0)
+		return 0;
+	st = wj_osr_state_ready (e->size);
+	for (i = 0; i < e->nlocals && i < e->ih->num_locals; ++i)
+		stackval_to_data (e->ih->locals [i], (stackval *) (frame_locals (frame) + im->local_offsets [i]), st + e->offs [i], FALSE);
+	{
+		MonoLMFExt ext;
+		interp_push_lmf (&ext, frame);
+		mono_wasm_jit_invoke_caught (im->method, eslot, frame->stack, frame->retval);
+		interp_pop_lmf (&ext);
+	}
+	mono_wasm_jit_count (WJC_OSR_INTERP_ENTERED);
+	return 1;
+}
+
 #define WASM_JIT_TRY_INVOKE(fallback_label) \
 	{ \
 		/* MONO_WASM_JIT_LEAN_TRY_INVOKE (R314/L2): skip the call when the callee cannot be compiled from here \
@@ -18515,6 +18894,17 @@ MINT_IN_CASE(MINT_BRTRUE_I8_SP) ZEROP_SP(gint64, !=); MINT_IN_BREAK;
 		MINT_IN_CASE(MINT_TIER_PATCHPOINT) {
 			const guint16 *tip = NULL;
 			frame->imethod->entry_count++;
+#if HOST_BROWSER
+			/* MONO_WASM_JIT_OSR & 1: the rest of this activation in the OSR body for this loop header */
+			if (G_UNLIKELY ((mono_wasm_jit_osr & 1) && frame->imethod->entry_count >= mono_wasm_jit_osr_interp_count) &&
+			    !clause_args && !frame->imethod->retired) {
+				frame->state.ip = ip;
+				if (wj_osr_from_interp (frame, ip [1])) {
+					CHECK_RESUME_STATE (context);
+					goto exit_frame;
+				}
+			}
+#endif
 			if (frame->imethod->entry_count > INTERP_TIER_ENTRY_LIMIT && !clause_args && !frame->imethod->retired)
 				tip = mono_interp_tier_up_frame_patchpoint (frame, context, ip [1]);
 			ip = tip ? tip : ip + 2;

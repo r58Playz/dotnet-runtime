@@ -143,6 +143,9 @@ struct InterpMethod {
 	guint32 *local_offsets;
 	guint32 *arg_offsets;
 	guint32 *clause_data_offsets;
+	/* MONO_WASM_JIT_OSR: an unoptimized (tier 0) compilation's patchpoints as (basic-block index, IL offset) pairs,
+	 * G_MAXINT32-terminated, so MINT_TIER_PATCHPOINT's ip [1] names the loop header an OSR body enters at. NULL: none. */
+	gint32 *wasm_jit_pp_il;
 	gpointer jit_call_info;
 	gpointer jit_entry;
 	gpointer llvmonly_unbox_entry;

@@ -346,6 +346,7 @@ typedef struct
 	GList *dont_inline;
 	int inline_depth;
 	int patchpoint_data_n;
+	gint32 *wasm_jit_pp_il;   /* MONO_WASM_JIT_OSR: (bb index, IL offset) of each unoptimized patchpoint, for InterpMethod */
 	int *patchpoint_data;
 	// This marks each stack slot offset that might contain refs throughout the execution of this method
 	MonoBitSet *ref_slots;

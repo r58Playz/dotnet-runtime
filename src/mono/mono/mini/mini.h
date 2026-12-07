@@ -877,6 +877,9 @@ struct MonoCallInst {
 	guint wasm_native_calli : 1;
 	/* wasm JIT (MONO_WASM_JIT_CHA_FB_NOGC, an instrument): a call in a CHA-guarded inline's fallback arm. */
 	guint wasm_cha_fb_call : 1;
+	/* wasm JIT (MONO_WASM_JIT_OSR): a tier-1 body's loop transfer -- a calli of the method's own signature whose sreg1 is
+	 * the f-slot of its OSR body (method-to-ir.c wj_osr_emit_point); the emitter lowers it to a JIT `f` call_indirect. */
+	guint wasm_osr_call : 1;
 };
 
 struct MonoCallArgParm {
@@ -1478,6 +1481,9 @@ typedef struct {
 	guint8           wasm_inline_allow_calls;
 	guint8           wasm_inline_used_calls;
 	guint8           wasm_jit_tier;          /* R316: 2 = tier-2 compile (policy below; no T2 sampling emitted) */
+	/* MONO_WASM_JIT_OSR: an OSR body -- 1 + the IL offset of the loop header it enters at (0 = an ordinary compile). Its
+	 * init block loads the IL locals from the transfer's state buffer and branches to that header (method-to-ir.c). */
+	int              wasm_osr_entry;
 	gpointer         wasm_jit_literals;      /* WjLitNote list (mini-wasm.h): the managed-object constants this compile interned */
 	int              wasm_gi_size;           /* R316: guarded-inline size cap when > 0 (else the global knob) */
 	gpointer         wasm_cur_inline_im;     /* R316b: the inlinee being IR'd, for MonoCallInst.wasm_prof_im */

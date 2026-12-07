@@ -1648,6 +1648,19 @@ enum {
 	WJC_MOD_DROPPED,             /* ... its last slot of a module overwritten (the table no longer reaches that instance) */
 	WJC_MOD_EXIT_DROPPED,        /* ... modules a pthread still held at its exit (released by MONO_WASM_JIT_EXIT_RELEASE) */
 	WJC_MOD_EXIT_SLOTS,          /* ... table slots reset to the placeholder at pthread exit */
+	WJC_OSR_T1_POINTS,           /* MONO_WASM_JIT_OSR & 2: tier-1 loop-header transfer points emitted (compile time) */
+	WJC_OSR_T1_SITES,            /* ... their transfer calls lowered by the emitter (compile time; equals POINTS minus bails) */
+	WJC_OSR_ENTRIES,             /* ... (method, loop header) entries interned */
+	WJC_OSR_COMPILED,            /* ... OSR bodies compiled */
+	WJC_OSR_RETRY,               /* ... OSR compiles that failed retriably (tried again at the next count) */
+	WJC_OSR_REFUSED,             /* ... entries refused for good (the first eight print [wasm-jit osr] refused) */
+	WJC_OSR_CAPPED,              /* ... attempts past MONO_WASM_JIT_OSR_MAX bodies */
+	WJC_OSR_BUSY,                /* ... attempts that found the compile section held (tried again at the next count) */
+	WJC_OSR_NOT_LIVE,            /* ... attempts whose body could not be admitted on this thread yet */
+	WJC_OSR_T1_TRIES,            /* ... tier-1 countdowns that reached 0 (mono_wasm_jit_osr_prepare) */
+	WJC_OSR_T1_ENTERED,          /* ... of them, transfers into the OSR body */
+	WJC_OSR_INTERP_TRIES,        /* MONO_WASM_JIT_OSR & 1: interpreter patchpoints that asked for an OSR body */
+	WJC_OSR_INTERP_ENTERED,      /* ... of them, activations that ran on in it */
 	WJC_MAX
 };
 

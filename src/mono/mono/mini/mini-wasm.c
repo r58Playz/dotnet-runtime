@@ -863,6 +863,148 @@ int mono_wasm_jit_prof_ancestors = 0;
  * (jbox2d's updatePairs / collide / World.step). jbox2d -3.3% disjoint (R436); Minecraft tick instructions -3.9%,
  * cycles -0.8% inside the spread (R438, n=3). */
 int mono_wasm_jit_t2_loop_count = 65536;
+/* MONO_WASM_JIT_OSR (on-stack replacement), a bit mask:
+ *   1  interpreter -> JIT: an unoptimized (tier 0) interpreter frame whose loop patchpoint has counted
+ *      MONO_WASM_JIT_OSR_INTERP_COUNT (the interpreter's entry_count: entries + back-edges) moves into an OSR body
+ *      (interp.c wj_osr_from_interp), before the interpreter's own tier-up at INTERP_TIER_ENTRY_LIMIT;
+ *   2  tier 1 -> tier 2: a tier-1 body counts each eligible loop header down on one word per (method, header), shared by
+ *      every activation; when it reaches 0 the activation spills its IL locals, calls the OSR body and returns its result
+ *      (method-to-ir.c wj_osr_emit_point). The word is re-armed to MONO_WASM_JIT_OSR_T1_COUNT.
+ * An OSR body is a tier-2 compile of the method whose init block loads the IL locals from a transfer state (laid out by
+ * mono_wasm_jit_osr_layout) and branches to the loop header. It is registered like any body, on a fresh e/f pair nothing
+ * else calls, with no InterpMethod (no adapter patching) and no B4 edges, and is admitted per thread at transfer time
+ * (interp.c mono_wasm_jit_osr_prepare). Eligible headers (mono_wasm_jit_osr_scan): the root method's IL, an empty IL
+ * stack, outside every exception clause -- the frame being left must not run a handler for an exception the OSR body
+ * let escape. Refused methods: localloc, jmp, varargs, wrappers, and a local's address taken while a byref, byref-like
+ * or pointer local or argument exists (it could point into the frame being left). At most MONO_WASM_JIT_OSR_MAX bodies.
+ * Counted WJC_OSR_*, printed as [wasm-jit osr]. 0 = off. */
+int mono_wasm_jit_osr = 3;
+int mono_wasm_jit_osr_interp_count = 1000;
+int mono_wasm_jit_osr_t1_count = 50000;
+int mono_wasm_jit_osr_max = 4096;
+
+static gboolean
+wj_osr_byref_like (MonoType *t)
+{
+	if (!t)
+		return FALSE;
+	if (m_type_is_byref (t) || t->type == MONO_TYPE_PTR || t->type == MONO_TYPE_FNPTR || t->type == MONO_TYPE_TYPEDBYREF)
+		return TRUE;
+	if (MONO_TYPE_ISSTRUCT (t)) {
+		MonoClass *k = mono_class_from_mono_type_internal (t);
+		return k && m_class_is_byreflike (k);
+	}
+	return FALSE;
+}
+
+/* MONO_WASM_JIT_OSR: the transfer state's layout -- IL local i at offs [i], in its natural size and representation (what
+ * a STORE_MEMBASE of its type writes), 8-aligned. Both writers (a tier-1 body's spill, the interpreter's stackval_to_data)
+ * and the reader (the OSR body's init block) compute it from the method's header. Returns the size. */
+int mono_wasm_jit_osr_layout (MonoMethodHeader *header, guint32 *offs);
+int
+mono_wasm_jit_osr_layout (MonoMethodHeader *header, guint32 *offs)
+{
+	int i, cur = 0;
+	for (i = 0; i < header->num_locals; ++i) {
+		MonoType *t = header->locals [i];
+		int align = 0, sz;
+		sz = m_type_is_byref (t) ? (int) sizeof (gpointer) : mono_type_size (t, &align);
+		if (sz <= 0)
+			sz = 8;
+		offs [i] = (guint32) cur;
+		cur += ALIGN_TO (sz, 8);
+	}
+	return cur;
+}
+
+/* MONO_WASM_JIT_OSR: may an activation of METHOD (its IL in HEADER) leave its frame at a loop header? Returns FALSE with
+ * *WHY (a static literal) for a method no header of which may be entered; otherwise, when HEADERS is non-NULL
+ * (header->code_size bytes, zeroed by the caller), marks each backward-branch target outside every clause. */
+gboolean mono_wasm_jit_osr_scan (MonoMethod *method, MonoMethodHeader *header, guint8 *headers, const char **why);
+gboolean
+mono_wasm_jit_osr_scan (MonoMethod *method, MonoMethodHeader *header, guint8 *headers, const char **why)
+{
+	const guchar *start = header->code, *ip = start, *end = start + header->code_size;
+	MonoMethodSignature *sig = mono_method_signature_internal (method);
+	gboolean addr_plain = FALSE, has_byref = FALSE;
+	int i;
+	*why = NULL;
+	if (!sig || sig->call_convention == MONO_CALL_VARARG) { *why = "vararg"; return FALSE; }
+	if (method->wrapper_type != MONO_WRAPPER_NONE) { *why = "wrapper"; return FALSE; }
+	for (i = 0; i < header->num_locals; ++i)
+		if (wj_osr_byref_like (header->locals [i]))
+			has_byref = TRUE;
+	for (i = 0; i < sig->param_count; ++i)
+		if (wj_osr_byref_like (sig->params [i]))
+			has_byref = TRUE;
+	while (ip < end) {
+		guint cli = (guint) (ip - start);
+		int n = mono_opcode_value ((const guint8 **) &ip, end), target;
+		const MonoOpcode *opcode;
+		if (n < 0) { *why = "bad IL"; return FALSE; }
+		if (n == MONO_CEE_LOCALLOC) { *why = "localloc"; return FALSE; }
+		if (n == MONO_CEE_JMP) { *why = "jmp"; return FALSE; }
+		if (n == MONO_CEE_LDLOCA || n == MONO_CEE_LDLOCA_S || n == MONO_CEE_LDARGA || n == MONO_CEE_LDARGA_S) {
+			gboolean shortf = n == MONO_CEE_LDLOCA_S || n == MONO_CEE_LDARGA_S;
+			int idx = shortf ? ip [1] : (ip [1] | (ip [2] << 8));
+			MonoType *t = NULL;
+			if (n == MONO_CEE_LDLOCA || n == MONO_CEE_LDLOCA_S)
+				t = idx < header->num_locals ? header->locals [idx] : NULL;
+			else if (idx - (sig->hasthis ? 1 : 0) >= 0 && idx - (sig->hasthis ? 1 : 0) < sig->param_count)
+				t = sig->params [idx - (sig->hasthis ? 1 : 0)];
+			if (!wj_osr_byref_like (t))
+				addr_plain = TRUE;
+		}
+		opcode = &mono_opcodes [n];
+		switch (opcode->argument) {
+		case MonoInlineNone: ip++; break;
+		case MonoInlineString: case MonoInlineType: case MonoInlineField: case MonoInlineMethod: case MonoInlineTok:
+		case MonoInlineSig: case MonoShortInlineR: case MonoInlineI: ip += 5; break;
+		case MonoInlineVar: ip += 3; break;
+		case MonoShortInlineVar: case MonoShortInlineI: ip += 2; break;
+		case MonoShortInlineBrTarget:
+			target = (int) cli + 2 + (signed char) ip [1];
+			if (headers && target >= 0 && target <= (int) cli)
+				headers [target] = 1;
+			ip += 2;
+			break;
+		case MonoInlineBrTarget:
+			target = (int) cli + 5 + (gint32) (ip [1] | (ip [2] << 8) | (ip [3] << 16) | ((guint32) ip [4] << 24));
+			if (headers && target >= 0 && target <= (int) cli)
+				headers [target] = 1;
+			ip += 5;
+			break;
+		case MonoInlineSwitch: {
+			guint32 cnt = ip [1] | (ip [2] << 8) | (ip [3] << 16) | ((guint32) ip [4] << 24), j;
+			int base = (int) cli + 5 + 4 * (int) cnt;
+			ip += 5;
+			for (j = 0; j < cnt && ip + 4 <= end; ++j, ip += 4) {
+				target = base + (gint32) (ip [0] | (ip [1] << 8) | (ip [2] << 16) | ((guint32) ip [3] << 24));
+				if (headers && target >= 0 && target <= (int) cli)
+					headers [target] = 1;
+			}
+			break;
+		}
+		case MonoInlineR: case MonoInlineI8: ip += 9; break;
+		default: *why = "bad IL operand"; return FALSE;
+		}
+	}
+	if (has_byref && addr_plain) { *why = "a local's address taken beside a byref, byref-like or pointer local"; return FALSE; }
+	if (headers) {
+		for (i = 0; i < header->num_clauses; ++i) {
+			MonoExceptionClause *c = &header->clauses [i];
+			guint32 o;
+			for (o = c->try_offset; o < c->try_offset + c->try_len && o < header->code_size; ++o)
+				headers [o] = 0;
+			for (o = c->handler_offset; o < c->handler_offset + c->handler_len && o < header->code_size; ++o)
+				headers [o] = 0;
+			if (c->flags == MONO_EXCEPTION_CLAUSE_FILTER)
+				for (o = c->data.filter_offset; o < c->handler_offset && o < header->code_size; ++o)
+					headers [o] = 0;
+		}
+	}
+	return TRUE;
+}
 /* MONO_WASM_JIT_T2_GI_BIMORPHIC (R411): a tier-2 site's SECOND guarded inline, when its second target holds at least this
  * % of the site's observations; 0 = off. */
 int mono_wasm_jit_t2_gi_bimorphic = 0;
@@ -1773,6 +1915,10 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_t2_cold_pred, "MONO_WASM_JIT_T2_COLD_PRED", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_prof_ancestors, "MONO_WASM_JIT_PROF_ANCESTORS", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_t2_loop_count, "MONO_WASM_JIT_T2_LOOP_COUNT", 0, 1000000000)
+	WJ_T2_KNOB (mono_wasm_jit_osr, "MONO_WASM_JIT_OSR", 0, 3)
+	WJ_T2_KNOB (mono_wasm_jit_osr_interp_count, "MONO_WASM_JIT_OSR_INTERP_COUNT", 1, 1000000000)
+	WJ_T2_KNOB (mono_wasm_jit_osr_t1_count, "MONO_WASM_JIT_OSR_T1_COUNT", 1, 1000000000)
+	WJ_T2_KNOB (mono_wasm_jit_osr_max, "MONO_WASM_JIT_OSR_MAX", 0, 1000000)
 	WJ_T2_KNOB (mono_wasm_jit_t2_gi_bimorphic, "MONO_WASM_JIT_T2_GI_BIMORPHIC", 0, 100)
 	WJ_T2_KNOB (mono_wasm_jit_gi_late_retry, "MONO_WASM_JIT_GI_LATE_RETRY", 0, 2)
 	WJ_T2_KNOB (mono_wasm_jit_t2_rearm, "MONO_WASM_JIT_T2_REARM", 0, 8)
@@ -4761,7 +4907,11 @@ typedef struct {
 	guint32 hook_payload;    /* W1 C0 id of the stub at `f` for the hook in force */
 	gint16 body_nparams_p1;  /* R531: the stored body's nparams + 1 (0: never had one); admission reads it after the body is retired */
 	guint8 body_tier;        /* the census's registry dump: 0x80 | the stored body's tier | 0x10 for a downgrade recompile */
+	guint8 osr;              /* MONO_WASM_JIT_OSR: an OSR body -- its own e/f pair nothing calls by dispatch, no InterpMethod */
 } WjRegEntry;
+
+/* MONO_WASM_JIT_OSR: set by the emitter around the registration of an OSR body (mono_wasm_jit_register's new entry) */
+static __thread gboolean wj_reg_osr;
 
 /* R531: bodies retired because nothing can frame them again (an orphaned descriptor, a hooked one's stale IL) */
 gint32 mono_wasm_jit_bodies_dropped;
@@ -5147,7 +5297,9 @@ mono_wasm_jit_register (MonoMethod *method, int e_slot, int f_slot, void *bytes,
 			chunk [n % WJ_REG_CHUNK].body_len = len;
 			chunk [n % WJ_REG_CHUNK].body_method = method;
 			chunk [n % WJ_REG_CHUNK].logical_method = method;
-			chunk [n % WJ_REG_CHUNK].logical_imethod = method ? mono_interp_get_imethod (method) : NULL;
+			/* MONO_WASM_JIT_OSR: an OSR body publishes nothing on the InterpMethod, so admission patches no adapter for it */
+			chunk [n % WJ_REG_CHUNK].logical_imethod = (method && !wj_reg_osr) ? mono_interp_get_imethod (method) : NULL;
+			chunk [n % WJ_REG_CHUNK].osr = wj_reg_osr ? 1 : 0;
 			chunk [n % WJ_REG_CHUNK].f_sig_id = f_sig_id;
 			chunk [n % WJ_REG_CHUNK].no_gc = no_gc ? 1 : 0;
 			/* Phase 5: a re-framed batch is installed on the rebatching thread before its admission, which a pool

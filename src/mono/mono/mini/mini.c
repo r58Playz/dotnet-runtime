@@ -3632,6 +3632,15 @@ mini_method_compile (MonoMethod *method, guint32 opts, JitFlags flags, int parts
 				    !wasm_jit_policy_no_ehinl && (cfg->wasm_jit_tier >= 2 || (mono_wasm_jit_eh_inline & 8)))
 					cfg->wasm_eh_inline = TRUE;
 			}
+			/* MONO_WASM_JIT_OSR: the compile interp.c's wj_osr_compile asked for on this thread is an OSR body: it enters
+			 * at that loop header (method-to-ir.c). mono_wasm_force_compile refuses re-entry, so a nested compile on this
+			 * thread (a cctor's) never reaches here while the request stands. */
+			{
+				extern int mono_wasm_jit_osr_req_il (void);
+				int osr_il = mono_wasm_jit_osr_req_il ();
+				if (osr_il >= 0)
+					cfg->wasm_osr_entry = osr_il + 1;
+			}
 #endif
 			/* Opt-in: emit llvmonly indirect-dispatch IR (ftndesc) for virtual/interp calls.
 			 * Required for virtual dispatch on wasm (the normal vtable-slot dispatch calls a

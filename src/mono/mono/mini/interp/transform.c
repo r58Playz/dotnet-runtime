@@ -9683,6 +9683,22 @@ generate_compacted_code (InterpMethod *rtm, TransformData *td)
 		td->patchpoint_data = (int*)imethod_alloc0 (td, (td->patchpoint_data_n * 2 + 1) * sizeof (int));
 		td->patchpoint_data [td->patchpoint_data_n * 2] = G_MAXINT32;
 	}
+	/* MONO_WASM_JIT_OSR: where each unoptimized patchpoint is in the IL (its loop header), for an OSR body's entry */
+	if (!td->optimized) {
+		int npp = 0, k = 0;
+		for (bb = td->entry_bb; bb != NULL; bb = bb->next_bb)
+			if (bb->patchpoint_bb && bb->il_offset >= 0)
+				npp++;
+		if (npp) {
+			td->wasm_jit_pp_il = (gint32*)imethod_alloc0 (td, (npp * 2 + 1) * sizeof (gint32));
+			for (bb = td->entry_bb; bb != NULL; bb = bb->next_bb)
+				if (bb->patchpoint_bb && bb->il_offset >= 0) {
+					td->wasm_jit_pp_il [k++] = bb->index;
+					td->wasm_jit_pp_il [k++] = bb->il_offset;
+				}
+			td->wasm_jit_pp_il [k] = G_MAXINT32;
+		}
+	}
 
 	for (bb = td->entry_bb; bb != NULL; bb = bb->next_bb) {
 		InterpInst *ins = bb->first_ins;
@@ -10031,6 +10047,7 @@ retry:
 	rtm->n_data_items = td->n_data_items;
 
 	rtm->patchpoint_data = td->patchpoint_data;
+	rtm->wasm_jit_pp_il = td->wasm_jit_pp_il;
 
 	if (td->ref_slots) {
 		gpointer ref_slots_mem = mono_mem_manager_alloc0 (td->mem_manager, mono_bitset_alloc_size (rtm->alloca_size / sizeof (gpointer), 0));
@@ -10590,6 +10607,7 @@ mono_interp_transform_method (InterpMethod *imethod, ThreadContext *context, Mon
 		imethod->swift_error_offset = tmp_imethod.swift_error_offset;
 		imethod->ref_slots = tmp_imethod.ref_slots;
 		imethod->patchpoint_data = tmp_imethod.patchpoint_data;
+		imethod->wasm_jit_pp_il = tmp_imethod.wasm_jit_pp_il;
 		imethod->init_locals = tmp_imethod.init_locals;
 		imethod->relink_hook = tmp_imethod.relink_hook;
 		imethod->needs_thread_attach = tmp_imethod.needs_thread_attach;

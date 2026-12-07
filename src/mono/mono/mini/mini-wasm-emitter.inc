@@ -3222,7 +3222,9 @@ mono_wasm_emit_method (MonoCompile *cfg)
 	int fail_sig_arg = -2;
 	char *mname = mono_method_get_full_name (cfg->method);
 	{ extern int mono_wasm_jit_b4, mono_wasm_jit_b4_t1, mono_wasm_jit_b4_down;   /* plan B4: record this body's weighted direct-call edges */
-	  wj_edge_on = mono_wasm_jit_b4 && (cfg->wasm_jit_tier >= 2 || mono_wasm_jit_b4_t1 || (mono_wasm_jit_b4_down && cfg->wasm_jit_t1_down));
+	  /* MONO_WASM_JIT_OSR: an OSR body runs once per transfer and is called by no one, so it is no B4 member */
+	  wj_edge_on = mono_wasm_jit_b4 && !cfg->wasm_osr_entry &&
+		(cfg->wasm_jit_tier >= 2 || mono_wasm_jit_b4_t1 || (mono_wasm_jit_b4_down && cfg->wasm_jit_t1_down));
 	  if (wj_edge_on) {
 		if (!wj_edge_buf)
 			wj_edge_buf = g_array_new (FALSE, FALSE, sizeof (WjEdge));
@@ -9495,7 +9497,8 @@ wj_ug_again:
 					goto done;
 				}
 #ifdef HOST_BROWSER
-				if (call_method == cfg->method) {
+				/* MONO_WASM_JIT_OSR: an OSR body's recursion calls the method's ordinary body, as any caller does (below) */
+				if (call_method == cfg->method && !cfg->wasm_osr_entry) {
 					extern int mono_wasm_jit_get_callee_fslot (MonoMethod *m);
 					/* SCC batch: the orchestrator reserved our slot on the imethod -> get_callee_fslot returns
 					 * it. Otherwise standalone self-recursion needs a slot to bake before the method exists. */
@@ -9974,6 +9977,38 @@ wj_ug_again:
 				gboolean is_vcall2 = ins->opcode == OP_VCALL2_MEMBASE;
 				if (is_vcall2 && !mono_wasm_jit_vcall_vret) { fail = "unsupported opcode"; fail_op = ins->opcode; goto done; }
 				if (!csig) { fail = "callreg null sig"; goto done; }
+				if (call->wasm_osr_call) {
+					/* MONO_WASM_JIT_OSR: a tier-1 loop's transfer into this method's OSR body, at the f-slot in sreg1, which
+					 * mono_wasm_jit_osr_prepare made live on this thread just before. The body is a JIT `f` of this method's
+					 * own signature: the args and the result exactly as a direct call's, the index dynamic, no dependency. */
+					WasmCallInfo oci;
+					mono_wasm_get_call_info (csig, &oci);
+					if (!oci.valid) { fail = oci.fail_reason; goto done; }
+					ct = oci.ftype;
+					if (!wj_ftype_add_sp (&ct)) { fail = "osr nargs+sp"; goto done; }
+					for (k = 0; k < nextra; ++k)
+						if (functype_eq (&extra_types [k], &ct)) { type_idx = ti_base + k; break; }
+					if (type_idx < 0) {
+						if (nextra >= WJ_EXTRA_TYPES_MAX) { fail = "too many callee types"; goto done; }
+						extra_types [nextra] = ct;
+						type_idx = ti_base + nextra++;
+					}
+					uses_calls = TRUE;
+					if (!call->call_info) { fail = "osr no captured call args"; goto done; }
+					for (ai = 0; ai < oci.nargs; ++ai)
+						if (!wj_emit_one_call_arg (&body, &lc, &oci, csig, call, ai)) { fail = "osr call arg ld"; goto done; }
+					if (oci.vret_byaddr && !wasm_ld (&body, &lc, wj_arg_vreg (call, oci.nargs))) { fail = "osr call vret ld"; goto done; }
+					WJ_PUSH_SP ();
+					if (!wasm_ld (&body, &lc, ins->sreg1)) { fail = "osr slot ld"; goto done; }
+					wj_emit_dynamic_call (&body, (guint32) type_idx, WJ_DYN_F);
+					if (ct.ret != WASM_VOID) {
+						if (oci.ret.kind == WJ_ARG_VTYPE_SCALAR) {
+							if (!wj_store_scalar_vtype_result (&body, &lc, ct.ret, wj_arg_vreg (call, oci.nargs))) { fail = "osr scalar-vtype ret"; goto done; }
+						} else if (!wasm_st (&body, &lc, ins->dreg)) { fail = "osr call dreg"; goto done; }
+					}
+					mono_wasm_jit_count (WJC_OSR_T1_SITES);   /* ungated, like the points it pairs with */
+					break;
+				}
 				/* Do not reject an rgctx-bearing virtual call here. The virtual path resolves the
 				 * concrete override first: its JIT f-slot uses our canonical concrete ABI, its AOT
 				 * route obtains the resolved ftndesc rgctx from vcall_aot_target, and its interpreter
@@ -13023,7 +13058,8 @@ vcall_compact_done:   /* typed-spindle C1: a compact site skips straight here, i
 		 * self/cross-cycle calls resolve. */
 		int e_slot = 0, f_slot = 0;
 		{ extern int mono_wasm_jit_self_reserved (MonoMethod *m, int *e_out, int *f_out);
-		  if (!mono_wasm_jit_self_reserved (cfg->method, &e_slot, &f_slot)) {
+		  /* MONO_WASM_JIT_OSR: an OSR body takes a fresh pair -- the method's own (self-reserved) pair is its ordinary body's */
+		  if (cfg->wasm_osr_entry || !mono_wasm_jit_self_reserved (cfg->method, &e_slot, &f_slot)) {
 			e_slot = mono_jiterp_allocate_table_entry (1 /* JITERPRETER_TABLE_JIT_CALL */);
 			f_slot = mono_jiterp_allocate_table_entry (1 /* JITERPRETER_TABLE_JIT_CALL */);
 			/* Exhaustion is terminal for the JIT and otherwise invisible — the guard below just declines to
@@ -13107,9 +13143,11 @@ vcall_compact_done:   /* typed-spindle C1: a compact site skips straight here, i
 				  /* the fingerprint is the self-sig WasmCallInfo's — the same descriptor call sites hash
 				   * into dep_sig, so caller/callee can never disagree structurally */
 				  cfg->wasm_jit_result.f_sig_id = self_ci.f_sig_id;
+				  wj_reg_osr = cfg->wasm_osr_entry != 0;   /* MONO_WASM_JIT_OSR: register it with no InterpMethod */
 				  cfg->wasm_jit_result.desc_id = mono_wasm_jit_register (cfg->method, e_slot, f_slot, cached, (int) out.len,
 					cfg->wasm_jit_result.f_sig_id, method_nogc, cfg->wasm_jit_result.direct_deps,
-					cfg->wasm_jit_result.direct_dep_sig, cfg->wasm_jit_result.direct_dep_method, cfg->wasm_jit_result.ndirect_deps, payload); }
+					cfg->wasm_jit_result.direct_dep_sig, cfg->wasm_jit_result.direct_dep_method, cfg->wasm_jit_result.ndirect_deps, payload);
+				  wj_reg_osr = FALSE; }
 				if (cfg->wasm_jit_result.desc_id <= 0) {
 					/* -2: stale (H3), retriable; 0: refused for good. Either way this worker's table may now hold the
 					 * module at fresh slots nothing else names, as before for a collision. */

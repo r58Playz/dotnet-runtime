@@ -8698,6 +8698,117 @@ branch_target:
 	return info;
 }
 
+#ifdef HOST_BROWSER
+/* MONO_WASM_JIT_OSR (mini-wasm.c has the design). An OSR body's entry: after the init block's own setup, take the
+ * transfer state (mono_wasm_jit_osr_take: the buffer the leaving frame filled, read before anything in this activation can
+ * run managed code), load every IL local from it at mono_wasm_jit_osr_layout's offsets, and branch to the loop header
+ * instead of falling into IL offset 0. The arguments arrive as the ordinary parameters. FALSE: no such header. */
+static gboolean
+wj_osr_emit_entry (MonoCompile *cfg, MonoMethodHeader *header, MonoBasicBlock *init_bb)
+{
+	extern int mono_wasm_jit_osr_layout (MonoMethodHeader *header, guint32 *offs);
+	int il = cfg->wasm_osr_entry - 1, i;
+	MonoBasicBlock *hb, *first;
+	MonoInst *state, *ins, *store;
+	guint32 *offs;
+	if (il < 0 || (guint32) il >= header->code_size || !init_bb)
+		return FALSE;
+	hb = cfg->cil_offset_to_bb [il];
+	if (!hb || hb->in_scount != 0)
+		return FALSE;
+	offs = (guint32 *) mono_mempool_alloc0 (cfg->mempool, sizeof (guint32) * MAX (1, header->num_locals));
+	mono_wasm_jit_osr_layout (header, offs);
+	cfg->cbb = init_bb;
+	state = mono_emit_jit_icall (cfg, mono_wasm_jit_osr_take, NULL);
+	for (i = 0; i < header->num_locals; ++i) {
+		EMIT_NEW_LOAD_MEMBASE_TYPE (cfg, ins, header->locals [i], state->dreg, offs [i]);
+		EMIT_NEW_LOCSTORE (cfg, store, i, ins);
+	}
+	first = cfg->cil_offset_to_bb [0];
+	if (hb != first) {
+		if (first)
+			mono_unlink_bblock (cfg, init_bb, first);
+		MONO_INST_NEW (cfg, ins, OP_BR);
+		ins->inst_target_bb = hb;
+		MONO_ADD_INS (init_bb, ins);
+		link_bblock (cfg, init_bb, hb);
+	}
+	return TRUE;
+}
+
+/* MONO_WASM_JIT_OSR & 2: a tier-1 body's transfer point at the start of a loop header (an empty IL stack, outside every
+ * clause). Every pass counts down ENTRY's word, shared by all activations; at 0 the out-of-line arm asks
+ * mono_wasm_jit_osr_prepare for the OSR body's f-slot (0: not now; it re-arms the word) and jumps to the method's one
+ * transfer block (*XFER, made by the first point): spill each IL local into the transfer state (mono_wasm_jit_osr_buf) at
+ * OFFS, call the OSR body with this activation's argument values, return its result. All of it is IR, so SSA and copy
+ * propagation see the spill's uses of the locals. */
+static void
+wj_osr_emit_point (MonoCompile *cfg, MonoMethodHeader *header, MonoMethodSignature *sig, gpointer entry,
+                   const guint32 *offs, MonoBasicBlock *end_bblock, MonoBasicBlock **xfer, MonoInst **slot_var)
+{
+	extern gint32 *mono_wasm_jit_osr_budget_addr (gpointer entry);
+	MonoBasicBlock *cold, *cold2, *cont, *xb;
+	MonoInst *addr, *ins, *eins, *slot, *buf, *call, *store, *sv, **args;
+	int w1, w2, i, nargs;
+	gboolean first = *xfer == NULL;
+	NEW_BBLOCK (cfg, cold);
+	NEW_BBLOCK (cfg, cold2);
+	NEW_BBLOCK (cfg, cont);
+	cold->out_of_line = TRUE; cold->wasm_cold = TRUE;
+	cold2->out_of_line = TRUE; cold2->wasm_cold = TRUE;
+	if (first) {
+		NEW_BBLOCK (cfg, *xfer);
+		(*xfer)->out_of_line = TRUE; (*xfer)->wasm_cold = TRUE;
+		*slot_var = mono_compile_create_var (cfg, mono_get_int_type (), OP_LOCAL);
+	}
+	xb = *xfer;
+	EMIT_NEW_PCONST (cfg, addr, mono_wasm_jit_osr_budget_addr (entry));
+	w1 = alloc_ireg (cfg);
+	w2 = alloc_ireg (cfg);
+	MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADI4_MEMBASE, w1, addr->dreg, 0);
+	MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ISUB_IMM, w2, w1, 1);
+	MONO_EMIT_NEW_STORE_MEMBASE (cfg, OP_STOREI4_MEMBASE_REG, addr->dreg, 0, w2);
+	MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ICOMPARE_IMM, -1, w2, 0);
+	MONO_EMIT_NEW_BRANCH_BLOCK2 (cfg, OP_IBEQ, cold, cont);
+	MONO_START_BB (cfg, cold);
+	EMIT_NEW_PCONST (cfg, eins, entry);
+	slot = mono_emit_jit_icall (cfg, mono_wasm_jit_osr_prepare, &eins);
+	MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, slot->dreg, 0);
+	MONO_EMIT_NEW_BRANCH_BLOCK2 (cfg, OP_PBEQ, cont, cold2);
+	MONO_START_BB (cfg, cold2);
+	EMIT_NEW_TEMPSTORE (cfg, store, (*slot_var)->inst_c0, slot);
+	MONO_INST_NEW (cfg, ins, OP_BR);
+	ins->inst_target_bb = xb;
+	MONO_ADD_INS (cfg->cbb, ins);
+	link_bblock (cfg, cfg->cbb, xb);
+	if (first) {
+		MONO_START_BB (cfg, xb);
+		buf = mono_emit_jit_icall (cfg, mono_wasm_jit_osr_buf, NULL);
+		for (i = 0; i < header->num_locals; ++i) {
+			EMIT_NEW_LOCLOAD (cfg, ins, i);
+			EMIT_NEW_STORE_MEMBASE_TYPE (cfg, store, header->locals [i], buf->dreg, offs [i], ins->dreg);
+		}
+		nargs = sig->param_count + (sig->hasthis ? 1 : 0);
+		args = (MonoInst **) mono_mempool_alloc0 (cfg->mempool, sizeof (MonoInst *) * MAX (1, nargs));
+		for (i = 0; i < nargs; ++i)
+			EMIT_NEW_ARGLOAD (cfg, args [i], i);
+		EMIT_NEW_TEMPLOAD (cfg, sv, (*slot_var)->inst_c0);
+		call = mini_emit_calli (cfg, sig, args, sv, NULL, NULL);
+		((MonoCallInst *) call)->wasm_osr_call = 1;
+		if (cfg->lmf_var && (!cfg->llvm_only || cfg->deopt))
+			emit_pop_lmf (cfg);
+		if (!MONO_TYPE_IS_VOID (sig->ret))
+			emit_setret (cfg, mono_emit_widen_call_res (cfg, call, sig));
+		MONO_INST_NEW (cfg, ins, OP_BR);
+		ins->inst_target_bb = end_bblock;
+		MONO_ADD_INS (cfg->cbb, ins);
+		link_bblock (cfg, cfg->cbb, end_bblock);
+	}
+	MONO_START_BB (cfg, cont);
+	mono_wasm_jit_count (WJC_OSR_T1_POINTS);
+}
+#endif
+
 /*
  * mono_method_to_ir:
  *
@@ -8760,6 +8871,13 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 	int context_used;
 	gboolean init_locals, seq_points, skip_dead_blocks;
 	gboolean sym_seq_points = FALSE;
+#ifdef HOST_BROWSER
+	guint8 *osr_hdr = NULL;     /* MONO_WASM_JIT_OSR & 2: the root's eligible loop headers, by IL offset (a tier-1 compile) */
+	guint32 *osr_offs = NULL;   /* ... and its transfer-state layout */
+	MonoBasicBlock *osr_xfer = NULL;   /* ... the one transfer block its points share */
+	MonoInst *osr_slot_var = NULL;
+	int osr_npoints = 0;
+#endif
 	MonoDebugMethodInfo *minfo;
 	MonoBitSet *seq_point_locs = NULL;
 	MonoBitSet *seq_point_set_locs = NULL;
@@ -8800,6 +8918,26 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 	cfg->cil_start = ip;
 	end = ip + header->code_size;
 	cfg->stat_cil_code_size += header->code_size;
+#ifdef HOST_BROWSER
+	{
+		extern int mono_wasm_jit_osr;
+		extern gboolean mono_wasm_jit_osr_scan (MonoMethod *method, MonoMethodHeader *header, guint8 *headers, const char **why);
+		extern int mono_wasm_jit_osr_layout (MonoMethodHeader *header, guint32 *offs);
+		const char *osr_why = NULL;
+		/* a vtype result is not lowered by OP_CALL_REG (mini-wasm-emitter.inc), and the transfer call is one */
+		if (cfg->method == method && COMPILE_WASM (cfg) && (mono_wasm_jit_osr & 2) && cfg->wasm_jit_tier < 2 && !cfg->wasm_osr_entry &&
+		    cfg->wasm_jit_caller_imethod && header->code_size > 0 && header->code_size < (1 << 20) &&
+		    !MONO_TYPE_ISSTRUCT (mini_get_underlying_type (sig->ret))) {
+			osr_hdr = (guint8 *) mono_mempool_alloc0 (cfg->mempool, header->code_size);
+			if (!mono_wasm_jit_osr_scan (method, header, osr_hdr, &osr_why)) {
+				osr_hdr = NULL;
+			} else {
+				osr_offs = (guint32 *) mono_mempool_alloc0 (cfg->mempool, sizeof (guint32) * MAX (1, header->num_locals));
+				mono_wasm_jit_osr_layout (header, osr_offs);
+			}
+		}
+	}
+#endif
 
 	seq_points = cfg->gen_seq_points && cfg->method == method;
 
@@ -9535,6 +9673,18 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 			}
 		}
 
+#ifdef HOST_BROWSER
+		/* MONO_WASM_JIT_OSR & 2: at the start of an eligible loop header's block, once */
+		if (G_UNLIKELY (osr_hdr) && osr_hdr [ip - header->code] && sp == stack_start &&
+		    cfg->cbb == cfg->cil_offset_to_bb [ip - cfg->cil_start] && cfg->cbb->in_scount == 0) {
+			extern gpointer mono_wasm_jit_osr_entry_for (gpointer im, MonoMethod *method, MonoMethodHeader *header, int il_offset);
+			gpointer osr_entry = mono_wasm_jit_osr_entry_for (cfg->wasm_jit_caller_imethod, method, header, GPTRDIFF_TO_INT (ip - header->code));
+			osr_hdr [ip - header->code] = 0;
+			/* at most 16 points a method: each adds a countdown to its loop and an out-of-line arm (the spill is shared) */
+			if (osr_entry && osr_npoints++ < 16)
+				wj_osr_emit_point (cfg, header, sig, osr_entry, osr_offs, end_bblock, &osr_xfer, &osr_slot_var);
+		}
+#endif
 		/*
 		 * Methods with AggressiveInline flag could be inlined even if the class has a cctor.
 		 * This might create a branch so emit it in the first code bblock instead of into initlocals_bb.
@@ -15988,6 +16138,13 @@ all_bbs_done:
 		}
 	}
 
+#ifdef HOST_BROWSER
+	/* MONO_WASM_JIT_OSR: an OSR body enters at its loop header with the leaving frame's IL locals */
+	if (cfg->wasm_osr_entry && cfg->method == method && !wj_osr_emit_entry (cfg, header, init_localsbb)) {
+		mono_cfg_set_exception (cfg, MONO_EXCEPTION_INVALID_PROGRAM);
+		goto exception_exit;
+	}
+#endif
 	cfg->ip = NULL;
 
 	if (wj_cold_on) {   /* E1 bit 32: settle the last instruction, then uncharge the handlers */

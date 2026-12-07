@@ -5391,6 +5391,12 @@ register_icalls (void)
 #ifdef HOST_BROWSER
 	{ extern int mono_wasm_jit_arraycopy (MonoObject *, int, MonoObject *, int, int);
 	  register_icall (mono_wasm_jit_arraycopy, mono_icall_sig_int32_object_int32_object_int32_int32, TRUE); }
+	/* MONO_WASM_JIT_OSR (interp.c): a tier-1 loop's transfer and an OSR body's entry. Wrapperless: none throws, and the
+	 * call sites are GC points (prepare compiles and admits; the transfer state is a registered root). */
+	{ extern gpointer mono_wasm_jit_osr_prepare (gpointer entry), mono_wasm_jit_osr_buf (void), mono_wasm_jit_osr_take (void);
+	  register_icall (mono_wasm_jit_osr_prepare, mono_icall_sig_ptr_ptr, TRUE);
+	  register_icall (mono_wasm_jit_osr_buf, mono_icall_sig_ptr, TRUE);
+	  register_icall (mono_wasm_jit_osr_take, mono_icall_sig_ptr, TRUE); }
 #endif
 	register_icall (mini_llvmonly_throw_index_out_of_range_exception, mono_icall_sig_void, TRUE);
 	register_icall (mini_llvmonly_throw_invalid_cast_exception, mono_icall_sig_void, TRUE);
