@@ -736,6 +736,10 @@ int mono_wasm_jit_prof_small = 1;
 /* MONO_WASM_JIT_THREAD_FREE: free a pthread's per-thread JIT state (slot bitmaps, descriptor arrays, PICs, memo)
  * when it exits. Without it every exited pthread's arrays stay allocated with nothing pointing at them. See R484. */
 int mono_wasm_jit_thread_free = 1;
+/* MONO_WASM_JIT_EXIT_RELEASE: at pthread exit (wj_thread_state_free), write the placeholder into every table slot this
+ * worker's JIT installed (Module.__wjSlotFn) and clear that map, so the worker stops referencing those instances while it
+ * waits in emscripten's pool. Counted WJC_MOD_EXIT_SLOTS. 0 = leave them until the next pthread's reuse reset. */
+int mono_wasm_jit_exit_release = 1;
 /* MONO_WASM_JIT_LEAN_TRY_INVOKE: the interpreter's call hook (WASM_JIT_TRY_INVOKE) calls wasm_jit_maybe_compile only
  * when the callee is still compile-eligible or JIT work is pending, instead of on every interpreted call. */
 int mono_wasm_jit_lean_try_invoke = 1;
@@ -1686,6 +1690,7 @@ mono_wasm_jit_auto_init (void)
 	{ extern int mono_wasm_jit_prof_blocks; const char *v = g_getenv ("MONO_WASM_JIT_PROF_BLOCKS"); if (v && *v) { int n = atoi (v); mono_wasm_jit_prof_blocks = (n >= 1 && n <= 16) ? n : 1; } }
 	{ const char *v = g_getenv ("MONO_WASM_JIT_PROF_SMALL"); if (v && *v) mono_wasm_jit_prof_small = atoi (v) ? 1 : 0; }
 	{ const char *v = g_getenv ("MONO_WASM_JIT_THREAD_FREE"); if (v && *v) mono_wasm_jit_thread_free = atoi (v) ? 1 : 0; }
+	{ const char *v = g_getenv ("MONO_WASM_JIT_EXIT_RELEASE"); if (v && *v) mono_wasm_jit_exit_release = atoi (v) ? 1 : 0; }
 	{ extern int mono_wasm_jit_lean_try_invoke; const char *v = g_getenv ("MONO_WASM_JIT_LEAN_TRY_INVOKE"); if (v && *v) mono_wasm_jit_lean_try_invoke = *v != '0'; }
 	{ extern int mono_wasm_jit_ic_remat; const char *v = g_getenv ("MONO_WASM_JIT_IC_REMAT"); if (v && *v) mono_wasm_jit_ic_remat = *v != '0'; }
 	{ extern int mono_wasm_jit_inline_calls; const char *v = g_getenv ("MONO_WASM_JIT_INLINE_CALLS"); if (v && *v) mono_wasm_jit_inline_calls = *v != '0'; }
@@ -3269,12 +3274,47 @@ wj_payload_window (void)
 	return on;
 }
 
+/* MODFREE: per pthread, how many table slots hold each module it installed (payload -> count). A module's last slot
+ * overwritten here means this worker's table no longer reaches its instance, which V8 can then collect; process-wide,
+ * WJC_MOD_HELD - WJC_MOD_DROPPED - WJC_MOD_EXIT_DROPPED is the number of (pthread, instance) pairs a table still holds,
+ * current modules included ([wasm-jit modfree]). Superseded modules are freed only once every pair is dropped. */
+static __thread GHashTable *wj_payload_refs;
+
+static void
+wj_payload_ref (guint32 payload, int d)
+{
+	gpointer k = GUINT_TO_POINTER (payload);
+	int c;
+	if (!payload)
+		return;
+	if (!wj_payload_refs) {
+		if (d < 0)
+			return;
+		wj_payload_refs = g_hash_table_new (g_direct_hash, g_direct_equal);
+	}
+	c = GPOINTER_TO_INT (g_hash_table_lookup (wj_payload_refs, k)) + d;
+	if (c <= 0) {
+		if (g_hash_table_remove (wj_payload_refs, k))
+			mono_wasm_jit_count (WJC_MOD_DROPPED);
+	} else {
+		if (c == 1 && d > 0)
+			mono_wasm_jit_count (WJC_MOD_HELD);
+		g_hash_table_insert (wj_payload_refs, k, GINT_TO_POINTER (c));
+	}
+}
+
 static void
 wj_slot_payload_set (int slot, guint32 payload)
 {
 	int lo = wj_slot_payload_lo, cap = wj_slot_payload_cap;
 	if (slot <= 0)
 		return;
+	if (slot >= lo && slot < lo + cap && wj_slot_payload [slot - lo] != payload) {
+		wj_payload_ref (wj_slot_payload [slot - lo], -1);
+		wj_payload_ref (payload, 1);
+	} else if (!(slot >= lo && slot < lo + cap)) {
+		wj_payload_ref (payload, 1);   /* outside the window the slot holds nothing yet */
+	}
 	if (G_UNLIKELY (slot < lo || slot >= lo + cap)) {
 		int nlo, nhi, ncap, shift;
 		if (!payload)
@@ -8405,6 +8445,32 @@ wj_thread_state_free (void *unused)
 	gint64 bytes = 0;
 #define WJ_TFREE(p) do { if (p) { bytes += mono_wasm_jit_alloc_size (p); \
 		mono_wasm_jit_free_note ((p), mono_wasm_jit_usable_size (p), "thread_exit"); g_free (p); (p) = NULL; } } while (0)
+#ifdef HOST_BROWSER
+	/* MODFREE: drop this worker's table references to every JIT module this pthread installed, so a worker parked in
+	 * emscripten's pool (or never given another pthread) does not keep superseded modules alive. Worker reuse
+	 * (jiterpreter-interp-entry.ts mono_jiterp_wasm_jit_worker_reuse) does the same fill when the NEXT pthread starts; this
+	 * does it when this one ends. Nothing JITted runs on this pthread after its per-thread state is freed below. */
+	if (mono_wasm_jit_exit_release) {
+		extern void mono_jiterp_placeholder_jit_call (void *ret_sp, void *sp, void *ftndesc, gboolean *thrown);
+		int nslots = EM_ASM_INT ({
+			var m = Module.__wjSlotFn;
+			var n = 0;
+			if (!m)
+				return 0;
+			var ph = wasmTable.get ($0);
+			m.forEach (function (v, k) { wasmTable.set (k, ph); n = n + 1; });
+			m.clear ();
+			return n;
+		}, (int) (intptr_t) &mono_jiterp_placeholder_jit_call);
+		if (nslots)
+			mono_wasm_jit_add (WJC_MOD_EXIT_SLOTS, nslots);
+	}
+#endif
+	if (wj_payload_refs) {
+		mono_wasm_jit_add (WJC_MOD_EXIT_DROPPED, g_hash_table_size (wj_payload_refs));
+		g_hash_table_destroy (wj_payload_refs);
+		wj_payload_refs = NULL;
+	}
 	wj_slot_live_cap = 0; wj_slot_installed_cap = 0; wj_slot_payload_cap = 0; wj_slot_payload_lo = 0; wj_desc_state_cap = 0;
 	wj_clo_cap = 0; wj_clo_n = 0; wj_inst_cap = 0; wj_reach_cap = 0;
 	wj_walk_cap = 0; wj_walk_sp = 0; wj_walk_marks_cap = 0; wj_walk_marks_n = 0; wj_batch_deps_cap = 0; wj_asm_mi_cap = 0; wj_asm_mi_mem = NULL;

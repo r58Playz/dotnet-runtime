@@ -32,7 +32,7 @@
 // 2200 steps of steady state. Times are CLOCK_MONOTONIC (process.hrtime), the clock `perf record -k 1` stamps.
 // Writes <outdir>/{perf.data, jit-*.dump (wasm arms), game.log, window.json}.
 import { spawn, execSync } from "child_process";
-import { mkdirSync, rmSync, writeFileSync, createWriteStream, existsSync, mkdtempSync, readdirSync, statSync, readFileSync } from "fs";
+import { mkdirSync, rmSync, writeFileSync, appendFileSync, createWriteStream, existsSync, mkdtempSync, readdirSync, statSync, readFileSync } from "fs";
 import { join, dirname, resolve } from "path";
 import { tmpdir } from "os";
 import { fileURLToPath } from "url";
@@ -92,7 +92,7 @@ const CLR_ENVS = { clr: "ikvm-clr10/env.sh", clrrelink: "ikvm-clr10-relink/env-r
 const CLR = MC ? CLR_ENVS[arm] : undefined;
 if (!(["ours", ...Object.keys(TEAVM_DIRS)].includes(arm) || /^hs\d+$/.test(arm || "") || CJ || CLR) || !outdir) {
   console.error("usage: run.mjs <ours|tvfull|tvsimple|tvfull60|tvsimple60|teavm|hs<N>|cj<V>|cjgc<V>|clr|clrrelink|clrclassic (mctick)> <outdir> [--events A|A4|B|C|D|L|E|ET|EB|EF|EM|ED|EW|ES|EL|EI] [--timeout S] [--no-attr] [--no-perf] [--no-jitdump]"
-    + " [--stop-after N] [--knob K=V (ours)] [--dumps (ours: dumpWasmJit at batch 1 and 12)] [--perf-extra 'ARGS'] [--js-flags-extra 'F1,F2' (browser arms: appended to V8's --js-flags)] [--tv-dir DIR (a TeaVM arm's served directory, e.g. a split-teavm.py output)]");
+    + " [--stop-after N] [--knob K=V (ours)] [--dumps (ours: dumpWasmJit at batch 1 and 12)] [--perf-extra 'ARGS'] [--js-flags-extra 'F1,F2' (browser arms: appended to V8's --js-flags)] [--tv-dir DIR (a TeaVM arm's served directory, e.g. a split-teavm.py output)] [--codemaps S (linux: renderer code mappings + VmData every S s)]");
   process.exit(1);
 }
 const SET = opt("events", "A");
@@ -540,6 +540,32 @@ let perfErr = "", exited = false;
 perf.on("exit", () => { exited = true; });
 
 const t0 = Date.now();
+/* --codemaps S (linux): every S seconds, the busiest renderer's executable mappings and VmData into codemaps.jsonl, with
+ * the last batch seen. V8 gives every NativeModule its own code space (one `rwxp` mapping on x64 Linux, findings 2026-12-05
+ * "THP is not the iTLB asymmetry"), so a count that only grows across re-frames says superseded JIT modules are not freed;
+ * read it beside the run's [wasm-jit modfree] line (instance references per pthread). */
+const CODEMAPS = Number(opt("codemaps", 0));
+let codemapsTimer = null;
+if (CODEMAPS > 0 && process.platform === "linux") {
+  const f = join(outdir, "codemaps.jsonl");
+  codemapsTimer = setInterval(() => {
+    try {
+      const pid = busiestRenderer();
+      if (!pid) return;
+      let rwx = 0, rwxKb = 0, xv8 = 0;
+      for (const l of readFileSync(`/proc/${pid}/maps`, "utf8").split("\n")) {
+        const m = l.match(/^([0-9a-f]+)-([0-9a-f]+) (\S{4}) /);
+        if (!m) continue;
+        if (m[3] === "rwxp") { rwx++; rwxKb += (parseInt(m[2], 16) - parseInt(m[1], 16)) / 1024; }
+        if (m[3][2] === "x" && /\[anon:v8\]/.test(l)) xv8++;
+      }
+      const vd = readFileSync(`/proc/${pid}/status`, "utf8").match(/^VmData:\s+(\d+) kB/m);
+      const bs = Object.keys(batchT).map(Number);
+      appendFileSync(f, JSON.stringify({ t_s: Math.round((Date.now() - t0) / 100) / 10, pid, rwx_maps: rwx, rwx_kb: Math.round(rwxKb),
+        x_anon_v8_maps: xv8, vmdata_kb: vd ? Number(vd[1]) : null, batch: bs.length ? Math.max(...bs) : 0 }) + "\n");
+    } catch { }
+  }, CODEMAPS * 1000);
+}
 if (HS || CLR) {
   let buf = "";
   const feed = (d) => { buf += d.toString(); let k; while ((k = buf.indexOf("\n")) >= 0) { onLine(buf.slice(0, k)); buf = buf.slice(k + 1); } };
@@ -615,6 +641,7 @@ if (xct?.p) {
 try { process.kill(-perf.pid, "SIGINT"); } catch { }
 for (let i = 0; i < 300 && !exited; i++) await sleep(100);
 if (!exited) { try { process.kill(-perf.pid, "SIGKILL"); } catch { } await sleep(500); }
+if (codemapsTimer) clearInterval(codemapsTimer);
 if (server) server.kill("SIGKILL");
 // a failed mctick run keeps its seed copy: it holds the OPFS state at the failure (lib/mcdrive.mjs reapProfile)
 if (env.__J2D_PROFILE && !(MC && (failed || checksum === null))) rmSync(env.__J2D_PROFILE, { recursive: true, force: true });

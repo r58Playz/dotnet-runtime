@@ -1644,6 +1644,10 @@ enum {
 	WJC_REEMIT_KNOB_OFF,         /* re-emission drains dropped at the broker's first gate: optional, with MONO_WASM_JIT_REEMIT=0 */
 	WJC_REEMIT_DEFERRED,         /* ... compiled, and the group's re-frame deferred (MONO_WASM_JIT_REFRAME_MS; refresh_batch -2) */
 	WJC_T1U_ABSORBED,            /* MONO_WASM_JIT_T1_UNIT: unit members a landed B4 / CONSOL framing took into an edge group */
+	WJC_MOD_HELD,                /* MODFREE: a pthread's first table slot of a module (an instance its table now reaches) */
+	WJC_MOD_DROPPED,             /* ... its last slot of a module overwritten (the table no longer reaches that instance) */
+	WJC_MOD_EXIT_DROPPED,        /* ... modules a pthread still held at its exit (released by MONO_WASM_JIT_EXIT_RELEASE) */
+	WJC_MOD_EXIT_SLOTS,          /* ... table slots reset to the placeholder at pthread exit */
 	WJC_MAX
 };
 
