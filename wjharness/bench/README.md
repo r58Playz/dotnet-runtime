@@ -17,6 +17,7 @@ bench/
                       teavm-patch/ (build-time bytecode patches), web/, build.sh, build-teavm.sh
   mcgen/              Minecraft 26.2's world generation, over mctick's sources: src/ (all arms), src-jvm/, src-teavm/,
                       build.sh
+  osr/                MONO_WASM_JIT_OSR's positive control: osrtest.jar (Java loops + a C# library), see "osr"
   dnperf/             dotnet/performance's MicroBenchmarks in a browser page: chrome-engine.mjs (a BenchmarkDotNet
                       wasm engine), benchmark-main.mjs (BDN's main.mjs template + hooks), mt-shim/ (see "dnperf")
 ```
@@ -218,3 +219,12 @@ chrome-engine.mjs's header lists its environment (`WJB_RUNTIME_OPTIONS`, `WJB_EN
 `WJB_CONFIG={"maxParallelDownloads":4}`, and the page clock is 5 us granular, so BDN's pilot overflows on near-empty
 cases (`Operations < 0` in a case's pilot measurements: not a measurement).
 
+## osr
+
+`wj bench/osr/build [--install]` writes `$WJ_STATE/arms/osr/osrtest.jar` and `expected.txt` (build.sh's header has the
+details). Every phase is a loop whose activation outlives a tier change -- interpreter -> JIT, tier 1 -> tier 2, loops
+inside try / catch / finally, and generic C# shapes (struct locals with references, Span, a generic instantiation, ref
+locals, a struct return, foreach, using) in osrcs.dll, run by AppDomain.ExecuteAssembly. Run it with
+`wj j2d/run ours <dir> --jar osrtest.jar --no-perf --no-attr --dumps --window-batches 1,13` (add
+`--knob MONO_WASM_JIT_OSR=0` for the control arm): the checksum and every `[osr-cs]` line must equal expected.txt, and
+`[wasm-jit osr]` counts the transfers and names the first refusals.

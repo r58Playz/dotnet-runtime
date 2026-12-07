@@ -1,0 +1,3 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net11.0</TargetFramework><AssemblyName>osrcs</AssemblyName><Nullable>disable</Nullable><Optimize>true</Optimize><Deterministic>true</Deterministic></PropertyGroup>
+</Project>
