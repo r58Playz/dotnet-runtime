@@ -8921,7 +8921,7 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 #ifdef HOST_BROWSER
 	{
 		extern int mono_wasm_jit_osr;
-		extern gboolean mono_wasm_jit_osr_scan (MonoMethod *method, MonoMethodHeader *header, guint8 *headers, const char **why);
+		extern gboolean mono_wasm_jit_osr_scan (MonoMethod *method, MonoMethodHeader *header, guint8 *headers, gboolean in_try, const char **why);
 		extern int mono_wasm_jit_osr_layout (MonoMethodHeader *header, guint32 *offs);
 		const char *osr_why = NULL;
 		/* a vtype result is not lowered by OP_CALL_REG (mini-wasm-emitter.inc), and the transfer call is one */
@@ -8929,7 +8929,7 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 		    cfg->wasm_jit_caller_imethod && header->code_size > 0 && header->code_size < (1 << 20) &&
 		    !MONO_TYPE_ISSTRUCT (mini_get_underlying_type (sig->ret))) {
 			osr_hdr = (guint8 *) mono_mempool_alloc0 (cfg->mempool, header->code_size);
-			if (!mono_wasm_jit_osr_scan (method, header, osr_hdr, &osr_why)) {
+			if (!mono_wasm_jit_osr_scan (method, header, osr_hdr, FALSE, &osr_why)) {
 				osr_hdr = NULL;
 			} else {
 				osr_offs = (guint32 *) mono_mempool_alloc0 (cfg->mempool, sizeof (guint32) * MAX (1, header->num_locals));

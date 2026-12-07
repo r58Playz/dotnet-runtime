@@ -1649,7 +1649,7 @@ enum {
 	WJC_MOD_EXIT_DROPPED,        /* ... modules a pthread still held at its exit (released by MONO_WASM_JIT_EXIT_RELEASE) */
 	WJC_MOD_EXIT_SLOTS,          /* ... table slots reset to the placeholder at pthread exit */
 	WJC_OSR_T1_POINTS,           /* MONO_WASM_JIT_OSR & 2: tier-1 loop-header transfer points emitted (compile time) */
-	WJC_OSR_T1_SITES,            /* ... their transfer calls lowered by the emitter (compile time; equals POINTS minus bails) */
+	WJC_OSR_T1_SITES,            /* ... transfer calls the emitter lowered: one a method, its points share it (compile time) */
 	WJC_OSR_ENTRIES,             /* ... (method, loop header) entries interned */
 	WJC_OSR_COMPILED,            /* ... OSR bodies compiled */
 	WJC_OSR_RETRY,               /* ... OSR compiles that failed retriably (tried again at the next count) */

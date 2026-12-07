@@ -874,8 +874,9 @@ int mono_wasm_jit_t2_loop_count = 65536;
  * mono_wasm_jit_osr_layout) and branches to the loop header. It is registered like any body, on a fresh e/f pair nothing
  * else calls, with no InterpMethod (no adapter patching) and no B4 edges, and is admitted per thread at transfer time
  * (interp.c mono_wasm_jit_osr_prepare). Eligible headers (mono_wasm_jit_osr_scan): the root method's IL, an empty IL
- * stack, outside every exception clause -- the frame being left must not run a handler for an exception the OSR body
- * let escape. Refused methods: localloc, jmp, varargs, wrappers, and a local's address taken while a byref, byref-like
+ * stack, outside every handler and filter; a tier-1 point also outside every protected range, an interpreter transfer
+ * also inside one -- the frame being left must not run a handler for an exception the OSR body let escape, and the
+ * interpreter's is made unprotected for the call (its ip past the code). Refused methods: localloc, jmp, varargs, wrappers, and a local's address taken while a byref, byref-like
  * or pointer local or argument exists (it could point into the frame being left). At most MONO_WASM_JIT_OSR_MAX bodies.
  * Counted WJC_OSR_*, printed as [wasm-jit osr]. 0 = off. */
 int mono_wasm_jit_osr = 3;
@@ -919,10 +920,13 @@ mono_wasm_jit_osr_layout (MonoMethodHeader *header, guint32 *offs)
 
 /* MONO_WASM_JIT_OSR: may an activation of METHOD (its IL in HEADER) leave its frame at a loop header? Returns FALSE with
  * *WHY (a static literal) for a method no header of which may be entered; otherwise, when HEADERS is non-NULL
- * (header->code_size bytes, zeroed by the caller), marks each backward-branch target outside every clause. */
-gboolean mono_wasm_jit_osr_scan (MonoMethod *method, MonoMethodHeader *header, guint8 *headers, const char **why);
+ * (header->code_size bytes, zeroed by the caller), marks each backward-branch target outside every handler and filter,
+ * and, unless IN_TRY, outside every protected range too. A header inside a try is entered only from the interpreter,
+ * whose frame is made unprotected for the transfer (interp.c wj_osr_from_interp); a tier-1 frame's EH table maps the
+ * transfer block's IL offset to the clause it sits in, so its points stay outside them. */
+gboolean mono_wasm_jit_osr_scan (MonoMethod *method, MonoMethodHeader *header, guint8 *headers, gboolean in_try, const char **why);
 gboolean
-mono_wasm_jit_osr_scan (MonoMethod *method, MonoMethodHeader *header, guint8 *headers, const char **why)
+mono_wasm_jit_osr_scan (MonoMethod *method, MonoMethodHeader *header, guint8 *headers, gboolean in_try, const char **why)
 {
 	const guchar *start = header->code, *ip = start, *end = start + header->code_size;
 	MonoMethodSignature *sig = mono_method_signature_internal (method);
@@ -994,7 +998,7 @@ mono_wasm_jit_osr_scan (MonoMethod *method, MonoMethodHeader *header, guint8 *he
 		for (i = 0; i < header->num_clauses; ++i) {
 			MonoExceptionClause *c = &header->clauses [i];
 			guint32 o;
-			for (o = c->try_offset; o < c->try_offset + c->try_len && o < header->code_size; ++o)
+			for (o = c->try_offset; !in_try && o < c->try_offset + c->try_len && o < header->code_size; ++o)
 				headers [o] = 0;
 			for (o = c->handler_offset; o < c->handler_offset + c->handler_len && o < header->code_size; ++o)
 				headers [o] = 0;

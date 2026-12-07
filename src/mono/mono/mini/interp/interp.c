@@ -14539,7 +14539,7 @@ mono_interp_profiler_raise_tail_call (InterpFrame *frame, MonoMethod *new_method
  * canonical one (mono_interp_get_imethod); InterpMethods are never freed on this workload, and a body swap retires one
  * rather than reusing it, which the transfer checks. */
 extern int mono_wasm_jit_osr, mono_wasm_jit_osr_interp_count, mono_wasm_jit_osr_t1_count, mono_wasm_jit_osr_max;
-extern gboolean mono_wasm_jit_osr_scan (MonoMethod *method, MonoMethodHeader *header, guint8 *headers, const char **why);
+extern gboolean mono_wasm_jit_osr_scan (MonoMethod *method, MonoMethodHeader *header, guint8 *headers, gboolean in_try, const char **why);
 extern void mono_wasm_jit_thread_state_note (void);
 extern int mono_wasm_jit_verbose;
 typedef struct {
@@ -14845,7 +14845,7 @@ wj_osr_from_interp (InterpFrame *frame, int bb_index)
 	WjOsrEntry *e;
 	int il = -1, k, eslot, i;
 	guint8 *st;
-	if (!im->wasm_jit_pp_il || !im->local_offsets)
+	if (!im->wasm_jit_pp_il || !im->local_offsets || !im->jinfo)
 		return 0;
 	for (k = 0; im->wasm_jit_pp_il [k] != G_MAXINT32; k += 2)
 		if (im->wasm_jit_pp_il [k] == bb_index) {
@@ -14882,7 +14882,7 @@ wj_osr_from_interp (InterpFrame *frame, int bb_index)
 			return 0;
 		}
 		hdrs = (guint8 *) g_malloc0 (MAX (1, h->code_size));
-		ok = mono_wasm_jit_osr_scan (im->method, h, hdrs, &why) && (guint32) il < h->code_size && hdrs [il];
+		ok = mono_wasm_jit_osr_scan (im->method, h, hdrs, TRUE, &why) && (guint32) il < h->code_size && hdrs [il];
 		g_free (hdrs);
 		if (!ok) {
 			wj_osr_refuse (e, why ? why : "not an eligible loop header");
@@ -14898,7 +14898,11 @@ wj_osr_from_interp (InterpFrame *frame, int bb_index)
 	for (i = 0; i < e->nlocals && i < e->ih->num_locals; ++i)
 		stackval_to_data (e->ih->locals [i], (stackval *) (frame_locals (frame) + im->local_offsets [i]), st + e->offs [i], FALSE);
 	{
+		/* THE LEAVING FRAME PROTECTS NOTHING FROM HERE: the OSR body runs every handler of the rest of the activation, so an
+		 * exception it lets escape must pass this frame by. Its ip is put just past the code (interp_frame_get_ip takes 1
+		 * off), inside no clause's range; the frame only returns after this. A stack trace shows the method twice. */
 		MonoLMFExt ext;
+		frame->state.ip = (const guint16 *) ((guint8 *) im->jinfo->code_start + im->jinfo->code_size) + 1;
 		interp_push_lmf (&ext, frame);
 		mono_wasm_jit_invoke_caught (im->method, eslot, frame->stack, frame->retval);
 		interp_pop_lmf (&ext);
