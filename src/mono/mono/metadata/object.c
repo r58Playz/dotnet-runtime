@@ -2412,6 +2412,17 @@ mono_class_create_runtime_vtable (MonoClass *klass, MonoError *error)
 	 */
 	if (!m_class_get_vtable_size (klass))
 		mono_class_setup_vtable (klass);
+#ifdef HOST_BROWSER
+	/* CHA (MONO_WASM_JIT_S3, class-setup-vtable.c): a class's overrides are recorded when its vtable is set up
+	 * (cha_note_overrides), and a CHA guard trusts that no override exists unless recorded BEFORE any instance does. A
+	 * class whose vtable size came from AOT data, a generic instance (sized from its definition) and every array class
+	 * after the first of its kind reach here with no vtable, so an instance could exist with its overrides unrecorded and
+	 * a guard inline the base method for it (review 2026-12-06). Set the vtable up first; this is the same call the line
+	 * above makes for a class with no size. It also gives MONO_WASM_CLASS_RECORD bit 32's copy of klass->vtable (filled
+	 * below) a value for those classes, whose copy stayed NULL and sent every method-identity guard to its slow path. */
+	else if (!m_class_get_vtable (klass) && !MONO_CLASS_IS_INTERFACE_INTERNAL (klass) && mono_class_cha_enabled ())
+		mono_class_setup_vtable (klass);
+#endif
 
 	if (mono_class_is_ginst (klass) && !m_class_get_vtable (klass))
 		mono_class_check_vtable_constraints (klass, NULL);
