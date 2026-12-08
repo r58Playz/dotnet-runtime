@@ -1229,8 +1229,9 @@ gint32 mono_wasm_jit_idhash_pred, mono_wasm_jit_idhash_emitted;
 
 #ifdef HOST_BROWSER
 /* MONO_WASM_JIT_ARRAYCOPY's copy (knob comment above): 1 = copied, 0 = not handled (nulls, negative or out-of-range
- * bounds, a multi-dimensional array, a value type with references, an element the destination does not take), which
- * the caller hands to IKVM's own ByteCodeHelper.arraycopy for its exceptions and store checks. One vtable for both arrays
+ * bounds, a multi-dimensional or non-zero-based array, a value type with references, arrays of two different value
+ * types, an element the destination does not take exactly), which the caller hands to Array.Copy itself: it copies only
+ * where Array.Copy would have copied the same elements and thrown nothing. One vtable for both arrays
  * means one element type, so no element needs a store check; the copy is overlap-safe either way. Registered without a
  * wrapper: it neither allocates nor throws. Two different reference vector types (never the same array) are copied
  * element by element, each value checked AS LOADED and stored with its write barrier. */
@@ -1254,9 +1255,9 @@ mono_wasm_jit_arraycopy (MonoObject *so, int sp, MonoObject *dobj, int dp, int l
 		 * exactly the destination's element class (TimSort's Object[] tmp back into the Pair[] it sorts). CHECK WHAT IS
 		 * STORED: each element is loaded once, checked, and that value stored -- a scan followed by a bulk copy read the
 		 * source twice, so another thread's store in between put an unchecked object into a typed array (review
-		 * 2026-12-06). On a mismatch the WHOLE copy goes to IKVM, which copies again from the start (the prefix already
-		 * written is the same values, or values a racing writer stored, which Java allows) and throws at the bad element.
-		 * Different vtables are different arrays, so there is no overlap. */
+		 * 2026-12-06). On a mismatch the WHOLE copy goes to Array.Copy, which copies again from the start (the prefix
+		 * already written is the same values, or values a racing writer stored) and casts each element; what a failed
+		 * Array.Copy leaves in the destination is unspecified. Different vtables are different arrays: no overlap. */
 		MonoClass *se = m_class_get_element_class (vt->klass), *de = m_class_get_element_class (dobj->vtable->klass);
 		if (m_class_is_valuetype (se) || m_class_is_valuetype (de))
 			goto declined;
@@ -1475,8 +1476,9 @@ int mono_wasm_jit_cast_census = 0;
  * is verified instead); 32 = a SINK castclass gets its check right after each failing definition in a cold block, where
  * nothing observable lies between that definition and the check (type-checking.c wj_md_sink walks the way), and becomes a
  * move; isinst is never moved; 64 = the classes above also come from an array element (its array's element class: array
- * stores are checked) and from an Unsafe.As<T> in Java code IKVM compiled (IKVM_LAZY_VERIFY_STORES's read of an erased
- * field, whose stores were checked against T), where the walk passed through to the field's erased type before; 128 = a
+ * stores are checked) and from an Unsafe.As<T> anywhere (the API's contract: the result is a T; IKVM_LAZY_VERIFY_STORES
+ * reads an erased field so, every store into it checked against T), where the walk passed through to the source before
+ * (in Java code IKVM compiled only, until 2026-12-08); 128 = a
  * multi-definition source whose definitions that do not prove the class (an argument's incoming value included) cannot
  * reach the cast (a forward walk that stops at every definition; methods with clauses refused) counts as MULTI: IKVM's
  * generation 2 casts an erased parameter at entry, stores it back, and casts it again at each use. RELOAD
@@ -1780,11 +1782,10 @@ mono_wasm_jit_auto_init (void)
 		printf ("[wasm-jit roles] on: %s (census role sets %s)\n", mono_wasm_jit_roles, wasm_count_roles ? "on" : "off");
 	  } }
 	{ extern int mono_wasm_jit_gcp_pure; const char *gp = g_getenv ("MONO_WASM_JIT_GCP_PURE"); if (gp && *gp) mono_wasm_jit_gcp_pure = atoi (gp); }
-	{ extern int mono_wasm_jit_delegate_dyn_pic, mono_wasm_jit_entry_poll, mono_wasm_jit_volatile_load, mono_wasm_jit_max_params;
+	{ extern int mono_wasm_jit_delegate_dyn_pic, mono_wasm_jit_entry_poll, mono_wasm_jit_max_params;
 	  const char *v;
 	  if ((v = g_getenv ("MONO_WASM_JIT_DELEGATE_DYN_PIC")) && *v) mono_wasm_jit_delegate_dyn_pic = atoi (v);
 	  if ((v = g_getenv ("MONO_WASM_JIT_ENTRY_POLL")) && *v) mono_wasm_jit_entry_poll = atoi (v);
-	  if ((v = g_getenv ("MONO_WASM_JIT_VOLATILE_LOAD")) && *v) mono_wasm_jit_volatile_load = atoi (v);
 	  if ((v = g_getenv ("MONO_WASM_JIT_MAX_PARAMS")) && *v) {
 		int n = atoi (v);
 		if (n >= 16 && n <= WASM_FUNCTYPE_MAX_PARAMS) mono_wasm_jit_max_params = n;   /* out of range: the default stands */
@@ -2271,14 +2272,18 @@ int mono_wasm_jit_hash_inline = 1;
  * 32 = also fold branch chains (`if (c1) goto X; if (c2) goto X`, the second block speculable) into one branch on c1 | c2
  * (wj_bchain_run), float compares only unless 64 is set too: AABB.testOverlap's exits (findings M82). 0 = off. */
 int mono_wasm_jit_select = 31;
-/* MONO_WASM_JIT_ARRAYCOPY: a call to IKVM.Runtime.ByteCodeHelper.arraycopy (System.arraycopy) calls
+/* MONO_WASM_JIT_ARRAYCOPY: a call to System.Array.Copy (Array, int, Array, int, int) in JIT code calls
  * mono_wasm_jit_arraycopy first, which copies when the bounds hold and both arrays have the same vtable (a vector: same
  * type, so every element is storable: memmove, or the bulk ref copy + card marks) or are two reference vectors whose
- * elements it checks one by one as it stores them; it returns 0 otherwise, so IKVM's own code throws or store-checks. IKVM's is AOT'd C#: per element a loop check, two frame stores and a card mark (jbox2d's
- * TimSort: 3.5% of the step, M14). 0 = off. Default 1 since 2026-12-01, promoted with IKVM_STATIC_FINAL_CONST and
- * S2_HOT_LIMIT=240 as one combination (findings M95: on the N100 proxy jbox2d -1.4% cycles, mctick -1.9%, mcgen level, n=4
- * / 2 / 2 disjoint; M4 P-cores jbox2d level, mctick -1.7%; game gate and an 8-run mctick fault gate clean; measured
- * together, not apart -- their single reads did not add). */
+ * elements it checks one by one as it stores them; it returns 0 otherwise, and the call to Array.Copy itself throws,
+ * converts or casts. Array.Copy is AOT'd C# that checks its arguments in managed code before an icall copies. IKVM's
+ * System.arraycopy reaches it through ByteCodeHelper.arraycopy's inlined same-type fast path (the IKVM fork, 2026-12-08).
+ * Until 2026-12-08 this intercepted IKVM's ByteCodeHelper.arraycopy by name, and IKVM's own copy was AOT'd C#: per
+ * element a loop check, two frame stores and a card mark (jbox2d's TimSort: 3.5% of the step, M14). That form was
+ * default 1 from 2026-12-01, promoted with IKVM_STATIC_FINAL_CONST and S2_HOT_LIMIT=240 as one combination (findings
+ * M95: on the N100 proxy jbox2d -1.4% cycles, mctick -1.9%, mcgen level, n=4 / 2 / 2 disjoint; M4 P-cores jbox2d level,
+ * mctick -1.7%; measured together, not apart); the Array.Copy form's own reading is in the findings log (2026-12-08).
+ * 0 = off. */
 int mono_wasm_jit_arraycopy_on = 1;
 /* MONO_WASM_JIT_ILOFS_DEDUPE: an EH-record method's block skips its IL-offset store when every predecessor has the same
  * offset and region and reaches it by a plain edge, so the record already holds it (60% of getBlockState's executed
@@ -2315,42 +2320,6 @@ int mono_wasm_jit_pic_l0 = 1;
  * groups mctick -1.8% on the M4's P-cores (n=4, overlapping, e29) and -1.2% on the N100's core (n=3, overlapping, l11);
  * 10 was 6.4% worse than 20 (e28). */
 int mono_wasm_jit_b4_ic = 20;
-/* MONO_WASM_JIT_VOLATILE_LOAD=1: a SEQ barrier followed (past null checks and constants) by a load mono flagged
- * MONO_INST_VOLATILE -- IKVM's Java volatile read, which it brackets as Thread.MemoryBarrier(); volatile. ldfld -- emits no
- * fence, and the load becomes a seq-cst wasm atomic load (a plain mov on x64). Only 1-, 2- and 4-byte loads at a naturally
- * aligned offset; others keep the fence. 0 = the fence, as before. 3 = as 1, but the store-reach scan (below) passes a store
- * mono did not flag volatile and visits each block once, in a budget of 256 blocks against 1's 16 visits
- * (wj_vol_store_reaches, mini-wasm-ir.inc, has the argument): at 1, LevelChunk.getBlockState's PalettedContainer.data read
- * keeps its fence behind the plain stores and guard diamonds of its tier-2 inlines, and the instruction after that
- * `mfence` is the method's hottest on the N100's core (g39: 0.42 M cycles a tick, 0.11 more in tickChunk's copy).
- * 4 = 3 passing VOLATILE stores too: UNSOUND, the positive control of runs/2026-12-04-vsb (a store-buffer litmus test).
- * The read-side fence is also the StoreLoad fence of any Java volatile store before it that has none of its own, and two
- * kinds do not: (a) IKVM merges a store's trailing barrier into the next barrier of the same straight-line IL
- * (CodeEmitter.RemoveRedundantMemoryBarriers) -- wj_vol_store_reaches keeps every fence a store reaches without an
- * intervening fence or call into IKVM-compiled Java; (b) IKVM.Runtime's Unsafe emulation stored with Volatile.Write or
- * a bare `volatile. stind` and no fence. The first build without (a) stopped 262c's memwalk datapack (2026-11-16,
- * findings note "levers3"). (b) (audit 2026-11-21, plan abstract-hatching-stearns E1): IKVM ada11be7e fences after every
- * Unsafe put*Volatile; every other `volatile.` store IKVM emits for a Java volatile is followed by a barrier
- * (RuntimeSimpleJavaField, atomic.cs, Unsafe's array-volatile delegate through its fenced callers). An INLINED
- * Volatile.Write is OP_ATOMIC_STORE_* (intrinsics.c), a seq-cst wasm atomic store, which V8 lowers to xchg on x64
- * (code-generator-x64.cc EmitStore<seq_cst>; the decoder's atomic order is kSeqCst, function-body-decoder-impl.h) -- but
- * an AOT'd one is a plain store (intrinsics.c skips the intrinsic under llvm-only AOT), and ByteCodeHelper's
- * VolatileWrite* for bool / byte / char / short / float are NoInlining Volatile.Writes (long / double use
- * Interlocked.Exchange, seq-cst) (plan v3 review R1). So since plan v3:
- * IKVM's EmitUnsafeVolatileSetImpl puts a barrier after its VolatileWrite* call (R1); the scan keeps the fence at a call
- * into C#, passes a wrapper or icall mono added, and stops only at a call into Java (R2, wj_vol_store_reaches); and only
- * a Java root converts (R3, wj_vol_java_method). [wasm-jit volatile] conv must equal used, lost must be 0.
- * 262c memwalk gate (2026-11-22, runs/2026-11-22-v3/MW): 10 of 10 runs at 1 stepped (5 of 5 controls). mctick: -1.3 M
- * cycles a tick (n=3, overlapping). 1 was the default from then, in the M1 set: 262n Q60 with GI_SHARE=70 + INLINE_COLD_CALL=1 + GI_COLD=1 + VOLATILE_LOAD=1 on the then
- * defaults (2026-11-22, n=3 a side, disjoint): server-tick cycles 79.19 -> 73.88 M (-6.7%), instructions -2.8%, calls -9%
- * (findings note "plan v3 M1 + call profile v2 implemented"; not split by knob on 262n).
- * 3 is the default since 2026-12-04. Its positive control is a store-buffer litmus test (runs/2026-12-04-vsb, Main's static
- * volatiles with a plain store between each thread's volatile store and load, M4): 0 forbidden outcomes in 2 x 2.46 M + 2 x 24.6 M
- * rounds at 3, 0 at 1, and 75 k / 220 k / 17.0 M at 4. mctick converts 677 barriers against 1's 529, none out of budget (e83).
- * Gates (e83, as a knob): 262n x2, 262u x2, mcsr, 262c verdict ok, 8 / 8 mctick fault runs; mctick and jbox2d level on the M4.
- * On the N100's core, over F9FILL (g41 / g41b, cycles, --events E): mcgen -3.9% (n=2 a side, disjoint, equal instructions),
- * mctick -2.2% (n=4 / 3, overlapping; L1D misses -1.3%), jbox2d level (n=4 / 3 of one tier-2 landing, within 0.1%). */
-int mono_wasm_jit_volatile_load = 3;
 /* MONO_WASM_JIT_MAX_PARAMS: the largest wasm functype a JIT body or call site may use (this, args and the frame-base
  * argument), from 16 (the old fixed limit) up to WASM_FUNCTYPE_MAX_PARAMS (24): args spill into the per-thread scratch at
  * 8 bytes a slot below the result slot at 192, and the residual path passes > 16 through many_args. A method that calls

@@ -516,7 +516,7 @@ emit_unsafe_intrinsics (MonoCompile *cfg, MonoMethod *cmethod, MonoMethodSignatu
 #ifdef HOST_BROWSER
 			{ extern int mono_wasm_jit_cast_census, mono_wasm_jit_cast_elim;
 			  extern void mono_wasm_jit_cast_census_note_as (MonoCompile *cfg, MonoInst *mov, MonoClass *k);
-			  /* CAST_ELIM bit 64: IKVM_LAZY_VERIFY_STORES's read of an erased field is a T (type-checking.c) */
+			  /* CAST_ELIM bit 64: the result is a T by the API's contract (type-checking.c) */
 			  if (G_UNLIKELY (mono_wasm_jit_cast_census || mono_wasm_jit_cast_elim) && COMPILE_WASM (cfg) && MONO_TYPE_IS_REFERENCE (t))
 				mono_wasm_jit_cast_census_note_as (cfg, ins, ins->klass); }
 #endif
@@ -1090,12 +1090,13 @@ mini_emit_inst_for_method (MonoCompile *cfg, MonoMethod *cmethod, MonoMethodSign
 		return NULL;
 
 #ifdef HOST_BROWSER
-	/* MONO_WASM_JIT_ARRAYCOPY (mini-wasm.c): IKVM's System.arraycopy goes to a C copy first; 0 = not handled, IKVM's own */
+	/* MONO_WASM_JIT_ARRAYCOPY (mini-wasm.c): Array.Copy (Array, int, Array, int, int) goes to a C copy first; 0 = not
+	 * handled, Array.Copy itself (its exceptions, conversions and element casts) */
 	{ extern int mono_wasm_jit_arraycopy_on;
-	  if (COMPILE_WASM (cfg) && mono_wasm_jit_arraycopy_on && fsig->param_count == 5 && !fsig->hasthis &&
-	      fsig->params [0]->type == MONO_TYPE_OBJECT && fsig->params [2]->type == MONO_TYPE_OBJECT &&
-	      !strcmp (cmethod->name, "arraycopy") && !strcmp (cmethod_klass_name, "ByteCodeHelper") &&
-	      !strcmp (cmethod_klass_name_space, "IKVM.Runtime")) {
+	  if (COMPILE_WASM (cfg) && mono_wasm_jit_arraycopy_on && cmethod->klass == mono_defaults.array_class &&
+	      fsig->param_count == 5 && !fsig->hasthis && fsig->params [1]->type == MONO_TYPE_I4 &&
+	      fsig->params [3]->type == MONO_TYPE_I4 && fsig->params [4]->type == MONO_TYPE_I4 && MONO_TYPE_IS_VOID (fsig->ret) &&
+	      !strcmp (cmethod->name, "Copy")) {
 		MonoBasicBlock *ac_slow, *ac_end;
 		MonoInst *ac_r;
 		NEW_BBLOCK (cfg, ac_slow);
@@ -1105,7 +1106,7 @@ mini_emit_inst_for_method (MonoCompile *cfg, MonoMethod *cmethod, MonoMethodSign
 		MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_IBEQ, ac_slow);
 		MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_BR, ac_end);
 		MONO_START_BB (cfg, ac_slow);
-		ac_slow->out_of_line = TRUE;   /* bounds, nulls, mixed types: the throwing / checked path */
+		ac_slow->out_of_line = TRUE;   /* bounds, nulls, mixed types: the throwing / converting path */
 		mono_emit_method_call (cfg, cmethod, args, NULL);
 		MONO_START_BB (cfg, ac_end);
 		mono_wasm_jit_counters [WJC_ARRAYCOPY_SITES]++;

@@ -875,7 +875,7 @@ static __thread GHashTable *wj_cc_erased;   /* MonoInst * pushed by an ldfld / l
 static __thread GHashTable *wj_cc_site;     /* OP_CASTCLASS / OP_ISINST -> WjCastSite, this compile */
 static __thread GHashTable *wj_cc_why;      /* OP_CASTCLASS / OP_ISINST -> its category + 1, this compile (census or L0) */
 static __thread GHashTable *wj_cc_elem;     /* bit 64: an ldelem's load of a reference -> its array's vreg + 1, this compile */
-static __thread GHashTable *wj_cc_as;       /* bit 64: an Unsafe.As<T> move in Java code IKVM compiled -> T, this compile */
+static __thread GHashTable *wj_cc_as;       /* bit 64: an Unsafe.As<T> move -> T, this compile */
 /* bit 64's liveness (`[wasm-jit cast-elim] ... elem_as`): element loads and Unsafe.As moves recorded, and the times
  * wj_md_def_class gave a class from each (a lookup, not a removed check: the static / multi / sunk counts are those) */
 gint32 mono_wasm_jit_cast_elem_noted, mono_wasm_jit_cast_as_noted, mono_wasm_jit_cast_elem_used, mono_wasm_jit_cast_as_used;
@@ -953,22 +953,17 @@ mono_wasm_jit_cast_census_note_elem (MonoCompile *cfg, MonoInst *load, MonoInst 
 	mono_atomic_inc_i32 (&mono_wasm_jit_cast_elem_noted);
 }
 
-/* intrinsics.c, Unsafe.As<T>(object): MOV is the move mono emits for it. Recorded only in Java code IKVM compiled (a
- * dynamic image, IKVM.Java, ikvmc_*; cfg->current_method, so an inlinee is judged by its own image), where IKVM emits it
- * for one thing: IKVM_LAZY_VERIFY_STORES's read of an erased field, every store into which was proved or checked against
- * T (IKVM's compiler.cs EmitRetypedFieldCast), so the read is null or a T. CAST_ELIM bit 64 takes T as the move's class
- * where the walk would otherwise pass through it to the field's erased type, `object`. */
+/* intrinsics.c, Unsafe.As<T>(object): MOV is the move mono emits for it (typed T: mono's own intrinsic sets its klass).
+ * The API's contract is that the result is a T: Unsafe.As<T>(o) is defined only where (T)o would have succeeded, so o is
+ * null or a T, and CAST_ELIM bit 64 takes T as the move's class where the walk would otherwise pass through it to the
+ * source's static class. Any compiler may lean on it; IKVM does for IKVM_LAZY_VERIFY_STORES's read of an erased field
+ * (`object` in the field's signature), every store into which it proved or checked against T (IKVM's compiler.cs
+ * EmitRetypedFieldCast). wj_cc_proves trusts parent chains only, so an interface or array T proves nothing here. */
 void mono_wasm_jit_cast_census_note_as (MonoCompile *cfg, MonoInst *mov, MonoClass *k);
 void
 mono_wasm_jit_cast_census_note_as (MonoCompile *cfg, MonoInst *mov, MonoClass *k)
 {
-	MonoMethod *m = cfg->current_method;
-	MonoImage *img = (m && m->klass) ? m_class_get_image (m->klass) : NULL;
-	const char *an;
-	if (!mov || !k || !img)
-		return;
-	an = img->assembly_name;
-	if (!image_is_dynamic (img) && !(an && (!strcmp (an, "IKVM.Java") || !strncmp (an, "ikvmc_", 6))))
+	if (!mov || !k)
 		return;
 	wj_cc_reset (cfg);
 	g_hash_table_insert (wj_cc_as, mov, k);

@@ -1580,15 +1580,15 @@ enum {
 	WJC_GI_SHARE_REFUSED,        /* ... warm records (>= GI_MIN_N) whose lower bound missed the bar */
 	WJC_GI_COLD_MARKED,          /* guarded-inline fallback blocks marked wasm_cold (the inline landed; compile time, ungated) */
 	WJC_GI_COLD_HINTS,           /* MONO_WASM_JIT_GI_COLD: branch hints emitted because a target block was wasm_cold */
-	WJC_VOL_ATOMIC_CONV,         /* MONO_WASM_JIT_VOLATILE_LOAD: SEQ barriers converted (the fence dropped; ungated) */
-	WJC_VOL_ATOMIC_USED,         /* ... the marked load emitted as an atomic load (must equal _CONV) */
-	WJC_VOL_ATOMIC_LOST,         /* ... a mark reset before its load was emitted (must be 0) */
-	WJC_VOL_SCAN_STORE,          /* ... store-reach scan ends: a store, or a call into C# (fence kept) */
-	WJC_VOL_SCAN_FENCE,          /* ... a SEQ barrier or a seq-cst read-modify-write */
-	WJC_VOL_SCAN_CALL,           /* ... a call into IKVM-compiled Java (its callee fences its own stores) */
-	WJC_VOL_SCAN_ENTRY,          /* ... the method's entry */
-	WJC_VOL_SCAN_BUDGET,         /* ... the budget ran out (fence kept) */
-	WJC_VOL_SCAN_CALL_SKIPPED,   /* ... calls the scan passed over: helpers and wrappers mono added (R2) */
+	WJC_VOL_ATOMIC_CONV,         /* retired 2026-12-08 with MONO_WASM_JIT_VOLATILE_LOAD: always 0, kept for the index */
+	WJC_VOL_ATOMIC_USED,         /* retired 2026-12-08 with MONO_WASM_JIT_VOLATILE_LOAD: always 0, kept for the index */
+	WJC_VOL_ATOMIC_LOST,         /* retired 2026-12-08 with MONO_WASM_JIT_VOLATILE_LOAD: always 0, kept for the index */
+	WJC_VOL_SCAN_STORE,          /* retired 2026-12-08 with MONO_WASM_JIT_VOLATILE_LOAD: always 0, kept for the index */
+	WJC_VOL_SCAN_FENCE,          /* retired 2026-12-08 with MONO_WASM_JIT_VOLATILE_LOAD: always 0, kept for the index */
+	WJC_VOL_SCAN_CALL,           /* retired 2026-12-08 with MONO_WASM_JIT_VOLATILE_LOAD: always 0, kept for the index */
+	WJC_VOL_SCAN_ENTRY,          /* retired 2026-12-08 with MONO_WASM_JIT_VOLATILE_LOAD: always 0, kept for the index */
+	WJC_VOL_SCAN_BUDGET,         /* retired 2026-12-08 with MONO_WASM_JIT_VOLATILE_LOAD: always 0, kept for the index */
+	WJC_VOL_SCAN_CALL_SKIPPED,   /* retired 2026-12-08 with MONO_WASM_JIT_VOLATILE_LOAD: always 0, kept for the index */
 	WJC_INLINE_CAST_DISCOUNTED,  /* MONO_WASM_JIT_INLINE_CAST_DISCOUNT: size refusals turned into admissions */
 	WJC_PROF_FB_SITES,           /* MONO_WASM_JIT_PROF_V2 & 4: fallback probes emitted (compile time) */
 	WJC_PROF_FB_SAMPLES,         /* ... sampled fallback calls recorded (run time) */
@@ -1615,9 +1615,9 @@ enum {
 	WJC_S3_GI_PROF,              /* MONO_WASM_JIT_S3 & 16: profile predictions of the base whose receiver guard the CHA word replaced */
 	WJC_CLASSREC_ARRAY_SITES,    /* MONO_WASM_JIT_CLASS_RECORD & 4: vector castclasses given an exact-vtable fast path (compile time) */
 	WJC_HASH_INLINE_SITES,       /* MONO_WASM_JIT_HASH_INLINE: RuntimeHelpers.(Try)GetHashCode calls lowered to an inline lock-word read */
-	WJC_ARRAYCOPY_SITES,         /* MONO_WASM_JIT_ARRAYCOPY: ByteCodeHelper.arraycopy calls given the C copy first (compile time) */
+	WJC_ARRAYCOPY_SITES,         /* MONO_WASM_JIT_ARRAYCOPY: Array.Copy calls given the C copy first (compile time) */
 	WJC_ARRAYCOPY_FAST,          /* ... copies the C helper did (run time) */
-	WJC_ARRAYCOPY_DECLINED,      /* ... copies it handed back to IKVM's own (run time) */
+	WJC_ARRAYCOPY_DECLINED,      /* ... copies it handed back to Array.Copy (run time) */
 	WJC_S4_MEET,                 /* MONO_WASM_JIT_S4 & 4: joins that started with entries every predecessor held */
 	WJC_S4_CKEY,                 /* ... S4 & 8: rewrites whose entry came through another vreg holding the same constant */
 	WJC_PROMOTE_CONTENDED,       /* Lever A's promotion queue: a push or a pop that found the lock taken and gave up (M45) */
@@ -1630,7 +1630,7 @@ enum {
 	WJC_S4_HOISTED,              /* MONO_WASM_JIT_S4 & 32: loop-invariant loads moved to their loop's preheader */
 	WJC_WALK_GC_POLLS,           /* MONO_WASM_JIT_WALK_POLL_MS: GC-safe passes inside admission walks (M78) */
 	WJC_SELECT_CHAINS,           /* MONO_WASM_JIT_SELECT & 32: branch-chain links folded into one branch (compile time) */
-	WJC_VOL_SCAN_PLAIN,          /* MONO_WASM_JIT_VOLATILE_LOAD=3: stores the store-reach scan passed (not flagged volatile) */
+	WJC_VOL_SCAN_PLAIN,          /* retired 2026-12-08 with MONO_WASM_JIT_VOLATILE_LOAD: always 0, kept for the index */
 	WJC_VSITE_W0FIRST_SITES,     /* MONO_WASM_JIT_VSITE_W0FIRST: compact sites emitted with the empty-way-0 branch to the stub */
 	WJC_PIC_W0_FILL,             /* wj_vcall_pic_publish filled an EMPTY way 0: a site's first publish on a pthread */
 	WJC_SLOT_SHARE_METHODS,      /* MONO_WASM_JIT_SLOT_SHARE: compiles whose pin slots were renumbered (compile time) */

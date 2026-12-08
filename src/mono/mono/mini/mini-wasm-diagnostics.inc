@@ -674,18 +674,13 @@ mono_wasm_jit_dump_stats (void)
 		  printf ("[wasm-jit settle] b4_final=%d t2_deferred=%lld t2_too_late=%lld rv_drain_in_admit=%lld framed=%lld plans=%lld\n",
 			mono_wasm_jit_b4_final, WJC_(WJC_T2_REFRAME_DEFERRED), WJC_(WJC_T2_TOO_LATE), WJC_(WJC_RV_DRAIN_IN_ADMIT),
 			WJC_(WJC_B4_FRAMED), WJC_(WJC_B4_PLANS)); }
-		/* plan v3 (PLAN-TEAVM-PARITY-v3.md). Ungated: gi_share pred / cold_marked / vol conv, used, lost / cast_discounted /
-		 * profv2 every field. Stats-only: cold_hints and the vol scan ends. vol lost MUST be 0 and conv MUST equal used. */
-		{ extern int mono_wasm_jit_gi_share, mono_wasm_jit_gi_min_n, mono_wasm_jit_gi_cold, mono_wasm_jit_volatile_load,
-		             mono_wasm_jit_inline_cast_discount;
+		/* plan v3 (PLAN-TEAVM-PARITY-v3.md). Ungated: gi_share pred / cold_marked / cast_discounted / profv2 every field.
+		 * Stats-only: cold_hints. */
+		{ extern int mono_wasm_jit_gi_share, mono_wasm_jit_gi_min_n, mono_wasm_jit_gi_cold, mono_wasm_jit_inline_cast_discount;
 		  printf ("[wasm-jit v3] gi_share pred=%lld refused=%lld (gi_share=%d min_n=%d) | gi_cold marked=%lld hints=%lld (gi_cold=%d) | cast_discounted=%lld (inline_cast_discount=%d)\n",
 			WJC_(WJC_GI_SHARE_PRED), WJC_(WJC_GI_SHARE_REFUSED), mono_wasm_jit_gi_share, mono_wasm_jit_gi_min_n,
 			WJC_(WJC_GI_COLD_MARKED), WJC_(WJC_GI_COLD_HINTS), mono_wasm_jit_gi_cold,
-			WJC_(WJC_INLINE_CAST_DISCOUNTED), mono_wasm_jit_inline_cast_discount);
-		  printf ("[wasm-jit volatile] conv=%lld used=%lld lost=%lld (volatile_load=%d; used MUST equal conv, lost MUST be 0) | scan ends: store=%lld fence=%lld call=%lld entry=%lld budget=%lld calls_passed=%lld plain_passed=%lld\n",
-			WJC_(WJC_VOL_ATOMIC_CONV), WJC_(WJC_VOL_ATOMIC_USED), WJC_(WJC_VOL_ATOMIC_LOST), mono_wasm_jit_volatile_load,
-			WJC_(WJC_VOL_SCAN_STORE), WJC_(WJC_VOL_SCAN_FENCE), WJC_(WJC_VOL_SCAN_CALL), WJC_(WJC_VOL_SCAN_ENTRY),
-			WJC_(WJC_VOL_SCAN_BUDGET), WJC_(WJC_VOL_SCAN_CALL_SKIPPED), WJC_(WJC_VOL_SCAN_PLAIN)); }
+			WJC_(WJC_INLINE_CAST_DISCOUNTED), mono_wasm_jit_inline_cast_discount); }
 		{ extern int mono_wasm_jit_t1_unit, mono_wasm_jit_t1_unit_bytes, mono_wasm_jit_t1_unit_warm, mono_wasm_jit_t1_unit_nbr;
 		  extern int mono_wasm_jit_t1_unit_local;
 		  printf ("[wasm-jit t1unit] warm=%lld edges=%lld dropped=%lld | units=%lld members=%lld compile_fail=%lld frame_fail=%lld publish_fail=%lld | absorbed by B4=%lld (t1_unit=%d bytes=%d warm=%d%% nbr=%d local=%d)\n",
@@ -871,12 +866,11 @@ mono_wasm_jit_dump_stats (void)
 	}
 	{
 		extern int mono_wasm_jit_recv_class, mono_wasm_jit_icall_aot, mono_wasm_jit_delegate_dyn_pic, mono_wasm_jit_entry_poll,
-			mono_wasm_jit_b4_seed, mono_wasm_jit_volatile_load, mono_wasm_jit_max_params;
+			mono_wasm_jit_b4_seed, mono_wasm_jit_max_params;
 		/* the 2026-11-16 levers as this run had them (five became defaults that day; findings note "levers3") */
-		printf ("[wasm-jit levers3] recv_class=%d icall_aot=%d delegate_dyn_pic=%d entry_poll=%d b4_seed=%d | volatile_load=%d "
+		printf ("[wasm-jit levers3] recv_class=%d icall_aot=%d delegate_dyn_pic=%d entry_poll=%d b4_seed=%d | "
 			"max_params=%d -- the 2026-11-16 levers IN EFFECT\n", mono_wasm_jit_recv_class, mono_wasm_jit_icall_aot,
-			mono_wasm_jit_delegate_dyn_pic, mono_wasm_jit_entry_poll, mono_wasm_jit_b4_seed, mono_wasm_jit_volatile_load,
-			mono_wasm_jit_max_params);
+			mono_wasm_jit_delegate_dyn_pic, mono_wasm_jit_entry_poll, mono_wasm_jit_b4_seed, mono_wasm_jit_max_params);
 	}
 	{ extern int mono_wasm_jit_idhash;
 	  extern gint32 mono_wasm_jit_idhash_pred, mono_wasm_jit_idhash_emitted;
@@ -1343,7 +1337,7 @@ mono_wasm_jit_dump_stats (void)
 					WJC_(WJC_PIN_ALIAS_CARRIERS), WJC_(WJC_PIN_ALIAS_BAD), WJC_(WJC_PIN_ALIAS_RT_BAD), WJC_(WJC_F4_KLASS_NONREF), WJC_(WJC_F4_VT_MOVE_NONREF),
 					mono_wasm_jit_pin_alias, mono_wasm_jit_f4); }
 				{ extern int mono_wasm_jit_arraycopy_on, mono_wasm_jit_s2_hot_limit;
-				  printf ("[wasm-jit arraycopy] sites=%lld fast=%lld declined=%lld (arraycopy=%d, s2 hot limit %d: IKVM's arraycopy tries a C copy first; cross-type too, each element checked as stored)\n",
+				  printf ("[wasm-jit arraycopy] sites=%lld fast=%lld declined=%lld (arraycopy=%d, s2 hot limit %d: Array.Copy tries a C copy first; cross-type too, each element checked as stored)\n",
 					WJC_(WJC_ARRAYCOPY_SITES), WJC_(WJC_ARRAYCOPY_FAST), WJC_(WJC_ARRAYCOPY_DECLINED), mono_wasm_jit_arraycopy_on, mono_wasm_jit_s2_hot_limit); }
 				{ extern int mono_wasm_jit_hash_inline;
 				  printf ("[wasm-jit hashinline] sites=%lld (hash_inline=%d: RuntimeHelpers.GetHashCode reads the lock word inline; default 1)\n",

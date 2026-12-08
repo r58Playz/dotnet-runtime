@@ -7196,8 +7196,6 @@ wj_ug_again:
 		wj_cold_mark = body.len; \
 	} while (0)
 #endif
-	wj_vol_atomic = NULL;   /* a failed compile can leave a mark behind: it is not this compile's */
-	wj_vol_conv_here = wj_vol_used_here = wj_vol_lost_here = 0;
 	for (bb = cfg->bb_entry; bb; bb = bb->next_bb, ++i) {
 		int loop_depth = N - 1 - i;
 		gboolean terminated = FALSE;
@@ -7351,11 +7349,6 @@ wj_ug_again:
 		}
 #endif
 
-		/* MONO_WASM_JIT_VOLATILE_LOAD: a barrier's mark never crosses a block (or a compile). A mark still set here is a fence
-		 * that was dropped with no atomic load emitted in its place: counted, must read 0. */
-		if (G_UNLIKELY (wj_vol_atomic != NULL))
-			wj_vol_lost_here++;
-		wj_vol_atomic = NULL;
 #ifdef HOST_BROWSER
 		wj_dep_after_call = 0;   /* MONO_WASM_JIT_CHA_DEPCHK: a call that ends a block gets no check (its successor may be laid out anywhere) */
 		if (G_UNLIKELY (wj_ug_pass == 1) && !wj_ug_live [i]) {
@@ -7709,21 +7702,13 @@ wj_ug_again:
 				 * needs StoreLoad, and so do .NET patterns that expect a physical full barrier. These
 				 * modules never pass through wasm-opt, so this atomic.fence survives to V8's mfence. */
 				if (ins->backend.memory_barrier_kind == MONO_MEMORY_BARRIER_SEQ) {
-					extern int mono_wasm_jit_volatile_load;
-					/* MONO_WASM_JIT_VOLATILE_LOAD: the barrier IKVM puts in front of a volatile read becomes the read's own
-					 * seq-cst atomic load (LOADM below); every volatile store keeps its trailing fence. */
-					/* only in Java IKVM compiled (plan v3 L2 R3): other .NET code may put a release-only store, a call
-					 * into Java and its own Thread.MemoryBarrier () in front of a volatile read */
-					if (mono_wasm_jit_volatile_load && wj_vol_java_method (cfg->method) &&
-					    (wj_vol_atomic = wj_volatile_load_after (cfg, bb, ins))) {
-						wj_vol_conv_here++;   /* WJC_VOL_ATOMIC_CONV at done: (ungated: _CONV == _USED is the soundness check) */
-						if (G_UNLIKELY (mono_wasm_jit_roles_on)) mono_atomic_inc_i64 (&wj_lev_static [WJL_VOLATILE_ATOMIC]);
-					} else {
-						wasm_u8 (&body, 0xfe);  /* atomic prefix */
-						wasm_u8 (&body, 0x03);  /* atomic.fence */
-						wasm_u8 (&body, 0x00);  /* memory order: sequentially consistent */
-						if (G_UNLIKELY (mono_wasm_jit_roles_on)) mono_atomic_inc_i64 (&wj_lev_static [WJL_FENCE]);
-					}
+					/* A Java volatile READ carries none since 2026-12-08 (the IKVM fork drops the leading barrier: the
+					 * store's trailing one is the StoreLoad); MONO_WASM_JIT_VOLATILE_LOAD, which turned that barrier and
+					 * its load into an atomic load in Java code only, is gone with it (findings 2026-12-08). */
+					wasm_u8 (&body, 0xfe);  /* atomic prefix */
+					wasm_u8 (&body, 0x03);  /* atomic.fence */
+					wasm_u8 (&body, 0x00);  /* memory order: sequentially consistent */
+					if (G_UNLIKELY (mono_wasm_jit_roles_on)) mono_atomic_inc_i64 (&wj_lev_static [WJL_FENCE]);
 				}
 #endif
 				if (G_UNLIKELY (mono_wasm_jit_roles_on)) mono_atomic_inc_i64 (&wj_lev_static [WJL_GAP_BARRIER]);
@@ -8707,20 +8692,6 @@ wj_ug_again:
  * pass exists for are the float and int field reads in jbox2d's inner loops, none of which are refs. */
 #define WJ_LCSE_UNPINNED(v)  (lcse_nopin && (v) >= 0 && (v) < nvreg && lcse_nopin [(v)])
 #define LOADM(WOP, AL) do { \
-		if (G_UNLIKELY (wj_vol_atomic == ins)) {   /* MONO_WASM_JIT_VOLATILE_LOAD: the guarded volatile read */ \
-			wj_vol_atomic = NULL; \
-			wj_vol_used_here++; \
-			if (!wasm_guard_memaddr (&body, &lc, ins->sreg1, (gint32) ins->inst_offset)) { fail = "load addr guard"; goto done; } \
-			if (!wasm_ld (&body, &lc, ins->sreg1)) { fail = "load base"; goto done; } \
-			wasm_op (&body, WASM_OP_ATOMIC_PREFIX); \
-			wasm_u8 (&body, (AL) == 0 ? 0x12 : (AL) == 1 ? 0x13 : 0x10);   /* i32.atomic.load8_u / load16_u / load */ \
-			wasm_memarg (&body, (AL), (guint32) ins->inst_offset); \
-			if ((WOP) == WASM_OP_I32_LOAD8_S) wasm_u8 (&body, 0xC0);        /* i32.extend8_s */ \
-			else if ((WOP) == WASM_OP_I32_LOAD16_S) wasm_u8 (&body, 0xC1);  /* i32.extend16_s */ \
-			else if ((WOP) == WASM_OP_F32_LOAD) wasm_u8 (&body, 0xBE);      /* f32.reinterpret_i32 */ \
-			if (!wasm_st (&body, &lc, ins->dreg)) { fail = "load dreg"; goto done; } \
-			break; \
-		} \
 		int _cb = G_UNLIKELY (lcse != NULL) ? wj_lcse_canon (lcse, ins->sreg1) : -1; \
 		int _hit = (_cb >= 0) ? wj_lcse_find (lcse, (WOP), (AL), _cb, (gint32) ins->inst_offset) : -1; \
 		if (G_UNLIKELY (lcse != NULL)) wj_count (WJC_LCSE_LOADS_SEEN); \
@@ -13251,14 +13222,6 @@ vcall_compact_done:   /* typed-spindle C1: a compact site skips straight here, i
 	wasm_buf_free (&out);
 
 done:
-	if (!fail && (wj_vol_conv_here || wj_vol_used_here || wj_vol_lost_here || wj_vol_atomic)) {
-		/* MONO_WASM_JIT_VOLATILE_LOAD: a mark still set here was left in the last block */
-		mono_wasm_jit_add (WJC_VOL_ATOMIC_CONV, wj_vol_conv_here);
-		mono_wasm_jit_add (WJC_VOL_ATOMIC_USED, wj_vol_used_here);
-		mono_wasm_jit_add (WJC_VOL_ATOMIC_LOST, wj_vol_lost_here + (wj_vol_atomic ? 1 : 0));
-	}
-	wj_vol_conv_here = wj_vol_used_here = wj_vol_lost_here = 0;
-	wj_vol_atomic = NULL;
 	wj_edge_on = FALSE;
 	if (wj_cha_cens)
 		g_hash_table_destroy (wj_cha_cens);
