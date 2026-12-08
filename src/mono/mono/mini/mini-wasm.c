@@ -871,7 +871,8 @@ int mono_wasm_jit_t2_loop_count = 65536;
 /* MONO_WASM_JIT_OSR (on-stack replacement), a bit mask:
  *   1  interpreter -> JIT: an unoptimized (tier 0) interpreter frame whose loop patchpoint has counted
  *      MONO_WASM_JIT_OSR_INTERP_COUNT (the interpreter's entry_count: entries + back-edges) moves into an OSR body
- *      (interp.c wj_osr_from_interp), before the interpreter's own tier-up at INTERP_TIER_ENTRY_LIMIT;
+ *      (interp.c wj_osr_from_interp), before the interpreter's own tier-up at INTERP_TIER_ENTRY_LIMIT, which waits for
+ *      an entry that answers "not now" (MONO_WASM_JIT_OSR_HOLD, below);
  *   2  tier 1 -> tier 2: a tier-1 body counts each eligible loop header down on one word per (method, header), shared by
  *      every activation; when it reaches 0 the activation spills its IL locals, calls the OSR body and returns its result
  *      (method-to-ir.c wj_osr_emit_point). The word is re-armed to MONO_WASM_JIT_OSR_T1_COUNT.
@@ -889,6 +890,15 @@ int mono_wasm_jit_osr = 3;
 int mono_wasm_jit_osr_interp_count = 1000;
 int mono_wasm_jit_osr_t1_count = 50000;
 int mono_wasm_jit_osr_max = 4096;
+/* MONO_WASM_JIT_OSR_HOLD: how many entries (entries + back-edges) past MONO_WASM_JIT_OSR_INTERP_COUNT the interpreter's
+ * own tier-up waits while a method's OSR entry answers "not now" -- the compile section held by another thread, a
+ * retriable failure, the body not admitted on this thread yet -- asking again every 256th patchpoint (MINT_TIER_PATCHPOINT).
+ * The tier-up moves the method to optimized interpreter code, which has no patchpoints: without the wait, a method whose
+ * first ask found the section busy stayed interpreted for good (2026-12-07, findings note: vsb's second litmus thread).
+ * Held, the loop runs unoptimized interpreter code meanwhile; a hold that runs out is counted (WJC_OSR_HOLD_EXPIRED)
+ * and the tier-up goes ahead. 0 = no wait (the behaviour before). 1 << 20 entries is ~50-150 ms of a tight unoptimized
+ * loop, longer than one compile. */
+int mono_wasm_jit_osr_hold = 1 << 20;
 /* MONO_WASM_JIT_OSR_MAX_IL: an interpreter frame transfers only out of a method of at most this many IL bytes. Its body
  * is compiled on that frame's thread, mid-loop, holding the compile section; a once-run method of tens of KB of IL (a
  * registry bootstrap at mctick's server start) took mono_optimize_branches minutes (2026-12-07, findings note). */
@@ -1945,6 +1955,7 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_osr_t1_count, "MONO_WASM_JIT_OSR_T1_COUNT", 1, 1000000000)
 	WJ_T2_KNOB (mono_wasm_jit_osr_max, "MONO_WASM_JIT_OSR_MAX", 0, 1000000)
 	WJ_T2_KNOB (mono_wasm_jit_osr_max_il, "MONO_WASM_JIT_OSR_MAX_IL", 0, 1 << 24)
+	WJ_T2_KNOB (mono_wasm_jit_osr_hold, "MONO_WASM_JIT_OSR_HOLD", 0, 1000000000)
 	WJ_T2_KNOB (mono_wasm_jit_t2_gi_bimorphic, "MONO_WASM_JIT_T2_GI_BIMORPHIC", 0, 100)
 	WJ_T2_KNOB (mono_wasm_jit_gi_late_retry, "MONO_WASM_JIT_GI_LATE_RETRY", 0, 2)
 	WJ_T2_KNOB (mono_wasm_jit_t2_rearm, "MONO_WASM_JIT_T2_REARM", 0, 8)
