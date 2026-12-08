@@ -2191,11 +2191,22 @@ wj_fill_run (MonoCompile *cfg)
 		br = h->last_ins;
 		cmp = br ? br->prev : NULL;
 		if (!br || !cmp || !MONO_IS_COND_BRANCH_OP (br) || (cmp->opcode != OP_ICOMPARE && cmp->opcode != OP_ICOMPARE_IMM)) { WJ_FILL_TR ("header test"); continue; }
-		for (ins = h->code; ins && ins != cmp; ins = ins->next)
+		for (ins = h->code; ins && ins != cmp; ins = ins->next) {
+			/* the poll's flag address is a constant that dies in H (an OP_PCONST here, an OP_AOTCONST in mono-aot-cross) */
+			if ((ins->opcode == OP_ICONST || ins->opcode == OP_PCONST || ins->opcode == OP_AOTCONST) && ins->dreg >= 0 && ins->dreg < nv0 &&
+			    use_bb [ins->dreg] == h->block_num)
+				continue;
 			if (ins->opcode != OP_NOP && ins->opcode != OP_IL_SEQ_POINT && ins->opcode != OP_SEQ_POINT && ins->opcode != OP_GC_SAFE_POINT &&
 			    ins->opcode != OP_DUMMY_USE && ins->opcode != OP_GC_LIVENESS_DEF && ins->opcode != OP_GC_LIVENESS_USE)
 				break;
-		if (ins != cmp) { WJ_FILL_TR ("header body"); continue; }
+		}
+		if (ins != cmp) {
+			if (G_UNLIKELY (trace))
+				for (ins = h->code; ins; ins = ins->next)
+					printf ("[wasm-jit fill]   H: %s d=%d s=%d,%d\n", mono_inst_name (ins->opcode), ins->dreg, ins->sreg1, ins->sreg2);
+			WJ_FILL_TR ("header body");
+			continue;
+		}
 		{
 			/* the loop runs while (x OP y) holds, OP read with B as the taken or the fall-through side */
 			gboolean b_taken = br->inst_true_bb == b;
