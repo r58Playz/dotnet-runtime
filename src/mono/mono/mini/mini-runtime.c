@@ -1144,6 +1144,10 @@ mini_thread_cleanup (MonoNativeThreadId tid)
 			mono_set_lmf (NULL);
 			mono_set_lmf_addr (NULL);
 		}
+#ifdef HOST_BROWSER
+		/* the wasm JIT's per-thread GC roots, released while the thread is still attached (interp.c) */
+		{ extern gint64 mono_wasm_jit_interp_thread_roots_free (void); mono_wasm_jit_interp_thread_roots_free (); }
+#endif
 	} else {
 		info = mono_thread_info_lookup (tid);
 		if (info) {

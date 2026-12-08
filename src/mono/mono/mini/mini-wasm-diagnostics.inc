@@ -796,11 +796,12 @@ mono_wasm_jit_dump_stats (void)
 	 * released (0 with MONO_WASM_JIT_THREAD_FREE=1 and threads having exited means the destructor never ran); prof
 	 * blocks/KiB = call-profile storage (MONO_WASM_JIT_PROF_SMALL sizes it to need). */
 	{
-		extern gint32 mono_wasm_jit_thread_free_count;
+		extern gint32 mono_wasm_jit_thread_free_count, mono_wasm_jit_thread_roots_leaked;
 		extern gint64 mono_wasm_jit_thread_free_bytes;
 		int mono_wasm_jit_prof_stat (int field);
-		printf ("[wasm-jit memory] thread_free=%d threads=%d bytes=%lld | prof small=%d blocks=%d KiB=%d methods=%d sites=%d\n",
+		printf ("[wasm-jit memory] thread_free=%d threads=%d bytes=%lld roots_leaked=%d | prof small=%d blocks=%d KiB=%d methods=%d sites=%d\n",
 			mono_wasm_jit_thread_free, mono_wasm_jit_thread_free_count, (long long) mono_wasm_jit_thread_free_bytes,
+			mono_wasm_jit_thread_roots_leaked,
 			mono_wasm_jit_prof_small, mono_wasm_jit_prof_stat (6), mono_wasm_jit_prof_stat (7),
 			mono_wasm_jit_prof_stat (2), mono_wasm_jit_prof_stat (1));
 	}

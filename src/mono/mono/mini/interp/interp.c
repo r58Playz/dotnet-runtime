@@ -10081,12 +10081,54 @@ wj_vcall_memo_at (gpointer ic, MonoVTable *vt)
 }
 
 #if HOST_BROWSER
-/* R484: free this pthread's interpreter-side JIT dispatch state -- both PICs, the vcall memo and the vcall-miss
- * frames (deregistering their GC roots) -- and return the bytes released. Called from mini-wasm.c's pthread-exit
- * destructor (MONO_WASM_JIT_THREAD_FREE), on the exiting thread; all of it is __thread and read only by its owner.
- * Pointers and capacities are reset, so anything that still runs on this thread afterwards sees empty state and
- * reallocates. */
-static gint64 wj_osr_thread_free (void);   /* MONO_WASM_JIT_OSR, below */
+/* This pthread's GC roots in JIT state -- the vcall-miss frames and the OSR transfer state -- deregistered and freed;
+ * returns the bytes released. mini_thread_cleanup (mini-runtime.c) calls it on the exiting thread while it is still
+ * attached: deregistering takes the GC lock, which enters a GC-safe region, and by the time the pthread-exit destructor
+ * runs (mono_wasm_jit_interp_thread_free) mono has detached the thread, so that transition read a detached
+ * MonoThreadInfo ("Cannot transition thread 0 from STARTING with DO_BLOCKING") and the worker spun in the fatal path
+ * at 100% of a core (2026-12-08, findings; an OSR transfer allocates the state, so every thread that ever ran one
+ * died that way). */
+static gint64 wj_osr_thread_free (gboolean attached);   /* MONO_WASM_JIT_OSR, below */
+gint32 mono_wasm_jit_thread_roots_leaked;   /* roots still held at the destructor: zeroed and left registered */
+static gint64
+wj_interp_thread_roots_release (gboolean attached)
+{
+	extern guint32 mono_wasm_jit_alloc_size (const void *p);
+	gint64 bytes = wj_osr_thread_free (attached);
+	if (wj_vcall_miss_frames && wj_vcall_miss_frame_depth == 0) {
+		for (gint32 i = 0; i < wj_vcall_miss_frame_cap; i++) {
+			guint8 *frame = wj_vcall_miss_frames [i];
+			if (!frame)
+				continue;
+			if (attached) {
+				mono_gc_deregister_root ((char *) frame);
+				bytes += mono_wasm_jit_alloc_size (frame);
+				g_free (frame);
+			} else {
+				memset (frame, 0, WJ_SCRATCH_SIZE);   /* a conservative root: zeros pin nothing; leaked, still registered */
+				mono_atomic_inc_i32 (&mono_wasm_jit_thread_roots_leaked);
+			}
+		}
+		bytes += mono_wasm_jit_alloc_size (wj_vcall_miss_frames);
+		g_free (wj_vcall_miss_frames);
+		wj_vcall_miss_frames = NULL;
+		wj_vcall_miss_frame_cap = 0;
+	}
+	return bytes;
+}
+
+gint64 mono_wasm_jit_interp_thread_roots_free (void);
+gint64
+mono_wasm_jit_interp_thread_roots_free (void)
+{
+	return wj_interp_thread_roots_release (TRUE);
+}
+
+/* R484: free this pthread's interpreter-side JIT dispatch state -- both PICs, the vcall memo, and any GC root
+ * mono_wasm_jit_interp_thread_roots_free did not already release -- and return the bytes released. Called from
+ * mini-wasm.c's pthread-exit destructor (MONO_WASM_JIT_THREAD_FREE), on the exiting thread, after mono detached it;
+ * all of it is __thread and read only by its owner. Pointers and capacities are reset, so anything that still runs on
+ * this thread afterwards sees empty state and reallocates. */
 gint64
 mono_wasm_jit_interp_thread_free (void)
 {
@@ -10124,21 +10166,8 @@ mono_wasm_jit_interp_thread_free (void)
 		bytes += mono_wasm_jit_alloc_size (blk);
 		g_free (blk);
 	}
-	bytes += wj_osr_thread_free ();
-	if (wj_vcall_miss_frames && wj_vcall_miss_frame_depth == 0) {
-		for (gint32 i = 0; i < wj_vcall_miss_frame_cap; i++) {
-			guint8 *frame = wj_vcall_miss_frames [i];
-			if (!frame)
-				continue;
-			mono_gc_deregister_root ((char *) frame);
-			bytes += mono_wasm_jit_alloc_size (frame);
-			g_free (frame);
-		}
-		bytes += mono_wasm_jit_alloc_size (wj_vcall_miss_frames);
-		g_free (wj_vcall_miss_frames);
-		wj_vcall_miss_frames = NULL;
-		wj_vcall_miss_frame_cap = 0;
-	}
+	/* the thread is detached: no GC lock here (see wj_interp_thread_roots_release) */
+	bytes += wj_interp_thread_roots_release (FALSE);
 	return bytes;
 }
 #endif
@@ -14858,16 +14887,23 @@ mono_wasm_jit_osr_take (void)
 	return p;
 }
 
-/* mono_wasm_jit_interp_thread_free's part: the transfer state's root */
+/* wj_interp_thread_roots_release's part: the transfer state's root. ATTACHED: deregistered and freed; otherwise (the
+ * thread is detached, no GC lock may be taken) zeroed and leaked, still registered. */
 static gint64
-wj_osr_thread_free (void)
+wj_osr_thread_free (gboolean attached)
 {
 	extern guint32 mono_wasm_jit_alloc_size (const void *p);
+	extern gint32 mono_wasm_jit_thread_roots_leaked;
 	gint64 bytes = 0;
 	if (wj_osr_state) {
-		mono_gc_deregister_root ((char *) wj_osr_state);
-		bytes = mono_wasm_jit_alloc_size (wj_osr_state);
-		g_free (wj_osr_state);
+		if (attached) {
+			mono_gc_deregister_root ((char *) wj_osr_state);
+			bytes = mono_wasm_jit_alloc_size (wj_osr_state);
+			g_free (wj_osr_state);
+		} else {
+			memset (wj_osr_state, 0, wj_osr_state_cap);
+			mono_atomic_inc_i32 (&mono_wasm_jit_thread_roots_leaked);
+		}
 		wj_osr_state = NULL;
 		wj_osr_state_cap = 0;
 		wj_osr_pending = NULL;
