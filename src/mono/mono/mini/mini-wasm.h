@@ -1664,6 +1664,7 @@ enum {
 	WJC_MOD_GC_FORCED,           /* MONO_WASM_JIT_MODFREE_GC (an instrument): forced V8 collections on workers */
 	WJC_OSR_TIER_LOW,            /* MONO_WASM_JIT_OSR: tier-1 transfers declined (the body is a tier-1-policy one) */
 	WJC_OSR_HOLD_EXPIRED,        /* ... methods whose interpreter tier-up stopped waiting for a "not now" (MONO_WASM_JIT_OSR_HOLD) */
+	WJC_OSR_PROMOTED,            /* ... interpreter transfers that set the method's call count one short of the JIT threshold */
 	WJC_MAX
 };
 

@@ -235,7 +235,9 @@ A transfer leaves the old frame under the OSR body's (a stack trace shows the me
 must run no handler for what escapes: interpreter frames are made unprotected for the call, tier-1 points stay
 outside protected ranges. **Only unoptimized interpreter code has patchpoints**: once the interpreter's own tier-up
 (`INTERP_TIER_ENTRY_LIMIT`) moves a method to optimized code, no activation of it can transfer again, so the tier-up
-waits while the OSR entry answers "not now" (`MONO_WASM_JIT_OSR_HOLD`; `tier-up waits that ran out` should stay near 0).
+waits while the OSR entry answers "not now" (`MONO_WASM_JIT_OSR_HOLD`; `tier-up waits that ran out` should stay near 0),
+and a transfer makes the method's next call compile it (`MONO_WASM_JIT_OSR_PROMOTE`): its later activations would
+otherwise enter tiered-up interpreter code until 500 calls.
 
 ### mono's rare paths are our common ones
 

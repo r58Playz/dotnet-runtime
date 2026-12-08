@@ -14539,7 +14539,7 @@ mono_interp_profiler_raise_tail_call (InterpFrame *frame, MonoMethod *new_method
  * canonical one (mono_interp_get_imethod); InterpMethods are never freed on this workload, and a body swap retires one
  * rather than reusing it, which the transfer checks. */
 extern int mono_wasm_jit_osr, mono_wasm_jit_osr_interp_count, mono_wasm_jit_osr_t1_count, mono_wasm_jit_osr_max, mono_wasm_jit_osr_max_il;
-extern int mono_wasm_jit_osr_hold;
+extern int mono_wasm_jit_osr_hold, mono_wasm_jit_osr_promote;
 extern gboolean mono_wasm_jit_osr_scan (MonoMethod *method, MonoMethodHeader *header, guint8 *headers, gboolean in_try, const char **why);
 extern void mono_wasm_jit_thread_state_note (void);
 extern int mono_wasm_jit_verbose;
@@ -14941,6 +14941,18 @@ wj_osr_from_interp (InterpFrame *frame, int bb_index)
 	eslot = wj_osr_ready (e, TRUE, 1);
 	if (eslot <= 0)
 		return eslot;   /* 0 not now, -1 never */
+	/* MONO_WASM_JIT_OSR_PROMOTE: the method is hot by its back-edges, so its next call compiles it -- its hits one short of
+	 * the threshold, the exactly-once trigger wasm_jit_maybe_compile's call count fires. Without it, a method called fewer
+	 * than MONO_WASM_JIT_THRESH times ran only this activation in JIT code: the next one enters with entry_count past
+	 * INTERP_TIER_ENTRY_LIMIT and the interpreter's tier-up moves it to optimized code, which has no patchpoints (2026-12-07:
+	 * vsb's loops, 11-33 calls each, ran in the interpreter after their first activation). Before the transfer, so a
+	 * thread calling it during this activation already compiles it. */
+	if (mono_wasm_jit_osr_promote && wj_slot_hot_retry_eligible (im->wasm_jit_slot)) {
+		extern int mono_wasm_jit_thresh;
+		gint32 h = mono_atomic_load_i32 (&im->wasm_jit_hits);
+		if (h < mono_wasm_jit_thresh - 1 && mono_atomic_cas_i32 (&im->wasm_jit_hits, mono_wasm_jit_thresh - 1, h) == h)
+			mono_wasm_jit_count (WJC_OSR_PROMOTED);
+	}
 	st = wj_osr_state_ready (e->size);
 	for (i = 0; i < e->nlocals && i < e->ih->num_locals; ++i)
 		stackval_to_data (e->ih->locals [i], (stackval *) (frame_locals (frame) + im->local_offsets [i]), st + e->offs [i], FALSE);
