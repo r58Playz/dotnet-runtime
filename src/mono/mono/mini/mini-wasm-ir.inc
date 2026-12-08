@@ -3243,24 +3243,46 @@ mono_wasm_jit_s2_has_body (MonoMethod *m)
  * non-valuetype class whose vtable is built) and no loaded class overrides it now; else NULL. *candidate says
  * whether M was a candidate at all, so the overridden share can be counted. Field reads on a method the IR builder
  * is using right now -- not a retained pointer. */
-gint32 *mono_wasm_jit_cha_final_word (MonoMethod *m, gboolean *candidate);
-gint32 *
-mono_wasm_jit_cha_final_word (MonoMethod *m, gboolean *candidate)
+static gboolean
+wj_cha_candidate (MonoMethod *m)
 {
-	gint32 *w;
-	*candidate = FALSE;
 	/* No wrappers: the array store check (virt_stelemref_*) is a per-array-class wrapper in a vtable slot whose
 	 * "override" comes from array COVARIANCE (Foo[]'s parent is System.Array, not object[]), so no parent/child slot
 	 * comparison ever sees it -- it was every one of the ~30 M verify mismatches in b5/b6 (R388). */
 	if (!m || m->wrapper_type != MONO_WRAPPER_NONE || !(m->flags & METHOD_ATTRIBUTE_VIRTUAL) || (m->flags & METHOD_ATTRIBUTE_ABSTRACT) ||
 	    m->is_inflated || m->is_generic || m->slot < 0 || !m->klass)
-		return NULL;
+		return FALSE;
 	if (mono_class_is_interface (m->klass) || mono_class_is_ginst (m->klass) || mono_class_is_gtd (m->klass) ||
 	    m_class_is_valuetype (m->klass) || !m_class_get_vtable (m->klass))
+		return FALSE;
+	return TRUE;
+}
+
+gint32 *mono_wasm_jit_cha_final_word (MonoMethod *m, gboolean *candidate);
+gint32 *
+mono_wasm_jit_cha_final_word (MonoMethod *m, gboolean *candidate)
+{
+	gint32 *w;
+	*candidate = wj_cha_candidate (m);
+	if (!*candidate)
 		return NULL;
-	*candidate = TRUE;
 	w = mono_class_cha_word_for_guard (m);
 	return (w && *w == 0) ? w : NULL;
+}
+
+/* The same question for a site that bakes no word (its arm is guarded some other way): takes no guard, so the record is
+ * not flagged `guarded`, and its later override does not rotate a MONO_WASM_JIT_CHA_SHARED shard that guards which DO
+ * read it share (review 2026-12-06: RECV_CLASS's gates flagged every method they asked about). */
+gboolean mono_wasm_jit_cha_final (MonoMethod *m, gboolean *candidate);
+gboolean
+mono_wasm_jit_cha_final (MonoMethod *m, gboolean *candidate)
+{
+	gint32 *w;
+	*candidate = wj_cha_candidate (m);
+	if (!*candidate)
+		return FALSE;
+	w = mono_class_cha_word (m);
+	return w && *w == 0;
 }
 
 /* MONO_WASM_JIT_CHA_RTA (a census; class-setup-vtable.c has the marks): a tier-2 site whose CHA candidate's word is set. Kind 0: no
@@ -3268,7 +3290,10 @@ mono_wasm_jit_cha_final_word (MonoMethod *m, gboolean *candidate)
  * known class's method. [kind][0] such sites, [kind][1] of them, words only vtable setups set (`rta` clear): the sites a CHA set at
  * runtime-vtable creation would guard by the word instead. Per method in a small insert-only table, with the class that set it. */
 gint32 mono_wasm_jit_cha_rta_sites [3][2];
-typedef struct { MonoMethod *volatile m; MonoClass *by; volatile gint32 n [3]; } WjChaRtaSite;
+/* `what` is the method's and the setter's names, copied when the entry is claimed (the method is being compiled, so live):
+ * the dump runs at any later time and must not dereference retained pointers, which IKVM's dynamic types can outlive
+ * (CLAUDE.md "Retained raw MonoMethod *"; review 2026-12-06). `m` stays only as the key. */
+typedef struct { MonoMethod *volatile m; volatile gint32 ready; char what [160]; volatile gint32 n [3]; } WjChaRtaSite;
 #define WJ_CHA_RTA_N 96
 static WjChaRtaSite wj_cha_rta_tab [WJ_CHA_RTA_N];
 void mono_wasm_jit_cha_rta_site (MonoMethod *m, int kind);
@@ -3290,8 +3315,10 @@ mono_wasm_jit_cha_rta_site (MonoMethod *m, int kind)
 		WjChaRtaSite *e = &wj_cha_rta_tab [i];
 		if (e->m == m) { mono_atomic_inc_i32 (&e->n [kind]); return; }
 		if (!e->m && mono_atomic_cas_ptr ((gpointer *) &e->m, m, NULL) == NULL) {
-			e->by = by;
+			g_snprintf (e->what, sizeof (e->what), "%s.%s::%s set by %s.%s", m_class_get_name_space (m->klass),
+				m_class_get_name (m->klass), m->name, by ? m_class_get_name_space (by) : "", by ? m_class_get_name (by) : "?");
 			mono_memory_barrier ();
+			e->ready = 1;
 			mono_atomic_inc_i32 (&e->n [kind]);
 			return;
 		}
@@ -3313,12 +3340,10 @@ mono_wasm_jit_cha_rta_dump (void)
 		mono_wasm_jit_cha_rta_sites [2][1], mono_wasm_jit_cha_rta_sites [2][0]);
 	for (i = 0; i < WJ_CHA_RTA_N; ++i) {
 		WjChaRtaSite *e = &wj_cha_rta_tab [i];
-		MonoMethod *m = e->m;
-		if (!m && i < WJ_CHA_RTA_N - 1)
+		if (!e->m && i < WJ_CHA_RTA_N - 1)
 			break;
-		printf ("[wasm-jit cha-rta]   %s.%s::%s set by %s.%s | sites nopred %d prof %d recv %d\n",
-			m ? m_class_get_name_space (m->klass) : "", m ? m_class_get_name (m->klass) : "(overflow)", m ? m->name : "",
-			e->by ? m_class_get_name_space (e->by) : "", e->by ? m_class_get_name (e->by) : "?", e->n [0], e->n [1], e->n [2]);
+		printf ("[wasm-jit cha-rta]   %s | sites nopred %d prof %d recv %d\n",
+			i == WJ_CHA_RTA_N - 1 ? "(overflow)" : e->ready ? e->what : "(being filled)", e->n [0], e->n [1], e->n [2]);
 	}
 }
 

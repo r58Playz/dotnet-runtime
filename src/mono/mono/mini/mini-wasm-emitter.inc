@@ -10304,7 +10304,7 @@ wj_ug_again:
 							 * the record agrees on the target. S3's own CHA arm is already exact and stays. */
 							if (call->wasm_recv_class && call->wasm_static_target && (mono_wasm_jit_recv_class & 2) && !(pred_ok && pred_cha)) {
 								gboolean _stc = FALSE;
-								if (!mono_wasm_jit_cha_final_word (call->wasm_static_target, &_stc)) {
+								if (!mono_wasm_jit_cha_final (call->wasm_static_target, &_stc)) {   /* guarded by method identity: no word */
 									wj_count (WJC_RECV_OVERRIDDEN);
 								} else if (pred_ok && pred_vt && pred_target == call->wasm_static_target) {
 									if (vc_mid_slot < 0) {

@@ -10881,9 +10881,11 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 				   * slot-identity guard, behind the profiled vtable when the record agrees on the target. An overridden
 				   * gi_st is left to the profile. Not after S3's own CHA prediction, which is already exact. */
 				  if (gi_st && (mono_wasm_jit_recv_class & 1) && !gi_cha) {
+					extern gboolean mono_wasm_jit_cha_final (MonoMethod *m, gboolean *candidate);
 					gboolean st_cand = FALSE;
-					gint32 *st_word = mono_wasm_jit_cha_final_word (gi_st, &st_cand);
-					if (!st_word) {
+					/* ask without taking the guard word: only the class-virtual S3 arm below bakes it (a word taken for a
+					 * question flags its record, and its later override rotates a shared shard: review 2026-12-06) */
+					if (!mono_wasm_jit_cha_final (gi_st, &st_cand)) {
 						extern void mono_wasm_jit_cha_rta_site (MonoMethod *m, int kind);
 						wj_gi_count (WJC_RECV_OVERRIDDEN);
 						if (st_cand)
@@ -10901,11 +10903,11 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						gi_pred_im = NULL;
 						wj_gi_pred_im = NULL;
 						wj_gi_static = FALSE;
-						if (!mono_class_is_interface (cmethod->klass) && (mono_wasm_jit_s3 & 1) && s3_tier_ok) {
-							gi_cha = st_word;
+						if (!mono_class_is_interface (cmethod->klass) && (mono_wasm_jit_s3 & 1) && s3_tier_ok &&
+						    (gi_cha = mono_wasm_jit_cha_final_word (gi_st, &st_cand))) {
 							gi_mid_slot = -1;
 						} else {
-							gi_mid_slot = gi_st_slot;
+							gi_mid_slot = gi_st_slot;   /* overridden since the question too: the slot-identity guard */
 						}
 						wj_gi_count (WJC_RECV_GI_PRED);
 					}
