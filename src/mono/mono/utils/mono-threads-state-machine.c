@@ -266,6 +266,9 @@ mono_threads_transition_request_suspension (MonoThreadInfo *info)
 {
 	int raw_state, cur_state, suspend_count;
 	gboolean no_safepoints;
+#ifdef HOST_BROWSER
+	gint64 wj_prev;
+#endif
 	g_assert (info != mono_thread_info_current ());
 
 retry_state_change:
@@ -275,12 +278,20 @@ retry_state_change:
 	case STATE_RUNNING: //Post an async suspend request
 		if (!(suspend_count == 0))
 			mono_fatal_with_history ("suspend_count = %d, but should be == 0", suspend_count);
-		if (thread_state_cas (&info->thread_state, build_thread_state (STATE_ASYNC_SUSPEND_REQUESTED, 1, no_safepoints), raw_state) != raw_state)
-			goto retry_state_change;
-		trace_state_change ("SUSPEND_INIT_REQUESTED", info, raw_state, STATE_ASYNC_SUSPEND_REQUESTED, no_safepoints, 1);
 #ifdef HOST_BROWSER
-		info->wj_suspend_req_ms = mono_wj_shared_ms ();   /* `[wasm-jit latesuspend]`, mono-threads-coop.c */
+		/* `[wasm-jit latesuspend]` (mono-threads-coop.c): stamped BEFORE the request is published, so a thread that sees
+		 * the request sees its stamp. Stamped after, an answer in between read no stamp, and this one stayed to time a
+		 * later request (review 2026-12-06). A lost CAS puts back what was there (a delay still to report, or 0). */
+		wj_prev = mono_atomic_load_i64 (&info->wj_suspend_req_ms);
+		mono_atomic_store_i64 (&info->wj_suspend_req_ms, mono_wj_shared_ms ());
 #endif
+		if (thread_state_cas (&info->thread_state, build_thread_state (STATE_ASYNC_SUSPEND_REQUESTED, 1, no_safepoints), raw_state) != raw_state) {
+#ifdef HOST_BROWSER
+			mono_atomic_store_i64 (&info->wj_suspend_req_ms, wj_prev);
+#endif
+			goto retry_state_change;
+		}
+		trace_state_change ("SUSPEND_INIT_REQUESTED", info, raw_state, STATE_ASYNC_SUSPEND_REQUESTED, no_safepoints, 1);
 		return ReqSuspendInitSuspendRunning; //This is the first async suspend request against the target
 
 	case STATE_BLOCKING_SELF_SUSPENDED:

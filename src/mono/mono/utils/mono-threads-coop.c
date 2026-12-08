@@ -162,11 +162,11 @@ static int wj_late_activity;   /* mono_wasm_jit_thread_activity () where it answ
 static void
 wj_note_late_suspend (MonoThreadInfo *info, const char *where)
 {
-	gint64 req = info->wj_suspend_req_ms;
+	gint64 req = mono_atomic_load_i64 (&info->wj_suspend_req_ms);
 	if (req <= 0)
 		return;
 	gint64 waited = mono_wj_shared_ms () - req;
-	info->wj_suspend_req_ms = waited >= 250 ? -waited : 0;
+	mono_atomic_store_i64 (&info->wj_suspend_req_ms, waited >= 250 ? -waited : 0);
 	if (waited >= 250) {
 		extern int mono_wasm_jit_thread_activity (void);
 		wj_late_where = where;
@@ -177,10 +177,10 @@ wj_note_late_suspend (MonoThreadInfo *info, const char *where)
 static void
 wj_report_late_suspend (MonoThreadInfo *info)
 {
-	gint64 v = info->wj_suspend_req_ms;
+	gint64 v = mono_atomic_load_i64 (&info->wj_suspend_req_ms);
 	if (v >= 0)
 		return;
-	info->wj_suspend_req_ms = 0;
+	mono_atomic_store_i64 (&info->wj_suspend_req_ms, 0);
 	static gint32 nlate;
 	if (mono_atomic_inc_i32 (&nlate) > 256)
 		return;
