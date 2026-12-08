@@ -141,6 +141,16 @@ version). Line numbers drift: if something surprising turns up, re-check the tre
   allocations on that path, and read free chunks by exact size (`runs/2026-11-08-memwalk/freesizes.js`).
 * **wasmfs's OPFS backend caches negative lookups** (R491, `emsdk.9.patch`). JS that creates OPFS entries directly must
   call `opfsInvalidate()` (ikvmcraft `frontend/src/opfs.ts`), or the game will not see them.
+* **A Java volatile read is an acquire load with no fence** (the IKVM fork, 2026-12-08, `RuntimeSimpleJavaField`): the
+  StoreLoad order Java gives volatiles is the full barrier IKVM emits AFTER every volatile store, the JSR-133 cookbook's
+  mapping on multi-copy-atomic hardware, which .NET's memory model assumes (`docs/design/specs/Memory-model.md`). The
+  JIT's `MONO_WASM_JIT_VOLATILE_LOAD`, which turned the old leading barrier into an atomic load in Java code only, is
+  gone. Do not reintroduce a rewrite of `Thread.MemoryBarrier (); volatile. ld*` in the JIT: it is sound only under the
+  Java memory model (a .NET Dekker with a plain store needs that fence). `wjharness/bench/vsb` is the litmus: its
+  volatile tests must read 0 forbidden, its plain control more than 0.
+* **The JIT keys on no IKVM name** (2026-12-08). ARRAYCOPY is `System.Array.Copy`'s fast path (IKVM's
+  `ByteCodeHelper.arraycopy` inlines a same-type call to it), CAST_ELIM trusts `Unsafe.As<T>` by the API's contract.
+  A new optimisation that needs a source language's rule needs that compiler to say it in IL, not a name test here.
 * **IKVM's relink drain must never finish a type or call a Java class loader** (R514). It runs on a ThreadPool thread; a
   `loadClass` there can take a class's loading lock and then Mixin's `synchronized` transformer, which the mixin thread
   holds while it needs the same class -- the 26.2 boot hang. `ByteCodeHelper.InRelinkDrain` makes Finish and loads
@@ -379,7 +389,8 @@ stage), read with `wj native/mccmp` and `wj native/mcinsn`; the purpose cut belo
   `callvirt` 1.1; wasm has no implicit null check), arithmetic 2.9, and 1.47 M `mfence`s at Java volatile READS
   (`PalettedContainer.data` 0.90, `AtomicInteger.get` 0.33): the access gets a SEQ barrier, which the emitter lowers
   to `atomic.fence` and V8 to `mfence` (`instruction-selector-x64.cc` `VisitMemoryBarrier`). They cost ~2.4 M cycles
-  (2.2%), and HotSpot emits nothing for a volatile read. Non-JIT code is 11.2 M; its largest item is IKVM's
+  (2.2%), and HotSpot emits nothing for a volatile read. (Since 2026-12-08 IKVM emits none either: see the IKVM
+  facts.) Non-JIT code is 11.2 M; its largest item is IKVM's
   `getClassFromObject`, 3.2 M (below). On 1.16.1 the same ledger read machinery 40%, bodies 34%, runtime 22%
   (2026-11-05). Tier-1 code is 4.5% of instructions and 12.7% of cycles.
 * **By instruction class** (generated Java code, one capture a side): the computation itself is only 2.4x (+4.4 M);
@@ -689,6 +700,13 @@ inlined away). Prove a revert both ways: the new marker present and the reverted
   databases (`mini-wasm.c` builds with and without `HOST_BROWSER`). **It does not link**: `mini-wasm.c`, `interp.c`,
   `transform.c` and `tiering.c` also link into `mono-aot-cross`, so a call into `mini-wasm.c`'s `HOST_BROWSER` region
   needs its CALL SITE under `#if HOST_BROWSER`, or the real build fails at link ~9 minutes in.
+* **The emitter runs offline**: `mono-aot-cross --aot=interp,llvmonly,asmonly,llvm-outfile=X.bc,outfile=X.s <dll>` with
+  `MONO_WASM_JIT_METHOD=<simple name>` compiles those methods through the real emitter and prints each
+  `WASM_JIT_MODULE` (its hex; check the declared size, output interleaving truncates some) and every trace knob.
+  `ninja mono-aot-cross` in `artifacts/obj/mono/browser.wasm.Release/cross` relinks it in seconds (run that binary with
+  the packaged `libc++.so.1` / `libc++abi.so.1` on `LD_LIBRARY_PATH`; `MONO_PATH` needs the runtime pack's `native/`
+  and `lib/net11.0/` and the app's DLLs), so an IR pattern can be iterated without the 9-minute build. It segfaults
+  after a few dozen methods: target one name at a time (findings 2026-12-08, MONO_WASM_JIT_FILL).
 * **The product is mixed-AOT: `make build AOT=true`** in ikvmcraft. `make build` alone does not boot (a `loader.c:1826`
   assertion ~44 s in, or an OOB). That is the missing AOT half, not a regression: check the build command before
   believing a boot failure.
