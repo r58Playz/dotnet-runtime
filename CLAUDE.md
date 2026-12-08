@@ -233,7 +233,9 @@ first takes the transfer state (`mono_wasm_jit_osr_take`, a per-thread conservat
 way is a `g_error`. Its `WjOsrEntry` (interp.c) is never freed: tier-1 bodies bake the address of its countdown word.
 A transfer leaves the old frame under the OSR body's (a stack trace shows the method twice), so the leaving frame
 must run no handler for what escapes: interpreter frames are made unprotected for the call, tier-1 points stay
-outside protected ranges.
+outside protected ranges. **Only unoptimized interpreter code has patchpoints**: once the interpreter's own tier-up
+(`INTERP_TIER_ENTRY_LIMIT`) moves a method to optimized code, no activation of it can transfer again, so the tier-up
+waits while the OSR entry answers "not now" (`MONO_WASM_JIT_OSR_HOLD`; `tier-up waits that ran out` should stay near 0).
 
 ### mono's rare paths are our common ones
 
