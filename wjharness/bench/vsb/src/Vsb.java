@@ -3,11 +3,12 @@
 //   T1: store X (volatile), then load Y (volatile)        T2: store Y (volatile), then load X (volatile)
 // Java forbids r1 == 0 && r2 == 0 (all four accesses are synchronization actions in one total order).
 //   test "vh":    X is an int[] element written with a VarHandle setVolatile and read with getVolatile (IKVM's array
-//                 intrinsic: a plain stelem / ldelem and barriers), Y a volatile instance field. T1 is the shape the wasm JIT's
-//                 MONO_WASM_JIT_VOLATILE_LOAD=3 must not unfence (a plain store, then a volatile load); T2 the shape
-//                 IKVM's CodeEmitter.RemoveRedundantMemoryBarriers must not merge (a volatile store, a load, a barrier).
-//   test "field": both volatile instance fields -- fenced by construction (MONO_WASM_JIT_VOLATILE_LOAD=4, the unsound
-//                 instrument, unfences it: the check that this harness reaches the conversion).
+//                 intrinsic: a plain stelem / ldelem and barriers), Y a volatile instance field. T1's StoreLoad is the barrier
+//                 IKVM keeps after the unprefixed stelem (CodeEmitter.EmitMemoryBarrierKeep); T2 is the shape IKVM's
+//                 CodeEmitter.RemoveRedundantMemoryBarriers must not merge (a volatile store, a load, a barrier).
+//   test "field": both volatile instance fields. Since 2026-12-08 a volatile read carries no barrier (the IKVM fork's
+//                 RuntimeSimpleJavaField.EmitGetImpl): the StoreLoad is the barrier after each volatile store. (Before,
+//                 the wasm JIT's MONO_WASM_JIT_VOLATILE_LOAD=4 unfenced this test as its positive control; removed then.)
 //   test "plain": both plain instance fields -- the harness's positive control: x86 reorders a store after a later load, so a
 //                 harness that never counts a forbidden outcome here cannot see the bug the other tests look for.
 // The fields are Vsb's own: under IKVM's lazy class loading a field of a class not yet loaded when t1 / t2 link (a nested
