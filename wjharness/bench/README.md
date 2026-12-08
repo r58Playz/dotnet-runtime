@@ -18,6 +18,7 @@ bench/
   mcgen/              Minecraft 26.2's world generation, over mctick's sources: src/ (all arms), src-jvm/, src-teavm/,
                       build.sh
   osr/                MONO_WASM_JIT_OSR's positive control: osrtest.jar (Java loops + a C# library), see "osr"
+  vsb/                a store-buffer litmus for Java volatile under IKVM + the JIT (MONO_WASM_JIT_VOLATILE_LOAD), see "vsb"
   dnperf/             dotnet/performance's MicroBenchmarks in a browser page: chrome-engine.mjs (a BenchmarkDotNet
                       wasm engine), benchmark-main.mjs (BDN's main.mjs template + hooks), mt-shim/ (see "dnperf")
 ```
@@ -228,3 +229,20 @@ locals, a struct return, foreach, using) in osrcs.dll, run by AppDomain.ExecuteA
 `wj j2d/run ours <dir> --jar osrtest.jar --no-perf --no-attr --dumps --window-batches 1,13` (add
 `--knob MONO_WASM_JIT_OSR=0` for the control arm): the checksum and every `[osr-cs]` line must equal expected.txt, and
 `[wasm-jit osr]` counts the transfers and names the first refusals.
+
+## vsb
+
+`wj bench/vsb/build [--install]` writes `$WJ_STATE/arms/vsb/vsb.jar` (`--install` copies it to the app's `public/`: not
+while another run is in flight). One pair of threads runs Dekker's store-buffer test, each round `store X; load Y`
+against `store Y; load X`, the three tests interleaved by round (a pair per test let thread placement set each rate),
+and counts the outcome Java forbids for volatiles (both loads 0). `vh` (a VarHandle array element and
+a volatile field: IKVM's unprefixed-store intrinsics and its barrier merge) and `field` (two volatile fields) must read
+0; `plain` is the positive control and must not (x86 reorders a store after a later load). Run it with
+`wj j2d/run ours <dir> --jar vsb.jar --no-perf --no-attr --dumps --window-batches 1,10` and read `[vsb] total` and
+`[wasm-jit volatile]`; `--knob MONO_WASM_JIT_VOLATILE_LOAD=4` (unsound: it unfences volatile stores too) is the check
+that `field` can fail. The checksum is the forbidden count of the volatile tests, so it is 0 on every correct arm,
+HotSpot's included (`java -jar vsb.jar`). Two things kept the volatile tests from failing at all (2026-12-07): fields
+of a class lazy class loading had not loaded are reached through dynamic binders, calls that fence (they are the main
+class's own now); and the litmus threads' loops ran in the interpreter after their first activation, whose barriers are
+real fences, until MONO_WASM_JIT_OSR_PROMOTE (a transfer makes the next call compile the method). On a runtime without
+it, `field` reads 0 even at VOLATILE_LOAD=4: read the plain control AND a mode-4 run before trusting a 0.
