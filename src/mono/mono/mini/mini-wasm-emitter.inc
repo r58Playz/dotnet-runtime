@@ -3046,6 +3046,10 @@ mono_wasm_emit_method (MonoCompile *cfg)
 		if (mono_wasm_jit_select & 32)
 			wj_bchain_run (cfg);
 	  } }
+	/* MONO_WASM_JIT_FILL: allocates vregs, so it too runs before next_vreg is read */
+	{ extern int mono_wasm_jit_fill;
+	  if (mono_wasm_jit_fill > 0)
+		wj_fill_run (cfg); }
 	int nvreg = cfg->next_vreg;
 	int nargs = sig->hasthis + sig->param_count;
 	WasmValtype *vt = (WasmValtype *) mono_mempool_alloc0 (cfg->mempool, sizeof (WasmValtype) * nvreg);
@@ -9259,6 +9263,10 @@ wj_ug_again:
 				if (!wasm_st (&body, &lc, ins->dreg)) { fail = "select setcc dreg"; goto done; }
 				break;
 			}
+			case OP_WASM_JIT_MEMFILL:   /* MONO_WASM_JIT_FILL: memory.fill (address, value, length) */
+				if (!wasm_ld (&body, &lc, ins->sreg1) || !wasm_ld (&body, &lc, ins->sreg2) || !wasm_ld (&body, &lc, ins->sreg3)) { fail = "memfill operand"; goto done; }
+				wasm_u8 (&body, 0xFC); wasm_uleb (&body, 11); wasm_u8 (&body, 0);   /* memory.fill mem 0 (bulk memory) */
+				break;
 			case OP_WASM_JIT_SELECT:   /* MONO_WASM_JIT_SELECT: dreg = sreg3 ? sreg1 : sreg2 */
 				if (!wasm_ld (&body, &lc, ins->sreg1) || !wasm_ld (&body, &lc, ins->sreg2) || !wasm_ld (&body, &lc, ins->sreg3)) { fail = "select operand"; goto done; }
 				wasm_op (&body, WASM_OP_SELECT);

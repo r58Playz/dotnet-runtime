@@ -486,6 +486,7 @@ wj_ins_is_gcpoint (MonoInst *ins, gboolean raise_exempt)
 	case OP_ATOMIC_ADD_I4: case OP_ATOMIC_EXCHANGE_U1: case OP_ATOMIC_EXCHANGE_U2: case OP_ATOMIC_EXCHANGE_I4:
 	case OP_ATOMIC_CAS_U1: case OP_ATOMIC_CAS_U2: case OP_ATOMIC_CAS_I4:
 	case OP_ATOMIC_STORE_I8: case OP_ATOMIC_STORE_U8:   /* J1c */
+	case OP_WASM_JIT_MEMFILL:   /* MONO_WASM_JIT_FILL: a memory.fill, no call (wj_ins_clobbers_mem answers it first) */
 	case OP_ATOMIC_LOAD_I8: case OP_ATOMIC_LOAD_U8: case OP_ATOMIC_ADD_I8: case OP_ATOMIC_EXCHANGE_I8: case OP_ATOMIC_CAS_I8:
 	case OP_LDADDR:
 	case OP_SETRET:
@@ -692,6 +693,9 @@ wj_ins_clobbers_mem (MonoInst *ins)
 	 * not satisfy. Both are in the GC-point classifier's FALSE set (they cannot reach the collector), so they
 	 * have to be answered here, before the fallback below. */
 	if (wj_ins_is_atomic_rmw_or_load (ins))
+		return TRUE;
+	/* MONO_WASM_JIT_FILL's memory.fill writes a range: in the GC-point classifier's FALSE set (no call), so answered here */
+	if (ins->opcode == OP_WASM_JIT_MEMFILL)
 		return TRUE;
 	/* A raise never returns, so nothing later in this method observes anything it did. Decided here
 	 * rather than by asking wj_ins_is_gcpoint with clause_free=TRUE, because that answer is gated on
@@ -2041,6 +2045,401 @@ refuse:
 	}
 #undef WJ_BC_TR
 	return done;
+}
+
+/* MONO_WASM_JIT_FILL (mini-wasm.c): a loop that stores one loop-invariant value into consecutive elements of an array,
+ *     H: compare iv, n; branch to B while iv < n (signed), else to the exit
+ *     B: [null check of a] [bounds check of iv] a[iv] = v; iv = iv + 1; br H
+ * gets a guard at the end of its preheader P: when the whole range is valid -- a not null, 0 <= iv < n, n no larger
+ * than a's length and every other length the body checks iv against, at least MONO_WASM_JIT_FILL bytes, and (for an
+ * element wider than a byte) v the same byte repeated -- one memory.fill stores every element and iv becomes n, so
+ * H exits at once. Otherwise nothing is written and the loop runs as before: it is the slow path, and it throws where
+ * the original would, after the same stores. The guard is branch-free (its length and address are masked to 0), so
+ * the CFG is not changed. Any instruction in B outside that shape refuses the loop; so does a value B defines that
+ * is used outside B (other than iv, which ends at n either way). javac's `for (int i = s; i < n; i++) a[i] = v;`
+ * (java.util.Arrays.fill) and C#'s are this shape after mono's SSA round trip (`t = iv + 1; iv = t`). */
+static gboolean
+wj_fill_aff (MonoInst **def, int *dpos, int nv, int v, int iv, int before, int depth, int *base, int *has_iv, gint64 *scale, gint64 *cst)
+{
+	MonoInst *d;
+	int b1, b2, h1, h2;
+	gint64 s1, s2, c1, c2;
+	if (v < 0 || v >= nv || depth > 12)
+		return FALSE;
+	if (v == iv) {
+		*base = -1; *has_iv = 1; *scale = 1; *cst = 0;
+		return TRUE;
+	}
+	d = def [v];
+	if (!d) {   /* not defined in the loop: an invariant leaf */
+		*base = v; *has_iv = 0; *scale = 0; *cst = 0;
+		return TRUE;
+	}
+	if (d == (MonoInst *) (gsize) 1 || dpos [v] >= before)   /* defined twice, or after its use (a loop-carried value) */
+		return FALSE;
+	switch (d->opcode) {
+	case OP_MOVE: case OP_SEXT_I4: case OP_ZEXT_I4:
+		return wj_fill_aff (def, dpos, nv, d->sreg1, iv, dpos [v], depth + 1, base, has_iv, scale, cst);
+	case OP_IADD:   /* OP_PADD on wasm32 */
+		if (!wj_fill_aff (def, dpos, nv, d->sreg1, iv, dpos [v], depth + 1, &b1, &h1, &s1, &c1) ||
+		    !wj_fill_aff (def, dpos, nv, d->sreg2, iv, dpos [v], depth + 1, &b2, &h2, &s2, &c2))
+			return FALSE;
+		if ((b1 >= 0 && b2 >= 0) || (h1 && h2))
+			return FALSE;
+		*base = b1 >= 0 ? b1 : b2; *has_iv = h1 | h2; *scale = h1 ? s1 : s2; *cst = c1 + c2;
+		return TRUE;
+	case OP_IADD_IMM: case OP_ADD_IMM:   /* OP_PADD_IMM is OP_IADD_IMM on wasm32 */
+		if (!wj_fill_aff (def, dpos, nv, d->sreg1, iv, dpos [v], depth + 1, base, has_iv, scale, cst))
+			return FALSE;
+		*cst += d->inst_imm;
+		return TRUE;
+	case OP_SHL_IMM: case OP_ISHL_IMM: case OP_MUL_IMM: case OP_IMUL_IMM: {
+		gint64 k = (d->opcode == OP_SHL_IMM || d->opcode == OP_ISHL_IMM) ? ((d->inst_imm >= 0 && d->inst_imm < 8) ? ((gint64) 1 << d->inst_imm) : 0) : d->inst_imm;
+		if (k <= 0 || k > 8 || !wj_fill_aff (def, dpos, nv, d->sreg1, iv, dpos [v], depth + 1, base, has_iv, scale, cst) || *base >= 0)
+			return FALSE;
+		*scale *= k; *cst *= k;
+		return TRUE;
+	}
+	default:
+		return FALSE;
+	}
+}
+
+/* is V, used at position BEFORE in the body, exactly iv's value there? */
+static gboolean
+wj_fill_is_iv (MonoInst **def, int *dpos, int nv, int v, int iv, int before)
+{
+	int b, h; gint64 s, c;
+	return wj_fill_aff (def, dpos, nv, v, iv, before, 0, &b, &h, &s, &c) && b < 0 && h && s == 1 && c == 0;
+}
+
+/* is V, used at position BEFORE, exactly the invariant A? */
+static gboolean
+wj_fill_is_base (MonoInst **def, int *dpos, int nv, int v, int a, int iv, int before)
+{
+	int b, h; gint64 s, c;
+	return wj_fill_aff (def, dpos, nv, v, iv, before, 0, &b, &h, &s, &c) && b == a && !h && c == 0;
+}
+
+#define WJ_FILL_MAXCHK 4
+
+static void
+wj_fill_run (MonoCompile *cfg)
+{
+	extern int mono_wasm_jit_fill;
+	static const char *trace_sub;
+	static int trace_init;
+	gboolean trace;
+	MonoBasicBlock *h;
+	int nv0 = (int) cfg->next_vreg;
+	int *use_bb, *dpos;
+	MonoInst **def;
+	if (!trace_init) { trace_sub = g_getenv ("MONO_WASM_JIT_FILL_TRACE"); trace_init = 1; }
+	trace = trace_sub && *trace_sub && cfg->method && cfg->method->name && strstr (cfg->method->name, trace_sub);
+#define WJ_FILL_TR(why) do { if (G_UNLIKELY (trace)) printf ("[wasm-jit fill] %s.%s BB%d/BB%d: %s\n", \
+		m_class_get_name (cfg->method->klass), cfg->method->name, h->block_num, b ? b->block_num : -1, (why)); } while (0)
+	/* is there a candidate at all? (a block with two predecessors, one of them a one-block latch) -- the common answer
+	 * is no, and it costs one walk of the block list */
+	for (h = cfg->bb_entry; h; h = h->next_bb) {
+		MonoBasicBlock *x = h->in_count == 2 ? h->in_bb [0] : NULL, *y = h->in_count == 2 ? h->in_bb [1] : NULL;
+		if (x && y && ((x->out_count == 1 && x->in_count == 1 && x->in_bb [0] == h) || (y->out_count == 1 && y->in_count == 1 && y->in_bb [0] == h)))
+			break;
+	}
+	if (!h)
+		return;
+	use_bb = (int *) mono_mempool_alloc (cfg->mempool, sizeof (int) * (gsize) (nv0 > 0 ? nv0 : 1));
+	def = (MonoInst **) mono_mempool_alloc0 (cfg->mempool, sizeof (MonoInst *) * (gsize) (nv0 > 0 ? nv0 : 1));
+	dpos = (int *) mono_mempool_alloc0 (cfg->mempool, sizeof (int) * (gsize) (nv0 > 0 ? nv0 : 1));
+	{
+		MonoBasicBlock *ub; MonoInst *ui;
+		int q;
+		for (q = 0; q < nv0; ++q)
+			use_bb [q] = -1;
+		for (ub = cfg->bb_entry; ub; ub = ub->next_bb)
+			MONO_BB_FOR_EACH_INS (ub, ui) {
+				int srcs [MONO_MAX_SRC_REGS], ns = mono_inst_get_src_registers (ui, srcs), r;
+				for (r = 0; r < ns; ++r) {
+					int v = srcs [r];
+					if (v < 0 || v >= nv0) continue;
+					use_bb [v] = use_bb [v] == -1 || use_bb [v] == ub->block_num ? ub->block_num : -2;
+				}
+				if (MONO_IS_STORE_MEMBASE (ui) && ui->dreg >= 0 && ui->dreg < nv0)   /* a store's dreg is its base, a use */
+					use_bb [ui->dreg] = use_bb [ui->dreg] == -1 || use_bb [ui->dreg] == ub->block_num ? ub->block_num : -2;
+			}
+	}
+	for (h = cfg->bb_entry; h; h = h->next_bb) {
+		MonoBasicBlock *b = NULL, *p = NULL, *exitb;
+		MonoInst *br, *cmp, *ins, *st = NULL, *incr = NULL, *pterm;
+		int iv, n = -1, a = -1, val = -1, es = 0, k, pos, ivpos = -1, stpos = -1, lastchk = -1;
+		gint64 n_imm = 0, val_imm = 0, scale, cst;
+		gboolean n_is_imm = FALSE, val_is_imm = FALSE, store_ref = FALSE, a_len_checked = FALSE, a_null_checked = FALSE;
+		int chk_len [WJ_FILL_MAXCHK], nchk = 0, has_iv;
+		if (h->in_count != 2 || h->out_count != 2 || h == cfg->bb_entry)
+			continue;
+		for (k = 0; k < 2; ++k) {
+			MonoBasicBlock *c = h->in_bb [k];
+			if (c != h && c->out_count == 1 && c->out_bb [0] == h && c->in_count == 1 && c->in_bb [0] == h)
+				b = c;
+		}
+		if (!b)
+			continue;
+		p = h->in_bb [0] == b ? h->in_bb [1] : h->in_bb [0];
+		if (p == h || p == b || p->out_count != 1 || p->out_bb [0] != h) { WJ_FILL_TR ("preheader shape"); continue; }
+		exitb = h->out_bb [0] == b ? h->out_bb [1] : h->out_bb [0];
+		if (exitb == b || exitb == h) { WJ_FILL_TR ("exit shape"); continue; }
+		/* H: inert instructions, then the compare and the branch */
+		br = h->last_ins;
+		cmp = br ? br->prev : NULL;
+		if (!br || !cmp || !MONO_IS_COND_BRANCH_OP (br) || (cmp->opcode != OP_ICOMPARE && cmp->opcode != OP_ICOMPARE_IMM)) { WJ_FILL_TR ("header test"); continue; }
+		for (ins = h->code; ins && ins != cmp; ins = ins->next)
+			if (ins->opcode != OP_NOP && ins->opcode != OP_IL_SEQ_POINT && ins->opcode != OP_SEQ_POINT && ins->opcode != OP_GC_SAFE_POINT &&
+			    ins->opcode != OP_DUMMY_USE && ins->opcode != OP_GC_LIVENESS_DEF && ins->opcode != OP_GC_LIVENESS_USE)
+				break;
+		if (ins != cmp) { WJ_FILL_TR ("header body"); continue; }
+		{
+			/* the loop runs while (x OP y) holds, OP read with B as the taken or the fall-through side */
+			gboolean b_taken = br->inst_true_bb == b;
+			int op = br->opcode, x = cmp->sreg1, y = cmp->opcode == OP_ICOMPARE ? cmp->sreg2 : -1;
+			if (!b_taken && br->inst_false_bb != b) { WJ_FILL_TR ("header targets"); continue; }
+			if ((op == OP_IBLT && b_taken) || (op == OP_IBGE && !b_taken)) {          /* x < y */
+				iv = x; n = y;
+			} else if ((op == OP_IBGT && b_taken) || (op == OP_IBLE && !b_taken)) {   /* y < x */
+				if (y < 0) { WJ_FILL_TR ("header imm on the left"); continue; }
+				iv = y; n = x;
+			} else { WJ_FILL_TR ("header condition"); continue; }
+			if (n < 0) { n_is_imm = TRUE; n_imm = cmp->inst_imm; }
+			if (iv < 0 || iv >= nv0 || (n >= nv0)) { WJ_FILL_TR ("header vregs"); continue; }
+		}
+		/* B: positions and definitions */
+		for (k = 0; k < nv0; ++k) { def [k] = NULL; }
+		pos = 0;
+		{
+			gboolean bad = FALSE;
+			MONO_BB_FOR_EACH_INS (b, ins) {
+				++pos;
+				if (ins->dreg >= 0 && ins->dreg < nv0 && !MONO_IS_STORE_MEMBASE (ins) && INS_INFO (ins->opcode) [MONO_INST_DEST] != ' ') {
+					def [ins->dreg] = def [ins->dreg] ? (MonoInst *) (gsize) 1 : ins;
+					dpos [ins->dreg] = pos;
+				}
+				if (MONO_IS_STORE_MEMBASE (ins)) {
+					if (st) { bad = TRUE; break; }
+					st = ins; stpos = pos;
+				}
+			}
+			if (bad || !st) { WJ_FILL_TR (bad ? "two stores" : "no store"); continue; }
+		}
+		if (n >= 0 && def [n]) { WJ_FILL_TR ("bound defined in the loop"); continue; }
+		switch (st->opcode) {
+		case OP_STOREI1_MEMBASE_REG: case OP_STOREI1_MEMBASE_IMM: es = 1; break;
+		case OP_STOREI2_MEMBASE_REG: case OP_STOREI2_MEMBASE_IMM: es = 2; break;
+		case OP_STOREI4_MEMBASE_REG: case OP_STOREI4_MEMBASE_IMM: es = 4; break;
+		case OP_STORE_MEMBASE_REG: case OP_STORE_MEMBASE_IMM: es = 4; store_ref = TRUE; break;   /* pointer-size: may be a reference */
+		default: es = 0; break;
+		}
+		if (!es) { WJ_FILL_TR ("store kind"); continue; }
+		if (st->opcode == OP_STOREI1_MEMBASE_IMM || st->opcode == OP_STOREI2_MEMBASE_IMM || st->opcode == OP_STOREI4_MEMBASE_IMM || st->opcode == OP_STORE_MEMBASE_IMM) {
+			val_is_imm = TRUE; val_imm = st->inst_imm;
+		} else {
+			val = st->sreg1;
+			if (val < 0 || val >= nv0 || def [val] || val == iv) { WJ_FILL_TR ("value not invariant"); continue; }
+		}
+		/* the address: a + iv * es + vector */
+		if (!wj_fill_aff (def, dpos, nv0, st->dreg, iv, stpos, 0, &a, &has_iv, &scale, &cst) || a < 0 || !has_iv || scale != es ||
+		    cst + st->inst_offset != MONO_STRUCT_OFFSET (MonoArray, vector)) { WJ_FILL_TR ("address"); continue; }
+		if (!vreg_is_ref (cfg, a) || vreg_is_mp (cfg, a)) { WJ_FILL_TR ("base not a reference"); continue; }
+		/* the immediate value must be one byte repeated (a reference store: null) */
+		if (val_is_imm) {
+			guint32 u = (guint32) val_imm, rep = (u & 0xff) * (es == 1 ? 1u : es == 2 ? 0x0101u : 0x01010101u);
+			if ((store_ref && u != 0) || (es == 2 && (u & 0xffff) != rep) || (es == 4 && u != rep)) { WJ_FILL_TR ("value not a repeated byte"); continue; }
+		}
+		/* every other instruction of B */
+		{
+			gboolean bad = FALSE;
+			const char *why = NULL;
+			pos = 0;
+			MONO_BB_FOR_EACH_INS (b, ins) {
+				++pos;
+				if (ins == st)
+					continue;
+				switch (ins->opcode) {
+				case OP_NOP: case OP_IL_SEQ_POINT: case OP_SEQ_POINT: case OP_GC_SAFE_POINT: case OP_NOT_NULL: case OP_DUMMY_USE:
+				case OP_GC_LIVENESS_DEF: case OP_GC_LIVENESS_USE:
+					continue;
+				case OP_BR:
+					if (ins != b->last_ins || ins->inst_target_bb != h) { bad = TRUE; why = "branch"; }
+					continue;
+				case OP_COMPARE_IMM: case OP_ICOMPARE_IMM: case OP_COMPARE: case OP_ICOMPARE: {
+					MonoInst *ce = ins->next;
+					if (!ce || !MONO_IS_COND_EXC (ce)) { bad = TRUE; why = "compare without a check"; break; }
+					if ((ins->opcode == OP_COMPARE_IMM || ins->opcode == OP_ICOMPARE_IMM) && ins->inst_imm == 0 &&
+					    (ce->opcode == OP_COND_EXC_EQ || ce->opcode == OP_COND_EXC_IEQ) &&
+					    wj_fill_is_base (def, dpos, nv0, ins->sreg1, a, iv, pos)) {
+						a_null_checked = TRUE;   /* a's null check: the guard's a != null */
+					} else if ((ins->opcode == OP_COMPARE || ins->opcode == OP_ICOMPARE) &&
+					           (ce->opcode == OP_COND_EXC_LE_UN || ce->opcode == OP_COND_EXC_ILE_UN ||
+					            ce->opcode == OP_COND_EXC_GE_UN || ce->opcode == OP_COND_EXC_IGE_UN)) {
+						/* a bounds check: (len, idx) LE_UN, or (idx, len) GE_UN, idx exactly iv */
+						gboolean le = ce->opcode == OP_COND_EXC_LE_UN || ce->opcode == OP_COND_EXC_ILE_UN;
+						int lenv = le ? ins->sreg1 : ins->sreg2, idxv = le ? ins->sreg2 : ins->sreg1;
+						MonoInst *ld = (lenv >= 0 && lenv < nv0) ? def [lenv] : NULL;
+						if (!wj_fill_is_iv (def, dpos, nv0, idxv, iv, pos)) { bad = TRUE; why = "bounds check index"; break; }
+						if (ld && ld != (MonoInst *) (gsize) 1 && ld->opcode == OP_LOADI4_MEMBASE && dpos [lenv] < pos &&
+						    ld->inst_offset == MONO_STRUCT_OFFSET (MonoArray, max_length) && wj_fill_is_base (def, dpos, nv0, ld->sreg1, a, iv, dpos [lenv]))
+							a_len_checked = TRUE;   /* a's own length: the guard's n <= a.length */
+						else if (!ld && lenv >= 0 && lenv < nv0 && nchk < WJ_FILL_MAXCHK)
+							chk_len [nchk++] = lenv;   /* an invariant length: the guard checks n against it too */
+						else { bad = TRUE; why = "bounds check length"; break; }
+					} else { bad = TRUE; why = "check kind"; break; }
+					lastchk = pos + 1;
+					ins = ce; ++pos;   /* the check is consumed with its compare */
+					continue;
+				}
+				case OP_LOADI4_MEMBASE:
+					/* only a's length, for a bounds check (validated there); its value stays in B */
+					if (ins->inst_offset != MONO_STRUCT_OFFSET (MonoArray, max_length) || !wj_fill_is_base (def, dpos, nv0, ins->sreg1, a, iv, pos)) { bad = TRUE; why = "load"; }
+					break;
+				case OP_MOVE: case OP_SEXT_I4: case OP_ZEXT_I4:
+				case OP_IADD: case OP_IADD_IMM: case OP_ADD_IMM:
+				case OP_SHL_IMM: case OP_ISHL_IMM: case OP_MUL_IMM: case OP_IMUL_IMM: case OP_ICONST:
+					break;
+				default:
+					bad = TRUE; why = "instruction"; break;
+				}
+				if (bad)
+					break;
+				/* a definition: iv's increment, or a value that dies in B */
+				if (ins->dreg == iv) {
+					if (incr) { bad = TRUE; why = "iv defined twice"; break; }
+					incr = ins; ivpos = pos;
+				} else if (ins->dreg >= 0 && ins->dreg < nv0 && INS_INFO (ins->opcode) [MONO_INST_DEST] != ' ' &&
+				           use_bb [ins->dreg] != b->block_num && use_bb [ins->dreg] != -1) {
+					bad = TRUE; why = "a value of the body used outside it"; break;
+				}
+			}
+			if (bad) { WJ_FILL_TR (why ? why : "body"); continue; }
+		}
+		/* the increment: iv = iv + 1, directly or through t = iv + 1; iv = t (t read nowhere else), after the store and the
+		 * checks, so every use of iv in B reads this iteration's value */
+		if (!incr || ivpos < stpos || ivpos < lastchk) { WJ_FILL_TR ("increment position"); continue; }
+		{
+			MonoInst *add = incr;
+			if (incr->opcode == OP_MOVE) {
+				int t = incr->sreg1;
+				add = (t >= 0 && t < nv0 && def [t] && def [t] != (MonoInst *) (gsize) 1) ? def [t] : NULL;
+				if (add && use_bb [t] != b->block_num)
+					add = NULL;   /* t must die in B */
+			}
+			if (!add || (add->opcode != OP_IADD_IMM && add->opcode != OP_ADD_IMM) || add->inst_imm != 1 || add->sreg1 != iv) { WJ_FILL_TR ("increment"); continue; }
+			/* iv read after its redefinition would read the next iteration's value */
+			{
+				gboolean late = FALSE;
+				pos = 0;
+				MONO_BB_FOR_EACH_INS (b, ins) {
+					int srcs [MONO_MAX_SRC_REGS], ns = mono_inst_get_src_registers (ins, srcs), r;
+					++pos;
+					if (pos <= ivpos)
+						continue;
+					for (r = 0; r < ns; ++r)
+						if (srcs [r] == iv) late = TRUE;
+				}
+				if (late) { WJ_FILL_TR ("iv read after the increment"); continue; }
+			}
+		}
+		/* the guard, in P before its jump to H */
+		pterm = (p->last_ins && p->last_ins->opcode == OP_BR) ? p->last_ins : NULL;
+		if (p->last_ins && !pterm && (MONO_IS_BRANCH_OP (p->last_ins) || MONO_IS_COND_BRANCH_OP (p->last_ins))) { WJ_FILL_TR ("preheader ends in a branch"); continue; }
+		if (!pterm && p->next_bb != h) { WJ_FILL_TR ("preheader falls elsewhere"); continue; }
+		{
+			MonoInst *ni;
+			int shift = es == 1 ? 0 : es == 2 ? 1 : 2;
+			int vn, vv, ok, t, cnt, nb, m, z, dst, nbm, dstm, cntm, ivn;
+#define WJ_FILL_ADD(I) do { if (pterm) mono_bblock_insert_before_ins (p, pterm, (I)); else MONO_ADD_INS (p, (I)); } while (0)
+#define WJ_FILL_NEW(OP, D, S1, S2, IMM) do { MONO_INST_NEW (cfg, ni, (OP)); ni->dreg = (D); ni->sreg1 = (S1); ni->sreg2 = (S2); \
+		ni->inst_imm = (IMM); ni->type = STACK_I4; ni->cil_code = br->cil_code; WJ_FILL_ADD (ni); } while (0)
+#define WJ_FILL_CC(CMPOP, A, B, IMM, SETOP, D) do { WJ_FILL_NEW ((CMPOP), -1, (A), (B), (IMM)); WJ_FILL_NEW ((SETOP), (D), -1, -1, 0); } while (0)
+			/* every temporary is defined once; ok accumulates through a fresh vreg per term */
+#define WJ_FILL_AND(TERM) do { int _o = (int) alloc_ireg (cfg); WJ_FILL_NEW (OP_IAND, _o, ok, (TERM), 0); ok = _o; } while (0)
+			if (n_is_imm) { vn = (int) alloc_ireg (cfg); WJ_FILL_NEW (OP_ICONST, vn, -1, -1, 0); ni->inst_c0 = n_imm; } else vn = n;
+			if (val_is_imm) { vv = (int) alloc_ireg (cfg); WJ_FILL_NEW (OP_ICONST, vv, -1, -1, 0); ni->inst_c0 = val_imm; } else vv = val;
+			ok = (int) alloc_ireg (cfg);
+			WJ_FILL_CC (OP_ICOMPARE, iv, vn, 0, OP_ICLT, ok);                          /* iv < n */
+			t = (int) alloc_ireg (cfg);
+			WJ_FILL_CC (OP_ICOMPARE_IMM, iv, -1, 0, OP_ICGE, t);                       /* iv >= 0 */
+			WJ_FILL_AND (t);
+			t = (int) alloc_ireg (cfg);
+			WJ_FILL_CC (OP_ICOMPARE_IMM, a, -1, 0, OP_ICNEQ, t);                       /* a != null */
+			WJ_FILL_AND (t);
+			{
+				int len = (int) alloc_ireg (cfg);
+				/* read even when a is null: linear memory at 12 is mapped, and ok is already 0 */
+				MONO_INST_NEW (cfg, ni, OP_LOADI4_MEMBASE); ni->dreg = len; ni->inst_basereg = a;
+				ni->inst_offset = MONO_STRUCT_OFFSET (MonoArray, max_length); ni->type = STACK_I4; ni->cil_code = br->cil_code; WJ_FILL_ADD (ni);
+				t = (int) alloc_ireg (cfg);
+				WJ_FILL_CC (OP_ICOMPARE, vn, len, 0, OP_ICLE_UN, t);                   /* n <= a.length */
+				WJ_FILL_AND (t);
+			}
+			for (k = 0; k < nchk; ++k) {
+				t = (int) alloc_ireg (cfg);
+				WJ_FILL_CC (OP_ICOMPARE, vn, chk_len [k], 0, OP_ICLE_UN, t);          /* n <= each length B checks */
+				WJ_FILL_AND (t);
+			}
+			cnt = (int) alloc_ireg (cfg);
+			WJ_FILL_NEW (OP_ISUB, cnt, vn, iv, 0);
+			nb = (int) alloc_ireg (cfg);
+			if (shift) WJ_FILL_NEW (OP_ISHL_IMM, nb, cnt, -1, shift); else WJ_FILL_NEW (OP_MOVE, nb, cnt, -1, 0);
+			t = (int) alloc_ireg (cfg);
+			WJ_FILL_CC (OP_ICOMPARE_IMM, nb, -1, mono_wasm_jit_fill, OP_ICGE_UN, t);  /* worth a memory.fill */
+			WJ_FILL_AND (t);
+			if (!val_is_imm && (es > 1 || store_ref)) {
+				/* v must be one byte repeated (a reference: null) */
+				int cmpv = vv;
+				t = (int) alloc_ireg (cfg);
+				if (store_ref) {
+					WJ_FILL_CC (OP_ICOMPARE_IMM, vv, -1, 0, OP_ICEQ, t);
+				} else {
+					int lo = (int) alloc_ireg (cfg), rep = (int) alloc_ireg (cfg);
+					WJ_FILL_NEW (OP_IAND_IMM, lo, vv, -1, 0xff);
+					WJ_FILL_NEW (OP_IMUL_IMM, rep, lo, -1, es == 2 ? 0x0101 : 0x01010101);
+					if (es == 2) { cmpv = (int) alloc_ireg (cfg); WJ_FILL_NEW (OP_IAND_IMM, cmpv, vv, -1, 0xffff); }
+					WJ_FILL_CC (OP_ICOMPARE, cmpv, rep, 0, OP_ICEQ, t);
+				}
+				WJ_FILL_AND (t);
+			}
+			/* m = -ok: all ones when the fill runs, else 0, which masks its length and address to 0 (memory.fill traps on
+			 * an address past the memory even at length 0) */
+			z = (int) alloc_ireg (cfg);
+			WJ_FILL_NEW (OP_ICONST, z, -1, -1, 0); ni->inst_c0 = 0;
+			m = (int) alloc_ireg (cfg);
+			WJ_FILL_NEW (OP_ISUB, m, z, ok, 0);
+			nbm = (int) alloc_ireg (cfg);
+			WJ_FILL_NEW (OP_IAND, nbm, nb, m, 0);
+			{
+				int d0 = (int) alloc_ireg (cfg), d1 = (int) alloc_ireg (cfg);
+				dst = (int) alloc_ireg (cfg);
+				if (shift) WJ_FILL_NEW (OP_ISHL_IMM, d0, iv, -1, shift); else WJ_FILL_NEW (OP_MOVE, d0, iv, -1, 0);
+				WJ_FILL_NEW (OP_IADD, d1, d0, a, 0);
+				WJ_FILL_NEW (OP_IADD_IMM, dst, d1, -1, MONO_STRUCT_OFFSET (MonoArray, vector));
+			}
+			dstm = (int) alloc_ireg (cfg);
+			WJ_FILL_NEW (OP_IAND, dstm, dst, m, 0);
+			MONO_INST_NEW (cfg, ni, OP_WASM_JIT_MEMFILL);
+			ni->dreg = -1; ni->sreg1 = dstm; ni->sreg2 = vv; ni->sreg3 = nbm; ni->cil_code = br->cil_code;
+			WJ_FILL_ADD (ni);
+			/* iv += (n - iv) & m: n when the fill ran, so H exits at once */
+			cntm = (int) alloc_ireg (cfg);
+			WJ_FILL_NEW (OP_IAND, cntm, cnt, m, 0);
+			ivn = (int) alloc_ireg (cfg);
+			WJ_FILL_NEW (OP_IADD, ivn, iv, cntm, 0);
+			WJ_FILL_NEW (OP_MOVE, iv, ivn, -1, 0);
+#undef WJ_FILL_AND
+#undef WJ_FILL_CC
+#undef WJ_FILL_NEW
+#undef WJ_FILL_ADD
+		}
+		mono_wasm_jit_counters [WJC_FILL_LOOPS]++;
+		WJ_FILL_TR (a_len_checked ? "versioned (the body checked a's length)" : a_null_checked ? "versioned (the body checked a for null)" : "versioned");
+	}
+#undef WJ_FILL_TR
 }
 
 /* APPLY = FALSE: the census (MONO_WASM_JIT_S4C), which prints. APPLY = TRUE: every load found available is rewritten

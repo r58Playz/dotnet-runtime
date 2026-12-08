@@ -874,6 +874,9 @@ MINI_OP(OP_WASM_JIT_TLS_STATIC_DATA, "wasm_jit_tls_static_data", IREG, NONE, NON
 MINI_OP(OP_WASM_JIT_SETCC_BR, "wasm_jit_setcc_br", IREG, NONE, NONE)
 /* ... and dreg = sreg3 ? sreg1 : sreg2 (a wasm `select`; any one valtype, the dreg's). */
 MINI_OP3(OP_WASM_JIT_SELECT, "wasm_jit_select", IREG, IREG, IREG, IREG)
+/* ... MONO_WASM_JIT_FILL (mini-wasm-ir.inc wj_fill_run): memory.fill (sreg1 = address, sreg2 = byte value (its low 8
+ * bits), sreg3 = length in bytes). */
+MINI_OP3(OP_WASM_JIT_MEMFILL, "wasm_jit_memfill", NONE, IREG, IREG, IREG)
 MINI_OP(OP_WASM_SIMD_BITMASK, "wasm_bitmask", IREG, XREG, NONE)
 MINI_OP3(OP_WASM_BITSELECT, "wasm_bitselect", XREG, XREG, XREG, XREG)
 MINI_OP3(OP_WASM_SIMD_SHUFFLE, "wasm_shuffle", XREG, XREG, XREG, XREG)

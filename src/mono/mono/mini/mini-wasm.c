@@ -1995,6 +1995,7 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_slot_share, "MONO_WASM_JIT_SLOT_SHARE", 0, 7)
 	WJ_T2_KNOB (mono_wasm_jit_hash_inline, "MONO_WASM_JIT_HASH_INLINE", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_select, "MONO_WASM_JIT_SELECT", 0, 127)
+	WJ_T2_KNOB (mono_wasm_jit_fill, "MONO_WASM_JIT_FILL", 0, 1 << 30)
 	WJ_T2_KNOB (mono_wasm_jit_arraycopy_on, "MONO_WASM_JIT_ARRAYCOPY", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_cast_unfinished, "MONO_WASM_JIT_CAST_UNFINISHED", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_eh_rec, "MONO_WASM_JIT_EH_REC", 0, 1)
@@ -2272,6 +2273,16 @@ int mono_wasm_jit_hash_inline = 1;
  * 32 = also fold branch chains (`if (c1) goto X; if (c2) goto X`, the second block speculable) into one branch on c1 | c2
  * (wj_bchain_run), float compares only unless 64 is set too: AABB.testOverlap's exits (findings M82). 0 = off. */
 int mono_wasm_jit_select = 31;
+/* MONO_WASM_JIT_FILL=<bytes>: a loop that stores one invariant value into consecutive array elements (`for (i = s; i < n;
+ * i++) a[i] = v;`, java.util.Arrays.fill's body) gets a branch-free guard in its preheader that, when the range is in
+ * bounds, at least this many bytes long and v is one byte repeated, does the stores as one wasm memory.fill and leaves the
+ * loop nothing to do; otherwise the loop runs as before, the slow path, and throws where it did (wj_fill_run,
+ * mini-wasm-ir.inc, has the shape). V8's memory.fill is a bounds check and std::memset (wasm-external-refs.cc
+ * memory_fill_wrapper), which stores each aligned 2- or 4-byte element with one store on x64 and arm64, so a racing reader
+ * sees no torn element: what Java and .NET promise for those widths. Why: EntityCulling's
+ * OcclusionCullingInstance.resetCache, a 4 MB Arrays.fill (byte[], 0) per cull, was 18-39% of a core on the N6000
+ * (findings 2026-12-07). `[wasm-jit fill] loops=` counts versioned loops. 0 = off. */
+int mono_wasm_jit_fill = 64;
 /* MONO_WASM_JIT_ARRAYCOPY: a call to System.Array.Copy (Array, int, Array, int, int) in JIT code calls
  * mono_wasm_jit_arraycopy first, which copies when the bounds hold and both arrays have the same vtable (a vector: same
  * type, so every element is storable: memmove, or the bulk ref copy + card marks) or are two reference vectors whose
