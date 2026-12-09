@@ -128,6 +128,21 @@ export const SEEDS = {
     quitTabs: null,
     benignRx: BENIGN_262,
   },
+  /* 26.3 (2026-12-08): seed-262n's profile (the same save, set to peaceful; RD 12) with 26.3 + Fabric 0.19.5 installed by
+   * the app on a first run and promoted from that run's profile. 26.3 windows through SDL3 (org.lwjgl.sdl) and renders
+   * through renderpearl, whose shaders go GLSL -> shaderc -> SPIR-V for both backends (spvc turns SPIR-V back into GLSL
+   * for OpenGL); `?wj.IKVM_GAME_ARGS=--graphicsBackend vulkan` picks Vulkan (wink's wvk). The world is upgraded from
+   * 26.2's format as its chunks load. 262n's title and join markers match on 26.3 (runs/2026-12-08-sdl3). */
+  "263n": {
+    dir: "seed-263n", version: "26.3", fabric: "0.19.5",
+    what: "26.3 + Fabric 0.19.5, NO mods, 262n's save (peaceful, RD 12) (2026-12-08): GL against Vulkan",
+    titleRx: /Created: \d+x\d+x\d+ minecraft:textures\/atlas\/shulker_boxes\.png-atlas/,
+    joinRx: /joined the game/,
+    genRx: /Preparing start region for dimension|Preparing spawn area: \d+%/,
+    menu: keys("Tab Enter Tab Tab Enter", { Enter: 3500 }),
+    quitTabs: null,
+    benignRx: BENIGN_262,
+  },
 };
 
 /**
