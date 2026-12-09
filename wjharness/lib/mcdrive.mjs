@@ -1600,8 +1600,8 @@ const QUIT_TABS_MAX = Number(process.env.MC_QUIT_TABS_MAX || 12);
  * running at full speed the whole time, which is the most expensive shape a failure can take here.
  *
  * The rule this encodes: a measurement window must not depend on any diagnostic it does not need. Frame
- * count and the WJC_* counters are plain getters over shared memory (index.ts's own fps interval calls
- * _emscripten_glfw3_get_frame_count every second and drive.mjs reads _mono_wasm_jit_liveness from the page
+ * count and the WJC_* counters are plain getters over shared memory (index.ts's own fps interval reads the
+ * presented-frame counter every second and drive.mjs reads _mono_wasm_jit_liveness from the page
  * in-world), so they are safe; the printf-based dumps are not, and are therefore optional and individually
  * guarded. Every read below is wrapped so that a missing or throwing export degrades that ONE field to
  * null instead of destroying the window.
@@ -1614,7 +1614,8 @@ const WINDOW_JS = (durationMs, walk, dumps, settleInfo = {}, warmMs = 0) => `(as
   const settle = ${JSON.stringify(settleInfo)};
   const M = globalThis.wasm && globalThis.wasm.Module;
   const g = (f) => { try { return f(); } catch (e) { return null; } };
-  const frames = () => g(() => M._emscripten_glfw3_get_frame_count());
+  /* SDL3's presented-frame counter (GL swaps and Vulkan presents), or emscripten-glfw's on a build before 2026-12-08 */
+  const frames = () => g(() => (M._SDL_Emscripten_GetFrameCount ? M._SDL_Emscripten_GetFrameCount() >>> 0 : M._emscripten_glfw3_get_frame_count()));
   const wj = (i) => g(() => M._mono_wasm_jit_get_counter(i));
   // WJC_* indices mirrored from frontend/src/dotnet/jitbench.ts's WJ enum. Only the handful that describe
   // the interp<->JIT boundary and compile volume, since a clean (stats-off) run reads 0 for all of them
@@ -3521,7 +3522,7 @@ export async function probeCounters (conn, sid) {
     const r = await conn.send("Runtime.evaluate", {
       expression: `JSON.stringify({
         live: (globalThis.jitLiveness && globalThis.jitLiveness()) || null,
-        frames: globalThis.wasm?.Module?._emscripten_glfw3_get_frame_count?.() ?? null,
+        frames: globalThis.wasm?.Module?._SDL_Emscripten_GetFrameCount?.() ?? globalThis.wasm?.Module?._emscripten_glfw3_get_frame_count?.() ?? null,
         heapMb: ((globalThis.wasm?.Module?.wasmMemory?.buffer ?? globalThis.getDotnetRuntime?.(0)?.localHeapViewU8?.().buffer)?.byteLength || 0) / 1048576,
       })`,
       returnByValue: true,

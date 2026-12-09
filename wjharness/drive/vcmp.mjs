@@ -136,7 +136,7 @@ try {
     }
     say(`timed out waiting for ${what}`); return false;
   };
-  const frames = async () => Number(await bounded(evalPage("globalThis.wasm?.Module?._emscripten_glfw3_get_frame_count?.() ?? -1"), 15_000, -1));
+  const frames = async () => Number(await bounded(evalPage("globalThis.wasm?.Module?._SDL_Emscripten_GetFrameCount?.() ?? globalThis.wasm?.Module?._emscripten_glfw3_get_frame_count?.() ?? -1"), 15_000, -1));
 
   for (let i = 0; ; i++) {
     const v = String(await evalPage("location.href + '|' + document.readyState") ?? "");
