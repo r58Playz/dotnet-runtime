@@ -1230,11 +1230,11 @@ mono_wasm_jit_dump_stats (void)
 		extern int mono_wasm_jit_inline_calls, mono_wasm_jit_inline_calls_limit, mono_wasm_jit_inline_calls_cost,
 			mono_wasm_jit_inline_calls_depth;
 		extern int mono_wasm_jit_inline_cold_throw, mono_wasm_jit_inline_cold_call;
-		printf ("[wasm-jit inline-policy] accepted=%lld calls_lifted=%lld refused: relink_hook=%lld stack_walk=%lld"
+		printf ("[wasm-jit inline-policy] accepted=%lld calls_lifted=%lld refused: stack_walk=%lld"
 			" clause_recheck=%lld | downgrade=%lld ok=%lld | cold_throw_admit=%lld bfi_uninit_admit=%lld"
 			" | cold_call inl=%lld root=%lld gi=%lld (inline_calls=%d limit=%d cost=%d"
 			" depth=%d cold_throw=%d cold_call=%d)\n",
-			WJC_(WJC_INLINE_ACCEPTED), WJC_(WJC_INLINE_CALLS_LIFTED), WJC_(WJC_INLINE_RELINK_REFUSED),
+			WJC_(WJC_INLINE_ACCEPTED), WJC_(WJC_INLINE_CALLS_LIFTED),
 			WJC_(WJC_INLINE_STACKWALK_REFUSED), WJC_(WJC_INLINE_CLAUSE_RECHECK), WJC_(WJC_INLINE_DOWNGRADE),
 			WJC_(WJC_INLINE_DOWNGRADE_OK), WJC_(WJC_INLINE_COLD_THROW_ADMIT), WJC_(WJC_INLINE_BFI_UNINIT),
 			WJC_(WJC_INLINE_COLD_CALL), WJC_(WJC_INLINE_COLD_CALL_ROOT), WJC_(WJC_INLINE_COLD_GI), mono_wasm_jit_inline_calls,

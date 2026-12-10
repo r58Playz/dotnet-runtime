@@ -756,21 +756,15 @@ wj_aggr_inline (MonoCompile *cfg, MonoMethod *m)
 
 /* R315 (plan Phase 3.2): may the inlinee being IR'd keep this ordinary call / ctor call instead of aborting the
  * inline? Only under the per-compile policy, and only inside an inlinee (at the root INLINE_FAILURE is a no-op
- * anyway). Refused, and counted: IKVM's relink hook (a generation-1 body -- semantically safe to inline, but it
- * would freeze the lazy-link body into the caller; matched exactly as transform.c's R304 check) and a callee that
- * needs a stack walk (REQSECOBJ / StackCrawlMark, the interpreter's own rule, transform.c:4028). Plain field reads
- * only: this runs inside the compile section, where no metadata operation may be added (CLAUDE.md). */
+ * anyway). Refused, and counted: a callee that needs a stack walk (REQSECOBJ / StackCrawlMark, the interpreter's own
+ * rule). The backend keys on no source compiler's names: R315 also refused IKVM's relink hook by name until 2026-12-09
+ * (findings log). Plain field reads only: this runs inside the compile section, where no metadata operation may be
+ * added (CLAUDE.md). */
 static gboolean
 wj_inline_call_allowed (MonoCompile *cfg, MonoMethod *cmethod)
 {
 	if (!COMPILE_WASM (cfg) || !cfg->wasm_inline_allow_calls || cfg->method == cfg->current_method || !cmethod)
 		return FALSE;
-	if (cmethod->name && cmethod->name [0] == 'R' && !strcmp (cmethod->name, "RelinkBody") &&
-	    !strcmp (m_class_get_name (cmethod->klass), "ByteCodeHelper") &&
-	    !strcmp (m_class_get_name_space (cmethod->klass), "IKVM.Runtime")) {
-		wj_p3_count (WJC_INLINE_RELINK_REFUSED);
-		return FALSE;
-	}
 	if (cmethod->flags & METHOD_ATTRIBUTE_REQSECOBJ) {
 		wj_p3_count (WJC_INLINE_STACKWALK_REFUSED);
 		return FALSE;

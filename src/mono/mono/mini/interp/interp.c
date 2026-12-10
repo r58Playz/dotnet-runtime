@@ -957,7 +957,7 @@ mono_wasm_jit_t2u_classify (MonoMethod *root, MonoMethod *callee, int *samples, 
 	im = mono_interp_peek_imethod (callee);
 	if (!im || im->wasm_jit_slot <= 0 || im->wasm_jit_desc <= 0)
 		return WJC_T2U_NOTJIT;
-	if (im->retired || im->relink_pending || im->relink_hook)
+	if (im->retired || im->relink_pending)
 		return WJC_T2U_UNSTABLE;
 	if (!mono_method_get_header_summary (callee, &hs) || hs.has_clauses)
 		return WJC_T2U_EH;
@@ -18981,7 +18981,8 @@ MINT_IN_CASE(MINT_BRTRUE_I8_SP) ZEROP_SP(gint64, !=); MINT_IN_BREAK;
 		 * DIFFERENT IL. Interpreting on is the correct fallback, and get_tier_up_imethod's epoch check closes the window
 		 * between this test and the tier-up (it returns NULL). IKVM's generation-1 bodies tier up like anything else:
 		 * the swap accepts a tiered method since the interpreter's compilations are bound to their IL (H1, R400); the
-		 * relink_hook / relink_pending gates that used to keep them unoptimized until their batch ran are gone. */
+		 * gates that used to keep them unoptimized until their batch ran are gone (R304's, a name test on IKVM's relink hook,
+		 * was removed 2026-12-09). */
 		MINT_IN_CASE(MINT_TIER_ENTER_METHOD) {
 			const guint16 *tip = NULL;
 			frame->imethod->entry_count++;

@@ -1221,7 +1221,7 @@ enum {
 	 * ordinary policy (and how many of those then succeeded). */
 	WJC_INLINE_ACCEPTED,
 	WJC_INLINE_CALLS_LIFTED,
-	WJC_INLINE_RELINK_REFUSED,
+	WJC_RETIRED_INLINE_RELINK,   /* R315's RelinkBody refusal, removed 2026-12-09: the slot stays so later indices keep their mirrors */
 	WJC_INLINE_STACKWALK_REFUSED,
 	WJC_INLINE_CLAUSE_RECHECK,
 	WJC_INLINE_DOWNGRADE,
