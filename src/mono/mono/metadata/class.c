@@ -2535,6 +2535,157 @@ mono_class_get_field_from_name (MonoClass *klass, const char *name)
 	return result;
 }
 
+/*
+ * MONO_ACCESS_AUDIT. This fork skips five CLI checks (e4cda5762c5, made for another .NET port and kept): method and
+ * field access (mono_method_can_access_method[_full], mono_method_can_access_field), MethodImpl override verification
+ * (class-setup-vtable.c verify_class_overrides) and the signature match when a field reference resolves by name
+ * (mono_class_get_field_from_name_full, below). Unset or 0: skipped and not evaluated. 1: each skipped check is
+ * evaluated and every refusal reported as "[access-audit]", and still skipped -- how a workload is shown not to rely on
+ * the skips (IKVM must not: it runs on CoreCLR too). 2: enforced, as upstream. 1 and 2 put the checks' metadata work
+ * (friend lists, nesting walks) back into every transform and JIT compile: an instrument, not for timing.
+ */
+enum { ACCESS_AUDIT_METHOD, ACCESS_AUDIT_FIELD, ACCESS_AUDIT_OVERRIDE, ACCESS_AUDIT_FIELDSIG, ACCESS_AUDIT_KINDS };
+static const char *const access_audit_kind_name [ACCESS_AUDIT_KINDS] = { "method", "field", "override", "fieldsig" };
+static gint32 access_audit_total, access_audit_count [ACCESS_AUDIT_KINDS];
+/* refusals named in full; after these, every power of two */
+#define ACCESS_AUDIT_NAMED 256
+
+int
+mono_access_audit_level (void)
+{
+	static int level = -1;
+	int v = level;
+	if (G_UNLIKELY (v < 0)) {
+		char *e = g_getenv ("MONO_ACCESS_AUDIT");
+		v = e ? atoi (e) : 0;
+		g_free (e);
+		level = v;
+	}
+	return v;
+}
+
+/* Counts one refusal (where it is decided, which is where it would happen: every caller acts on the answer). Returns
+ * the running total when this refusal is to be named, else 0. */
+static int
+access_audit_count_refusal (int kind)
+{
+	int n = mono_atomic_inc_i32 (&access_audit_total);
+	mono_atomic_inc_i32 (&access_audit_count [kind]);
+	return (n <= ACCESS_AUDIT_NAMED || (n & (n - 1)) == 0) ? n : 0;
+}
+
+static void
+access_audit_print (int n, int kind, const char *from, const char *to, const char *why)
+{
+	g_print ("[access-audit] refused #%d %s (method=%d field=%d override=%d fieldsig=%d, enforced=%d): %s -> %s%s%s\n",
+		n, access_audit_kind_name [kind], access_audit_count [ACCESS_AUDIT_METHOD], access_audit_count [ACCESS_AUDIT_FIELD],
+		access_audit_count [ACCESS_AUDIT_OVERRIDE], access_audit_count [ACCESS_AUDIT_FIELDSIG], mono_access_audit_level () >= 2,
+		from, to, why ? " -- " : "", why ? why : "");
+}
+
+static char *
+access_audit_field_name (MonoClassField *field)
+{
+	char *klass_name = mono_type_get_full_name (m_field_get_parent (field));
+	char *res = g_strdup_printf ("%s::%s", klass_name, mono_field_get_name (field));
+	g_free (klass_name);
+	return res;
+}
+
+static void
+access_audit_method (MonoMethod *method, MonoMethod *called)
+{
+	int n = access_audit_count_refusal (ACCESS_AUDIT_METHOD);
+	if (!n)
+		return;
+	char *from = mono_method_full_name (method, TRUE);
+	char *to = mono_method_full_name (called, TRUE);
+	access_audit_print (n, ACCESS_AUDIT_METHOD, from, to, NULL);
+	g_free (from);
+	g_free (to);
+}
+
+static void
+access_audit_field (MonoMethod *method, MonoClassField *field)
+{
+	int n = access_audit_count_refusal (ACCESS_AUDIT_FIELD);
+	if (!n)
+		return;
+	char *from = mono_method_full_name (method, TRUE);
+	char *to = access_audit_field_name (field);
+	access_audit_print (n, ACCESS_AUDIT_FIELD, from, to, NULL);
+	g_free (from);
+	g_free (to);
+}
+
+/* class-setup-vtable.c: a MethodImpl (decl, body) of klass the override checks refuse, and why */
+void
+mono_access_audit_override (MonoClass *klass, MonoMethod *decl, MonoMethod *body, const char *why)
+{
+	int n = access_audit_count_refusal (ACCESS_AUDIT_OVERRIDE);
+	if (!n)
+		return;
+	char *klass_name = mono_type_get_full_name (klass);
+	char *body_name = mono_method_full_name (body, TRUE);
+	char *decl_name = mono_method_full_name (decl, TRUE);
+	char *from = g_strdup_printf ("%s (in %s)", body_name, klass_name);
+	access_audit_print (n, ACCESS_AUDIT_OVERRIDE, from, decl_name, why);
+	g_free (from);
+	g_free (decl_name);
+	g_free (body_name);
+	g_free (klass_name);
+}
+
+/* A field reference `name` of signature `type` that resolves by name to by_name and by name and signature to typed */
+static void
+access_audit_fieldsig (MonoClass *klass, const char *name, MonoType *type, MonoClassField *by_name, MonoClassField *typed)
+{
+	int n = access_audit_count_refusal (ACCESS_AUDIT_FIELDSIG);
+	if (!n)
+		return;
+	char *klass_name = mono_type_get_full_name (klass);
+	char *want = mono_type_full_name (type);
+	char *from = g_strdup_printf ("%s::%s as %s", klass_name, name, want);
+	char *got_name = by_name ? access_audit_field_name (by_name) : NULL;
+	char *got_type = by_name ? mono_type_full_name (by_name->type) : NULL;
+	char *to = by_name ? g_strdup_printf ("%s of type %s", got_name, got_type) : g_strdup ("(no field)");
+	access_audit_print (n, ACCESS_AUDIT_FIELDSIG, from, to,
+		typed ? "another field matches the signature" : "no field matches the signature (MissingFieldException)");
+	g_free (to);
+	g_free (got_type);
+	g_free (got_name);
+	g_free (from);
+	g_free (want);
+	g_free (klass_name);
+}
+
+/* The lookup proper: by name, and by signature too when type is given. */
+static MonoClassField *
+class_get_field_from_name (MonoClass *klass, const char *name, MonoType *type)
+{
+	while (klass) {
+		gpointer iter = NULL;
+		MonoClassField *field;
+		while ((field = mono_class_get_fields_internal (klass, &iter))) {
+			if (!field->type)
+				continue;
+			if (strcmp (name, mono_field_get_name (field)) != 0)
+				continue;
+
+			if (type) {
+				MonoClassField *gfield = mono_metadata_get_corresponding_field_from_generic_type_definition (field);
+				g_assert (gfield != NULL);
+				MonoType *field_type = gfield->type;
+				if (!mono_metadata_type_equal_full (type, field_type, MONO_TYPE_EQ_FLAGS_SIG_ONLY))
+					continue;
+			}
+			return field;
+		}
+		klass = m_class_get_parent (klass);
+	}
+	return NULL;
+}
+
 /**
  * mono_class_get_field_from_name_full:
  * \param klass the class to lookup the field.
@@ -2557,27 +2708,17 @@ mono_class_get_field_from_name_full (MonoClass *klass, const char *name, MonoTyp
 	if (mono_class_has_failure (klass))
 		g_warning ("mono_class_get_field_from_name_full: class %s.%s has failure, attempting field lookup anyway for field '%s'", m_class_get_name_space (klass), m_class_get_name (klass), name);
 
-	while (klass) {
-		gpointer iter = NULL;
-		MonoClassField *field;
-		while ((field = mono_class_get_fields_internal (klass, &iter))) {
-			if (!field->type)
-				continue;
-			if (strcmp (name, mono_field_get_name (field)) != 0)
-				continue;
-
-			if (false) {
-				MonoClassField *gfield = mono_metadata_get_corresponding_field_from_generic_type_definition (field);
-				g_assert (gfield != NULL);
-				MonoType *field_type = gfield->type;
-				if (!mono_metadata_type_equal_full (type, field_type, MONO_TYPE_EQ_FLAGS_SIG_ONLY))
-					continue;
-			}
-			return field;
-		}
-		klass = m_class_get_parent (klass);
+	/* by name alone in this fork (e4cda5762c5): MONO_ACCESS_AUDIT, above */
+	MonoClassField *by_name = class_get_field_from_name (klass, name, NULL);
+	int audit;
+	if (type && (audit = mono_access_audit_level ())) {
+		MonoClassField *typed = class_get_field_from_name (klass, name, type);
+		if (typed != by_name)
+			access_audit_fieldsig (klass, name, type, by_name, typed);
+		if (audit >= 2)
+			return typed;
 	}
-	return NULL;
+	return by_name;
 }
 
 /**
@@ -6467,10 +6608,9 @@ can_access_member (MonoClass *access_klass, MonoClass *member_klass, MonoClass* 
  * \returns TRUE if the given \p method is allowed to access the \p field while following
  * the accessibility rules of the CLI.
  */
-gboolean
-mono_method_can_access_field (MonoMethod *method, MonoClassField *field)
+static gboolean
+method_can_access_field_checked (MonoMethod *method, MonoClassField *field)
 {
-	return TRUE;
 	/* FIXME: check all overlapping fields */
 	int can = can_access_member (method->klass, m_field_get_parent (field), NULL, mono_field_get_type_internal (field)->attrs & FIELD_ATTRIBUTE_FIELD_ACCESS_MASK);
 	if (!can) {
@@ -6493,6 +6633,33 @@ mono_method_get_method_definition (MonoMethod *method)
 	return method;
 }
 
+static gboolean method_can_access_method_checked (MonoMethod *method, MonoMethod *called, MonoClass *context_klass);
+
+/* The two access checks this fork skips unless MONO_ACCESS_AUDIT says otherwise (above). */
+gboolean
+mono_method_can_access_field (MonoMethod *method, MonoClassField *field)
+{
+	int audit = mono_access_audit_level ();
+	if (!audit)
+		return TRUE;
+	gboolean can = method_can_access_field_checked (method, field);
+	if (!can)
+		access_audit_field (method, field);
+	return can || audit < 2;
+}
+
+static gboolean
+method_can_access_method_audited (MonoMethod *method, MonoMethod *called, MonoClass *context_klass)
+{
+	int audit = mono_access_audit_level ();
+	if (!audit)
+		return TRUE;
+	gboolean can = method_can_access_method_checked (method, called, context_klass);
+	if (!can)
+		access_audit_method (method, called);
+	return can || audit < 2;
+}
+
 /**
  * mono_method_can_access_method:
  * \param method Method that will attempt to access the other method
@@ -6506,10 +6673,9 @@ mono_method_get_method_definition (MonoMethod *method)
 gboolean
 mono_method_can_access_method (MonoMethod *method, MonoMethod *called)
 {
-	return TRUE;
 	method = mono_method_get_method_definition (method);
 	called = mono_method_get_method_definition (called);
-	return mono_method_can_access_method_full (method, called, NULL);
+	return method_can_access_method_audited (method, called, NULL);
 }
 
 /*
@@ -6526,7 +6692,12 @@ mono_method_can_access_method (MonoMethod *method, MonoMethod *called)
 gboolean
 mono_method_can_access_method_full (MonoMethod *method, MonoMethod *called, MonoClass *context_klass)
 {
-	return TRUE;
+	return method_can_access_method_audited (method, called, context_klass);
+}
+
+static gboolean
+method_can_access_method_checked (MonoMethod *method, MonoMethod *called, MonoClass *context_klass)
+{
 	/* Wrappers are except from access checks */
 	if (method->wrapper_type != MONO_WRAPPER_NONE || called->wrapper_type != MONO_WRAPPER_NONE)
 		return TRUE;

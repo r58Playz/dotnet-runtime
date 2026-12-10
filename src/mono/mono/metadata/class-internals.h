@@ -1429,6 +1429,13 @@ mono_class_set_deferred_failure (MonoClass *klass);
 gboolean
 mono_class_set_type_load_failure_causedby_class (MonoClass *klass, const MonoClass *caused_by, const gchar* msg);
 
+/* class.c, MONO_ACCESS_AUDIT: 0 the access checks this fork skips stay skipped, 1 audited, 2 enforced */
+int
+mono_access_audit_level (void);
+
+void
+mono_access_audit_override (MonoClass *klass, MonoMethod *decl, MonoMethod *body, const char *why);
+
 gboolean mono_class_get_cached_class_info (MonoClass *klass, MonoCachedClassInfo *res);
 
 MonoMethod* mono_find_method_in_metadata (MonoClass *klass, const char *name, int param_count, int flags);

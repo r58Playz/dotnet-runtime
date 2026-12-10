@@ -5246,6 +5246,8 @@ ves_icall_AssemblyBuilder_UpdateNativeCustomAttributes (MonoReflectionAssemblyBu
 	g_assert (assembly);
 
 	mono_save_custom_attrs (assembly->image, assembly, MONO_HANDLE_RAW (cattrs));
+	/* an [IgnoresAccessChecksTo] or [InternalsVisibleTo] added now applies, as on CoreCLR */
+	mono_assembly_reload_friends (assembly);
 }
 
 void

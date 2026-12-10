@@ -776,13 +776,14 @@ mono_method_get_method_definition (MonoMethod *method)
 	return method;
 }
 
-static gboolean
-verify_class_overrides (MonoClass *klass, MonoMethod **overrides, int onum)
+/* The MethodImpl checks this fork skips (e4cda5762c5; class.c MONO_ACCESS_AUDIT). Returns why the first refused
+ * override is refused, with the pair in *bad_decl / *bad_body, or NULL. */
+static char *
+class_overrides_refusal (MonoClass *klass, MonoMethod **overrides, int onum, MonoMethod **bad_decl, MonoMethod **bad_body)
 {
-	return TRUE;
 #ifndef ENABLE_CHECKED_BUILD
 	if (klass->image == mono_defaults.corlib)
-		return TRUE;
+		return NULL;
 #endif
 
 	int i;
@@ -791,30 +792,22 @@ verify_class_overrides (MonoClass *klass, MonoMethod **overrides, int onum)
 		MonoMethod *decl = overrides [i * 2];
 		MonoMethod *body = overrides [i * 2 + 1];
 
-		if (mono_class_get_generic_type_definition (body->klass) != mono_class_get_generic_type_definition (klass)) {
-			mono_class_set_type_load_failure (klass, "Method belongs to a different class than the declared one");
-			return FALSE;
-		}
+		*bad_decl = decl;
+		*bad_body = body;
+		if (mono_class_get_generic_type_definition (body->klass) != mono_class_get_generic_type_definition (klass))
+			return g_strdup ("Method belongs to a different class than the declared one");
 
-		if (m_method_is_static (decl) != m_method_is_static (body)) {
-			mono_class_set_type_load_failure (klass, "Static method can't override a non-static method and vice versa.");
-			return FALSE;
-		}
+		if (m_method_is_static (decl) != m_method_is_static (body))
+			return g_strdup ("Static method can't override a non-static method and vice versa.");
 
-		if (!m_method_is_virtual (body) && !m_method_is_static (body)) {
-			mono_class_set_type_load_failure (klass, "Method must be virtual to override a base type");
-			return FALSE;
-		}
+		if (!m_method_is_virtual (body) && !m_method_is_static (body))
+			return g_strdup ("Method must be virtual to override a base type");
 
-		if (!m_method_is_virtual (decl)) {
-			mono_class_set_type_load_failure (klass, "Cannot override a non virtual method in a base type");
-			return FALSE;
-		}
+		if (!m_method_is_virtual (decl))
+			return g_strdup ("Cannot override a non virtual method in a base type");
 
-		if (!mono_class_is_assignable_from_slow (decl->klass, klass)) {
-			mono_class_set_type_load_failure (klass, "Method overrides a class or interface that is not extended or implemented by this type");
-			return FALSE;
-		}
+		if (!mono_class_is_assignable_from_slow (decl->klass, klass))
+			return g_strdup ("Method overrides a class or interface that is not extended or implemented by this type");
 
 		body = mono_method_get_method_definition (body);
 		decl = mono_method_get_method_definition (decl);
@@ -822,13 +815,30 @@ verify_class_overrides (MonoClass *klass, MonoMethod **overrides, int onum)
 		if (is_wcf_hack_disabled () && !mono_method_can_access_method_full (body, decl, NULL)) {
 			char *body_name = mono_method_full_name (body, TRUE);
 			char *decl_name = mono_method_full_name (decl, TRUE);
-			mono_class_set_type_load_failure (klass, "Method %s overrides method '%s' which is not accessible", body_name, decl_name);
+			char *why = g_strdup_printf ("Method %s overrides method '%s' which is not accessible", body_name, decl_name);
 			g_free (body_name);
 			g_free (decl_name);
-			return FALSE;
+			return why;
 		}
 	}
-	return TRUE;
+	return NULL;
+}
+
+static gboolean
+verify_class_overrides (MonoClass *klass, MonoMethod **overrides, int onum)
+{
+	int audit = mono_access_audit_level ();
+	if (!audit)
+		return TRUE;
+	MonoMethod *decl = NULL, *body = NULL;
+	char *why = class_overrides_refusal (klass, overrides, onum, &decl, &body);
+	if (!why)
+		return TRUE;
+	mono_access_audit_override (klass, decl, body, why);
+	if (audit >= 2)
+		mono_class_set_type_load_failure (klass, "%s", why);
+	g_free (why);
+	return audit < 2;
 }
 
 /*Checks if @klass has @parent as one of it's parents type gtd

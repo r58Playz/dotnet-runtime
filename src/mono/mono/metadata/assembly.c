@@ -1645,53 +1645,24 @@ free_assembly_name_item (gpointer val, gpointer user_data)
 	g_free (val);
 }
 
-/**
- * mono_assembly_load_friends:
- * \param ass an assembly
- *
- * Load the list of friend assemblies that are allowed to access
- * the assembly's internal types and members. They are stored as assembly
- * names in custom attributes.
- *
- * This is an internal method, we need this because when we load mscorlib
- * we do not have the internals visible cattr loaded yet,
- * so we need to load these after we initialize the runtime.
- *
- * LOCKING: Acquires the assemblies lock plus the loader lock.
- */
-void
-mono_assembly_load_friends (MonoAssembly* ass)
+/* Reads the assembly's [InternalsVisibleTo] and [IgnoresAccessChecksTo] names into two fresh lists (both NULL when it
+ * has none). FALSE, with both NULL, when its attributes cannot be read. */
+static gboolean
+assembly_read_friends (MonoAssembly *ass, GSList **visible_out, GSList **ignores_out, MonoError *error)
 {
-	ERROR_DECL (error);
 	int i;
 	MonoCustomAttrInfo* attrs;
-
-	if (ass->friend_assembly_names_inited)
-		return;
-
-	attrs = mono_custom_attrs_from_assembly_checked (ass, FALSE, error);
-	mono_error_assert_ok (error);
-	if (!attrs) {
-		mono_assemblies_lock ();
-		ass->friend_assembly_names_inited = TRUE;
-		mono_assemblies_unlock ();
-		return;
-	}
-
-	mono_assemblies_lock ();
-	if (ass->friend_assembly_names_inited) {
-		mono_assemblies_unlock ();
-		return;
-	}
-	mono_assemblies_unlock ();
-
 	GSList *visible_list = NULL;
 	GSList *ignores_list = NULL;
 
-	/*
-	 * We build the list outside the assemblies lock, the worse that can happen
-	 * is that we'll need to free the allocated list.
-	 */
+	*visible_out = NULL;
+	*ignores_out = NULL;
+	attrs = mono_custom_attrs_from_assembly_checked (ass, FALSE, error);
+	if (!is_ok (error))
+		return FALSE;
+	if (!attrs)
+		return TRUE;
+
 	for (i = 0; i < attrs->num_attrs; ++i) {
 		MonoCustomAttrEntry *attr = &attrs->attrs [i];
 		MonoAssemblyName *aname;
@@ -1732,20 +1703,89 @@ mono_assembly_load_friends (MonoAssembly* ass)
 		g_free (data_with_terminator);
 	}
 	mono_custom_attrs_free (attrs);
+	*visible_out = visible_list;
+	*ignores_out = ignores_list;
+	return TRUE;
+}
+
+static void
+assembly_free_friends (GSList *visible_list, GSList *ignores_list)
+{
+	g_slist_foreach (visible_list, free_assembly_name_item, NULL);
+	g_slist_free (visible_list);
+	g_slist_foreach (ignores_list, free_assembly_name_item, NULL);
+	g_slist_free (ignores_list);
+}
+
+/**
+ * mono_assembly_load_friends:
+ * \param ass an assembly
+ *
+ * Load the list of friend assemblies that are allowed to access
+ * the assembly's internal types and members. They are stored as assembly
+ * names in custom attributes.
+ *
+ * This is an internal method, we need this because when we load mscorlib
+ * we do not have the internals visible cattr loaded yet,
+ * so we need to load these after we initialize the runtime.
+ *
+ * LOCKING: Acquires the assemblies lock plus the loader lock.
+ */
+void
+mono_assembly_load_friends (MonoAssembly* ass)
+{
+	ERROR_DECL (error);
+	GSList *visible_list, *ignores_list;
+
+	if (ass->friend_assembly_names_inited)
+		return;
+
+	/*
+	 * We build the list outside the assemblies lock, the worse that can happen
+	 * is that we'll need to free the allocated list.
+	 */
+	assembly_read_friends (ass, &visible_list, &ignores_list, error);
+	mono_error_assert_ok (error);
 
 	mono_assemblies_lock ();
 	if (ass->friend_assembly_names_inited) {
 		mono_assemblies_unlock ();
-		g_slist_foreach (visible_list, free_assembly_name_item, NULL);
-		g_slist_free (visible_list);
-		g_slist_foreach (ignores_list, free_assembly_name_item, NULL);
-		g_slist_free (ignores_list);
+		assembly_free_friends (visible_list, ignores_list);
 		return;
 	}
 	ass->friend_assembly_names = visible_list;
 	ass->ignores_checks_assembly_names = ignores_list;
 
 	/* Because of the double checked locking pattern above */
+	mono_memory_barrier ();
+	ass->friend_assembly_names_inited = TRUE;
+	mono_assemblies_unlock ();
+}
+
+/**
+ * mono_assembly_reload_friends:
+ * An AssemblyBuilder was given a custom attribute after it was defined (sre.c UpdateNativeCustomAttributes). CoreCLR
+ * re-reads its friend assemblies then (comdynamic.cpp UpdateCachedFriendAssemblyInfo); mono read them once, at the
+ * first access check that asked, so an [InternalsVisibleTo] or [IgnoresAccessChecksTo] added later was never seen.
+ * Access checks walk the lists without a lock, so the replaced lists are leaked, not freed: a few per dynamic
+ * assembly, which gains attributes while it is being set up. Callers serialize attribute additions to one assembly
+ * (the managed builder's own attribute array is not thread-safe either).
+ */
+void
+mono_assembly_reload_friends (MonoAssembly *ass)
+{
+	ERROR_DECL (error);
+	GSList *visible_list, *ignores_list;
+
+	if (!assembly_read_friends (ass, &visible_list, &ignores_list, error)) {
+		mono_error_cleanup (error);
+		return;
+	}
+	/* the lists are complete before either pointer is published */
+	mono_memory_barrier ();
+	mono_assemblies_lock ();
+	ass->friend_assembly_names = visible_list;
+	ass->ignores_checks_assembly_names = ignores_list;
 	mono_memory_barrier ();
 	ass->friend_assembly_names_inited = TRUE;
 	mono_assemblies_unlock ();

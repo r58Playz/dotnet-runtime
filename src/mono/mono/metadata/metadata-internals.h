@@ -993,6 +993,7 @@ mono_metadata_generic_param_equal (MonoGenericParam *p1, MonoGenericParam *p2);
 
 void mono_dynamic_stream_reset  (MonoDynamicStream* stream);
 void mono_assembly_load_friends (MonoAssembly* ass);
+void mono_assembly_reload_friends (MonoAssembly* ass);
 
 MONO_API gint32
 mono_assembly_addref (MonoAssembly *assembly);
