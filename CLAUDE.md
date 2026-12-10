@@ -148,9 +148,21 @@ version). Line numbers drift: if something surprising turns up, re-check the tre
   gone. Do not reintroduce a rewrite of `Thread.MemoryBarrier (); volatile. ld*` in the JIT: it is sound only under the
   Java memory model (a .NET Dekker with a plain store needs that fence). `wjharness/bench/vsb` is the litmus: its
   volatile tests must read 0 forbidden, its plain control more than 0.
-* **The JIT keys on no IKVM name** (2026-12-08). ARRAYCOPY is `System.Array.Copy`'s fast path (IKVM's
-  `ByteCodeHelper.arraycopy` inlines a same-type call to it), CAST_ELIM trusts `Unsafe.As<T>` by the API's contract.
-  A new optimisation that needs a source language's rule needs that compiler to say it in IL, not a name test here.
+* **The runtime keys on no IKVM name** (the JIT since 2026-12-08; the interpreter and the inline policy since
+  2026-12-09, when R304's and R315's tests on `IKVM.Runtime.ByteCodeHelper::RelinkBody` went). ARRAYCOPY is
+  `System.Array.Copy`'s fast path (IKVM's `ByteCodeHelper.arraycopy` inlines a same-type call to it), CAST_ELIM trusts
+  `Unsafe.As<T>` by the API's contract. A new optimisation that needs a source language's rule needs that compiler to
+  say it in IL, not a name test here. The other way round, IKVM reaches this runtime only through libikvm's weak symbols
+  (the in-place relink API, which answers "unsupported" on any other runtime); since 2026-12-09 it records its own
+  class initializers' completion (`ClassInitTracker`) instead of asking mono for `vtable->initialized`.
+* **This fork's mono skips CLI access checks, and IKVM must not rely on that** (2026-12-09). e4cda5762c5 (made for
+  another .NET port, kept) skips method and field access, MethodImpl override verification and the signature match of
+  a field MemberRef. IKVM gets the access it needs on any CLR from `[IgnoresAccessChecksTo]` on its dynamic assemblies
+  (`AccessGrants`), which mono re-reads when an AssemblyBuilder gains one, as CoreCLR does
+  (`mono_assembly_reload_friends`). `MONO_ACCESS_AUDIT=1` evaluates the skipped checks and logs each refusal
+  (`[access-audit]`), `=2` enforces them: on 262n, 262u and mcsr both read 0 refusals and play (n=1 each), and
+  `IKVM_ACCESS_GRANTS=0` is the positive control (512-1023 refusals on 262n, hidden lambda classes calling their host's
+  private methods). Re-run it (`runs/2026-12-09-access/run.sh`) after changing what IKVM emits.
 * **IKVM's relink drain must never finish a type or call a Java class loader** (R514). It runs on a ThreadPool thread; a
   `loadClass` there can take a class's loading lock and then Mixin's `synchronized` transformer, which the mixin thread
   holds while it needs the same class -- the 26.2 boot hang. `ByteCodeHelper.InRelinkDrain` makes Finish and loads
