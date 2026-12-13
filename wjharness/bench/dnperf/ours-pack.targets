@@ -1,0 +1,38 @@
+<Project>
+  <!-- CustomAfterMicrosoftCommonTargets for an arm that runs a runtime pack from a directory (ours: ikvmcraft's
+       statics/dotnet), as ikvmcraft's loader/IkvmWasm.csproj does. Pass /p:WjbRuntimePackDir=<pack dir>; the arm's
+       launcher also passes /p:WasmAppBuilderTasksAssemblyPath (the pack's tasks/net/WasmAppBuilder.dll) and
+       /p:_WebAssemblySdkTasksDirectory (the WebAssembly SDK pack's tools/net/ with the pack's
+       Microsoft.NET.WebAssembly.Webcil.dll on top: the runtime's webcil wrapper exports getWebcilRange, R529).
+
+       dotnet/performance's WasmOverridePacks.targets (UpdateTargetingAndRuntimePack) ADDS a ResolvedRuntimePack and a
+       ResolvedFrameworkReference for the workload's stock Mono pack, so the managed runtime (System.Private.CoreLib) would
+       come from that pack while the native runtime came from ours. This replaces every Microsoft.NETCore.App entry with
+       one for WjbRuntimePackDir. It must run after that target, which hooks ResolveFrameworkReferences too and is
+       imported later (an AfterTargets on both ran between them and published the stock dotnet.runtime.js beside our
+       native runtime), so it runs just before the targets that consume the items, and after the one that makes them (the components
+       manifest is read before it). -->
+  <Import Project="$(MSBuildThisFileDirectory)mt-shim/BdnMtShim.targets" />
+
+  <Target Name="WjbUseRuntimePackDir" BeforeTargets="ResolveRuntimePackAssets;_MonoReadAvailableComponentsManifest"
+          DependsOnTargets="ResolveFrameworkReferences"
+          Condition="'$(WjbRuntimePackDir)' != '' and '$(RuntimeIdentifier)' == 'browser-wasm'">
+    <ItemGroup>
+      <_WjbRrp Include="@(ResolvedRuntimePack)" Condition="'%(ResolvedRuntimePack.FrameworkName)' == 'Microsoft.NETCore.App'" />
+      <ResolvedRuntimePack Remove="@(_WjbRrp)" />
+      <ResolvedRuntimePack Include="Microsoft.NETCore.App.Runtime.Mono.multithread.browser-wasm"
+                           FrameworkName="Microsoft.NETCore.App"
+                           NuGetPackageId="Microsoft.NETCore.App.Runtime.Mono.multithread.browser-wasm"
+                           NuGetPackageVersion="11.0.1"
+                           PackageDirectory="$(WjbRuntimePackDir)"
+                           RuntimeIdentifier="browser-wasm" />
+      <!-- RuntimePackPath stays an official pack of the same flavor: only RuntimeComponentManifest.targets reads it
+           (runtimes/browser-wasm/build/RuntimeComponentManifest.json, which a runtime build's pack dir does not carry),
+           as in ikvmcraft, whose UpdateRuntimePack leaves it at the NuGet MT pack. -->
+      <ResolvedFrameworkReference Condition="'%(Identity)' == 'Microsoft.NETCore.App'"
+                                  RuntimePackName="Microsoft.NETCore.App.Runtime.Mono.multithread.browser-wasm"
+                                  RuntimePackPath="$(NetCoreTargetingPackRoot)/Microsoft.NETCore.App.Runtime.Mono.multithread.browser-wasm/11.0.1" />
+    </ItemGroup>
+    <Message Importance="high" Text="[wjb] Microsoft.NETCore.App runtime pack: $(WjbRuntimePackDir) (replaced @(_WjbRrp->Count()) resolved entries)" />
+  </Target>
+</Project>

@@ -89,9 +89,17 @@ const CJ = /^cj(gc)?(\d+)$/.exec(arm || "");
  * in-place relink on CoreCLR, so generation 1 stays), clrrelink = the same with the MonoMod relink backend (the closest
  * native analogue of ours), clrclassic = eager linking (upstream IKVM's mode, IKVM's best case). */
 const CLR_ENVS = { clr: "ikvm-clr10/env.sh", clrrelink: "ikvm-clr10-relink/env-relink.sh", clrclassic: "ikvm-clr10/env-classic.sh" };
-const CLR = MC ? CLR_ENVS[arm] : undefined;
+/* The same on .NET 11 with ikvmcraft's 2026-12-09 IKVM (their READMEs), every bench: clr11 = Microsoft's CoreCLR 11.0.0
+ * (R517's patch redone), mono11 = this fork's mono built for linux-x64 with the interpreter compiled out (stock mono 11
+ * cannot run this IKVM: RuntimeTypeBuilder.check_created); both classic linking. A trailing `s` (clr11s, mono11s, jbox2d
+ * only) runs the jar's classes ikvmc'd ahead of time (jre/bin/ikvmc_j2dbench.dll, through jre/bin/j2dhost.dll), the
+ * static counterpart of ours on ikvmcraft's j2dbench bundle. */
+const CLR11_ENVS = { clr11: "ikvm-clr11/env-classic.sh", mono11: "ikvm-mono11/env-classic.sh",
+  clr11lazy: "ikvm-clr11/env.sh", mono11lazy: "ikvm-mono11/env.sh" };
+const CLR_STATIC = !MC && /^(clr11|mono11)s$/.test(arm || "");
+const CLR = MC ? (CLR_ENVS[arm] || CLR11_ENVS[arm]) : CLR_STATIC ? CLR11_ENVS[arm.slice(0, -1)] : CLR11_ENVS[arm];
 if (!(["ours", ...Object.keys(TEAVM_DIRS)].includes(arm) || /^hs\d+$/.test(arm || "") || CJ || CLR) || !outdir) {
-  console.error("usage: run.mjs <ours|tvfull|tvsimple|tvfull60|tvsimple60|teavm|hs<N>|cj<V>|cjgc<V>|clr|clrrelink|clrclassic (mctick)> <outdir> [--events A|A4|B|C|D|L|E|ET|EB|EF|EM|ED|EW|ES|EL|EI] [--timeout S] [--no-attr] [--no-perf] [--no-jitdump]"
+  console.error("usage: run.mjs <ours|tvfull|tvsimple|tvfull60|tvsimple60|teavm|hs<N>|cj<V>|cjgc<V>|clr|clrrelink|clrclassic (mctick)|clr11|mono11|clr11lazy|mono11lazy|clr11s|mono11s (jbox2d)> <outdir> [--events A|A4|B|C|D|L|E|ET|EB|EF|EM|ED|EW|ES|EL|EI] [--timeout S] [--no-attr] [--no-perf] [--no-jitdump]"
     + " [--stop-after N] [--knob K=V (ours)] [--dumps (ours: dumpWasmJit at batch 1 and 12)] [--perf-extra 'ARGS'] [--js-flags-extra 'F1,F2' (browser arms: appended to V8's --js-flags)] [--tv-dir DIR (a TeaVM arm's served directory, e.g. a split-teavm.py output)] [--codemaps S (linux: renderer code mappings + VmData every S s)]");
   process.exit(1);
 }
@@ -466,15 +474,22 @@ if (HS && MC) {
     ...args.flatMap((x, i) => x === "--jprop" ? [`-D${args[i + 1]}`] : []),
     "-cp", readFileSync(cpFile, "utf8").trim(), MAIN, ...PROG_ARGS];
 } else if (CLR) {
+  const envFile = join(ARMS(), CLR), java = join(dirname(envFile), "jre", "bin", "java");
+  const q = (x) => `'${String(x).replace(/'/g, "'\\''")}'`;
+  if (!MC) {   // jbox2d: the jar (as the HotSpot arms run it), or its ikvmc'd DLL through j2dhost (CLR_STATIC)
+    const jar = join(ARMS(), "j2d", "bench.jar"), host = join(dirname(envFile), "jre", "bin", "j2dhost.dll");
+    if (!existsSync(envFile) || !existsSync(CLR_STATIC ? host : java) || !existsSync(jar)) { console.error(`no ${envFile}, ${CLR_STATIC ? host : java} or ${jar}`); process.exit(1); }
+    cmd = [...pinPrefix(CPUS), "bash", "-c", `. ${q(envFile)} && exec `
+      + (CLR_STATIC ? `"$DOTNET_ROOT/dotnet" ${q(host)}` : `${q(java)} -jar ${q(jar)}`) + ` ${PROG_ARGS.join(" ")}`];
+  } else {
   const cpFile = join(ARMS(), MCD, "cp-jvm.txt");
   if (!existsSync(cpFile)) { console.error(`no ${cpFile}: run wj bench/${MCD}/build`); process.exit(1); }
-  const envFile = join(ARMS(), CLR), java = join(dirname(envFile), "jre", "bin", "java");
   if (!existsSync(envFile) || !existsSync(java)) { console.error(`no ${envFile} or ${java}: see native/mcnative.sh --ikvm`); process.exit(1); }
   const save = join(cfg("WJ_STATE"), "native", opt("stage", "sa262n"), "template", "saves", "New World");
-  const q = (x) => `'${String(x).replace(/'/g, "'\\''")}'`;
   cmd = [...pinPrefix(CPUS), "bash", "-c", `. ${q(envFile)} && exec ${q(java)} -Xmx4g ${q(`-Dmctick.world=${save}`)} `
     + `${q(`-Dmctick.work=${join(outdir, "work")}`)} -cp ${q(readFileSync(cpFile, "utf8").trim())} ${MAIN} `
     + PROG_ARGS.join(" ")];
+  }
 } else if (HS) {
   const jar = join(ARMS(), "j2d", "bench.jar");   // wj bench/jbox2d/build (its classes are byte-identical to ikvmcraft's public/bench.jar)
   if (!existsSync(jar)) { console.error(`no ${jar}: run wj bench/jbox2d/build`); process.exit(1); }
