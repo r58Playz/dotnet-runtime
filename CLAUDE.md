@@ -357,12 +357,20 @@ findings note "26.2 with no mods against HotSpot 25":
 `$WJ_STATE/arms/ikvm-clr10`: ikvmcraft's served IKVM DLLs on Microsoft's CoreCLR 10.0.14, `mcnative --ikvm`;
 findings note "IKVM on native CoreCLR"). It is 1.99x HotSpot in cycles and 1.88x in instructions. Run in OUR IKVM
 configuration (lazy class loading with in-place relinks, through a MonoMod backend: 46.67 M cycles, 39.81 M
-instructions, 2026-11-08, `$WJ_STATE/arms/ikvm-clr10-relink`), our 5.44x splits as **~2.0x IKVM on any CLR x ~1.25x
+instructions, 2026-11-08, `$WJ_STATE/arms/ikvm-clr10-relink`), our 5.44x splits as **~2.0x IKVM on CoreCLR x ~1.25x
 lazy linking's residue (1.39x in instructions; still there with every relink installed) x ~2.17x wasm, mono and our
-JIT (2.36x in instructions)**. 2.17x is therefore the ceiling of backend-only work; the rest needs IKVM's output
-changed (findings note "the limit of backend work"). **It makes as many calls and indirect branches as we do**
-(6.3x and 9.5x HotSpot's): the call COUNT is IKVM's translation, which RyuJIT with tiered PGO does not inline away
-either. What it does not pay is our cost per call: ~42 instructions a call against our ~151, and a fifth of our
+JIT (2.36x in instructions)**. **The ~2.0x is not a floor for a JIT on IKVM's output** (2026-12-13, mctick, P-cores,
+n=1 a cell; findings note "why IKVM on CoreCLR is 2.3x HotSpot on mctick"; this retracts the 11-08 reading that 2.17x
+is the ceiling of backend-only work):
+* Of CoreCLR's +11.6 M cycles a tick over HotSpot, +6.6 M is in Minecraft's own methods, and half of CoreCLR's time
+  there is in methods HotSpot inlines. +2.8 M is CoreCLR's GC: `DOTNET_gcServer=1` is -15.6%.
+* Only +2.2 M (0.26 of HotSpot's tick) is IKVM-, JDK- and CLR-runtime code: dispatch stubs, cast helpers, TLS,
+  `String.hashCode` without a cached hash.
+* What separates mctick from mcgen (1.23x) is speculation: HotSpot without uncommon traps is 1.26x on mctick, 1.09x on
+  jbox2d and 1.0x on mcgen. Compressed references are 2-6%, escape analysis 4%.
+
+**It makes as many calls and indirect branches as we do** (6.3x and 9.5x HotSpot's): RyuJIT with tiered PGO does not
+inline them away. What it does not pay is our cost per call: ~42 instructions a call against our ~151, and a fifth of our
 stores. Read it with three caveats:
 * its IKVM links eagerly (`IKVM_LAZY_CLASS_LOADING=0`, upstream IKVM's mode). With the wasm app's switches it is 58.2 M
   cycles (n=1): IKVM's in-place relink is mono-only, so every candidate keeps generation 1, whose lazy-link machinery
@@ -446,25 +454,36 @@ per implementor. So the call boundary and the inliner weigh more on 26.2 than on
 
 ### jbox2d (the kernel)
 
-jbox2d fixed-work, one jar, every run checksum-gated, R440 protocol, Chromium 156, n=4 a row (2026-11-04, R526, R527):
+jbox2d fixed-work, one jar, every run checksum-gated, R440 protocol, Chromium 158, n=3 a row, the middle rep in reverse
+order, 2026-12-12 (`runs/2026-12-12-xrt`, findings note "cross-runtime round (xrt)"). P = `taskset 0-7` (the P-cores),
+E = `taskset 8-11` (one Gracemont cluster, the N100 proxy; not cgroup-fenced). ms/step, mean (range):
 
-| | ms/step | vs JDK 25 | M cycles / M instructions a step |
-|---|---|---|---|
-| OpenJDK 25 (HotSpot) | 0.314 | 1.00x | 1.48 / 2.85 |
-| TeaVM FULL (AOT to wasm, linear memory) | 0.417 | 1.33x | 1.97 / 5.61 |
-| ours, lazy class loading off | 0.495 | 1.58x | |
-| **ours, shipped** | **0.60** | **1.91x** | 2.76 / 8.33 |
-| CheerpJ 5.0, JS engine, Java 8 | 1.162 | 3.70x | 5.44 / 16.08 |
-| CheerpJ 5.0, WasmGC engine, Java 8 | 1.188 | 3.78x | 5.50 / 21.87 |
-| CheerpJ 5.0, JS engine, Java 25 (like-for-like: IKVM's class library is Java 25's) | 1.250 | 3.98x | 5.96 / 17.15 |
+| | P-cores | vs HotSpot | E-cores | vs HotSpot |
+|---|---|---|---|---|
+| OpenJDK 25.0.5.1 (HotSpot) | 0.302 (0.299-0.305) | 1.00x | 0.486 (0.484-0.487) | 1.00x |
+| IKVM classic on native CoreCLR 11 | 0.352 (0.349-0.354) | 1.17x | 0.551 (0.549-0.554) | 1.14x |
+| TeaVM FULL (AOT to wasm, linear memory) | 0.406 (0.396-0.412) | 1.35x | 0.658 (0.657-0.659) | 1.35x |
+| **ours** | **0.442 (0.440-0.446)** | **1.47x** | **0.683 (0.676-0.693)** | **1.41x** |
+| ours on the ikvmc'd jar (no lazy linking) | 0.434 (0.428-0.445) | 1.44x | 0.659 (0.658-0.659) | 1.36x |
+| IKVM classic on native mono (this fork's x64 JIT) | 0.573 (0.569-0.576) | 1.90x | 0.991 (0.990-0.993) | 2.04x |
+| mono's wasm AOT (ikvmc'd jar + IKVM.Java AOT'd, tier off) | 0.852 (0.850-0.855) | 2.82x | 1.381 (1.378-1.386) | 2.84x |
+| ours, tier off (the AOT set + the interpreter) | 3.77 (3.63-4.06) | 12.5x | 7.22 (7.14-7.36) | 14.9x |
 
-* **Our best was 0.544 at R440** (2026-10-04, when TeaVM read 0.423 on the same protocol: 1.28x). The shipped row's
-  counters were taken in the same relinked state through a knob R527 deleted. For scale, from 2026-09 (12-batch means):
-  IKVM on CoreCLR 0.397, IKVM on mono's x64 minijit 0.611, mono's interpreter 3.05.
-* **The gap to R440 is erased signatures** (R527): a class not loaded when its user linked is
-  `object modopt(__<Unloadable>)` in the baked CLR signature, so generation 2 casts after every use, and
-  `TreeNodeStack.push` grows to 143 IL bytes against tier 2's 120-byte guarded-inline cap (`MONO_WASM_JIT_T2_GI_SIZE`).
-  R527 has the census and the two levers not taken.
+* **Lazy linking no longer costs jbox2d anything**: the ikvmc'd jar under the same JIT is within 2% of ours on both
+  core sets. M95 g32 (2026-12-03) first read it gone: RETYPE_RET and the knob promotions took R527's erased-signature
+  residue (`object modopt(__<Unloadable>)` in baked signatures, a cast after every use). That, not a new lever, is most
+  of the drop from 0.60 ms/step (1.91x, 2026-11-04) and R440's 0.544. The same day's release-build check read 0.5035
+  (n=1, another build, not A/B'd against this).
+* **Ours is 1.26x IKVM on native CoreCLR**, the best ratio of the three kernels (mctick 1.50x, mcgen 1.76x). Ours beats
+  the same mono's own x64 JIT (0.77x P, 0.69x E) and its wasm AOT (0.52x P, 0.49x E).
+* The arms: `clr11` / `mono11` run IKVM classic from `state/arms/ikvm-clr11` and `ikvm-mono11` (READMEs there), and
+  `clr11s` / `mono11s` the ikvmc'd jar. The mono arm is this fork built for linux-x64 with `-DDISABLE_INTERPRETER=1`:
+  stock mono 11 cannot run this IKVM (NotSupportedException in RuntimeTypeBuilder.check_created), and the fork's
+  interpreter no longer builds off wasm. The ikvmc'd-jar and AOT arms are ikvmcraft worktrees (the findings note).
+* Older rows (2026-11-04, Chromium 156, n=4, HotSpot 0.314 there): CheerpJ 5.0 JS engine on Java 8 1.162 (3.70x), its
+  WasmGC engine on Java 8 1.188 (3.78x), its JS engine on Java 25 1.250 (3.98x; like-for-like, since IKVM's class
+  library is Java 25's). M cycles / M instructions a step then: HotSpot 1.48 / 2.85, TeaVM 1.97 / 5.61, ours (0.60
+  ms/step) 2.76 / 8.33, CheerpJ 5.44 / 16.08, 5.50 / 21.87 and 5.96 / 17.15.
 * **CheerpJ** (R526): the JS engine maps Java objects to JS objects and runs its hottest method at 3.6x our cycles;
   outside its generated code, megamorphic keyed-store ICs and a subtype test that walks class metadata cost it most. Its
   WasmGC engine runs this jar only on Java 8 (an illegal cast at startup on 17+). Like ours it emits one module per
@@ -473,25 +492,38 @@ jbox2d fixed-work, one jar, every run checksum-gated, R440 protocol, Chromium 15
   (0.430 vs 0.415, R180).
 
 **Quote jbox2d from R440's protocol:** `wj j2d/run ours <dir> --no-perf --no-attr --schedule 600,200,60 --window-batches
-40,60`. It pins to `WJ_PCPUS` and reads batches 41-60 of 60, because tier-2 compiles still land in a 12-batch window
-(R416). **Before quoting any jbox2d or Minecraft timing, read the `[IKVM lazybody] stuck #N` lines**: a hot method named
+40,60`. It pins to `WJ_PCPUS` (`J2D_CPUS=8-11` for the N100 proxy) and reads batches 41-60 of 60, because tier-2
+compiles still land in a 12-batch window (R416). **Before quoting any jbox2d or Minecraft timing, read the `[IKVM lazybody] stuck #N` lines**: a hot method named
 there runs IKVM's generation-1 dispatch, and the number measures that, not the tier (R523).
 
 ### mctick (26.2's server tick as a fixed-work bench)
 
 The 262n save's server, its player joined, ticks back to back (`wjharness/bench/README.md`; `wj j2d/run <arm> <dir> --bench
-mctick --no-perf --no-attr`, default schedule 2000,100,20, window batches 11-20). n=3 a row, both orders, 2026-11-19,
-findings note "mctick":
+mctick --no-perf --no-attr --schedule 40000,100,50 --window-batches 10,50`). n=2 a row, both orders, Chromium 158,
+2026-12-12 (`runs/2026-12-12-xrt`, findings note "cross-runtime round (xrt)"), ms/tick, mean (range):
 
-| | ms/tick | vs HotSpot | M instructions / cycles a tick | IPC |
+| | P-cores | vs HotSpot | E-cores | vs HotSpot |
 |---|---|---|---|---|
-| HotSpot 25 | 1.98 | 1.00x | 14.3 / 10.0 | 1.43 |
-| IKVM classic on CoreCLR 10 | 4.33 | 2.18x | 27.0 / 21.2 | 1.28 |
-| IKVM relink (our IKVM configuration) on CoreCLR 10 | 5.71 | 2.88x | 40.5 / 28.3 | 1.43 |
-| TeaVM FULL (linear-memory wasm) | 5.77 | 2.91x | 57.8 / 28.3 | 2.04 |
-| TeaVM SIMPLE | 10.03 | 5.06x | 102.6 / 48.7 | 2.10 |
-| ours, no co-location (B4 never framed: the runs above) | 13.72 | 6.92x | 74.8 / 66.9 | 1.12 |
-| **ours, co-located, 2026-11-20 defaults** (6000-tick warm-up, n=3) | **12.04** | **6.08x** | 66.0 / 56.8 | 1.16 |
+| HotSpot 25 | 1.675 (1.671-1.680) | 1.00x | 3.105 (3.00-3.21) | 1.00x |
+| IKVM classic on native CoreCLR 11 | 3.97 (3.96-3.99) | 2.37x | 7.72 (7.70-7.75) | 2.49x |
+| TeaVM FULL (linear-memory wasm) | 5.15 (5.13-5.17) | 3.07x | 9.95 (9.87-10.03) | 3.20x |
+| **ours** | **5.94 (5.94-5.95)** | **3.55x** | **10.80 (10.62-10.97)** | **3.48x** |
+| IKVM classic on native mono (this fork's x64 JIT) | 10.07 (9.43-11.28), n=3 | 6.01x | 20.81 (20.69-20.93) | 6.70x |
+
+* **Warm 40,000 ticks, and check that window.json's `consol.before_window` is true.** Consolidation
+  (`MONO_WASM_JIT_CONSOL=3`) holds every B4 plan until the tier settles: +159 s on the P-cores and +200 s on the
+  E-cores on 2026-12-12. `j2d/run`'s default 6000-tick warm-up ends before that, so ours runs uncolocated: 7.97 ms/tick
+  against 5.94, same build. 40,000 ticks also opens past the ~2.8 s stall (below). At that length dropped items have
+  despawned, and the end state reads 234-247 entities on every arm (the README's ~250-265 is a short warm-up's).
+* **Lazy linking's residue is -7.6% on the P-cores** (2026-12-13, instrument: `IKVM_LAZY_CLASS_LOADING=0` +
+  `MONO_WASM_JIT_B4_QUIET_SMALL=0`). Lazy off read 5.50 (n=1) against 5.96 (n=3, one a same-session control). M95
+  g16 read ~0 on the E-cores on 2026-12-01; the E side was not re-taken.
+* **IKVM on native CoreCLR runs 26.2 only with IKVM.Runtime rewritten** for a re-entrant `Finish` after `CreateType()`
+  (`Recursive finish attempt for net.minecraft.util.TimeSource`, CoreCLR 10 and 11; `state/arms/ikvm-clr11/README.md`).
+  It also needs R517's libcoreclr patch.
+* Older rows (2026-11-19, n=3, HotSpot 1.98 there): IKVM relink (our IKVM configuration) on CoreCLR 10 5.71 (2.88x),
+  TeaVM SIMPLE 10.03 (5.06x). M instructions / cycles a tick then: HotSpot 14.3 / 10.0, IKVM classic on CoreCLR 10
+  27.0 / 21.2, relink 40.5 / 28.3, TeaVM FULL 57.8 / 28.3, SIMPLE 102.6 / 48.7.
 
 **Ours against TeaVM FULL in one batch, 2026-11-22** (`runs/2026-11-22-v3` 90-95, order tv ng ng tv tv ng, n=3 a side,
 schedule 40000,100,50, window batches 11-50, set A, P-cores; findings note "Final figure"). Ours is wjbuild-parity-u2
@@ -530,11 +562,17 @@ not the shipped defaults. TeaVM read 5.36 here against 5.77 on 2026-11-19, so co
   metadata layout) and iTLB walks (70.6 vs 15.7 k: code volume; our hot functions are 4-7x TeaVM's wasm bytes).
 * Every arm does the same work only through `BenchServer.shouldRun` (every queued task due) and the TeaVM drain loop;
   without them HotSpot and ours loaded a fifth of the save's entities. Gate on the end state, not the checksum.
-* **Before 2026-11-20 ours framed no B4 groups in mctick** (`[wasm-jit b4] ... framed=0/256 plans=0`): `MONO_WASM_JIT_B4_QUIET`
-  holds framing while the tier grows, and every window of a run that short reads GROWING, while the game's Q60 window
-  comes after B4 has framed. The 13.72 row and every earlier mctick number for ours are WITHOUT co-location. `j2d/run`
-  now passes `B4_QUIET=0` to ours and warms 6000 ticks: 167 groups framed; co-location is -8.0% cycles there, L1 load
-  misses -17.6%, calls -10.2% (n=3, disjoint). The TeaVM comparison's other rows were not re-taken.
+* **Before 2026-11-20 ours framed no B4 groups in mctick** (`[wasm-jit b4] ... framed=0/256 plans=0`):
+  `MONO_WASM_JIT_B4_QUIET` held framing while the tier grew. Every earlier mctick number for ours is without
+  co-location, and so is any run whose window opens before consolidation settles (above). `j2d/run` passes
+  `B4_QUIET=0` to ours; on 2026-11-20 co-location was -8.0% cycles, L1 load misses -17.6% and calls -10.2% (n=3,
+  disjoint).
+* **TeaVM FULL fails about one Minecraft run in four** (2026-12-12: 4 of 15, all TeaVM-side):
+  * twice "Exception generating new chunk" at mcgen's column x=2599, which the passing runs generate fine;
+  * once `memory access out of bounds` in its `GC_markObjectData`;
+  * once a silent stall at mctick tick 22,500.
+
+  M94 saw one silent hang. Retry a failed TeaVM run before reading anything into it.
 * **Ours' calls are bimodal across runs** (0.545 or ~0.50 M a tick on mctick): tier 2's guarded inlining of the
   block-state chain (`getBlockState` -> `SimpleBitStorage.get` / `valueFor`) lands one of two ways depending on the profile
   when it compiles. ~2-3% of instructions, more than most single levers: stratify an A/B by it, or run n >= 6.
@@ -551,13 +589,27 @@ What it does:
 - The gate is the biome checksum. The surface digest differs between runs on the JVM arms: feature order follows IO
   timing.
 
-Where it stands on the N100 proxy (nyatop fenced, 200,16,45 window 5-45, cycles a chunk, bench thread, build35):
-- HotSpot 25: 159 M.
-- IKVM classic on CoreCLR: 226 M (1.42x).
-- Ours with lazy linking off (instrument): 374 M.
-- Ours: 434 M (**2.73x HotSpot**, 2.4x its instructions).
-- TeaVM FULL: 417 M. **Ours is ~1.02x TeaVM**, so worldgen's target is HotSpot (user, 2026-11-30).
-- Mac P-cores: HotSpot 24.9, ours 61-66, TeaVM 68 ms/chunk.
+Where it stands: `--schedule 200,16,45 --window-batches 5,45`, n=2 a row, both orders, Chromium 158, 2026-12-12
+(`runs/2026-12-12-xrt`, findings note "cross-runtime round (xrt)"). One biome checksum across arms. P = `taskset 0-7`,
+E = `taskset 8-11`, not fenced. ms/chunk, mean (range):
+
+| | P-cores | vs HotSpot | E-cores | vs HotSpot |
+|---|---|---|---|---|
+| HotSpot 25 | 26.3 (24.6-28.1) | 1.00x | 43.9 (40.4-47.4) | 1.00x |
+| IKVM classic on native CoreCLR 11 | 32.3 (32.2-32.3) | 1.23x | 57.2 (57.1-57.3) | 1.30x |
+| **ours** | **56.7 (56.4-57.0)** | **2.15x** | **96.6 (96.0-97.2)** | **2.20x** |
+| TeaVM FULL | 69.5 (69.4-69.5) | 2.64x | 119.2 (n=1: the other run failed twice) | 2.72x |
+| IKVM classic on native mono (this fork's x64 JIT) | 98.9 (97.4-100.4) | 3.75x | 159.7 (158.1-161.3) | 3.64x |
+
+- **Ours is 0.82x TeaVM** on both core sets, so worldgen's target is HotSpot (user, 2026-11-30).
+- Ours' warm-up must outlast consolidation's settle (+159-171 s P, +242 s E here): read window.json's `consol`.
+- Batch 17 reads 1.6x the window median in every run of ours and in no other arm's, a deterministic ~1.5% of ours'
+  window.
+- **Lazy linking's residue is -6.7%** (P, 2026-12-13, instrument: `IKVM_LAZY_CLASS_LOADING=0` +
+  `MONO_WASM_JIT_B4_QUIET_SMALL=0`). Lazy off read 52.9 (52.2-53.5, n=2) against 56.7 (n=3, one a same-session
+  control). M95 g25 read -7.5% at build40; e49 found it is mostly type checks.
+- On 2026-11-30 (build35, fenced E, cycles a chunk) ours was 2.73x HotSpot and ~1.02x TeaVM. IKVM classic on CoreCLR
+  read 1.42x there.
 
 What we learned:
 - **A call-arity bail kept hot worldgen code interpreted**: CaveWorldCarver.createTunnel (19 params), NoiseRouter.mapAll's
