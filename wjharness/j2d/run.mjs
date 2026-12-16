@@ -1,6 +1,6 @@
 // jbox2d three-way capture: ONE run of one arm under perf, windowed on the bench's own batch lines.
 //
-//   wj j2d/run <ours|teavm|hotspot> <outdir> [--events A|A4|B|C|D|L|E|ET|EB|EF|EM|ED|EW|ES|EL|EI] [--timeout 240] [--no-attr]
+//   wj j2d/run <ours|teavm|hotspot> <outdir> [--events A|A4|B|C|CM|D|F|U|L|W|E|ET|EB|EF|EM|ED|EW|ES|EL|EI] [--timeout 240] [--no-attr]
 //   wj j2d/run <ours|tvfull|hs<N>> <outdir> --bench mctick ...   the Minecraft 26.2 server tick (wjharness/bench/mctick):
 //           the same arms, windows and event sets over mctick's batches of ticks instead of jbox2d's steps. ours runs
 //           ?bench&jar=mctick.jar on a copy of the 262n seed (its OPFS holds 26.2 and the save), HotSpot runs
@@ -99,7 +99,7 @@ const CLR11_ENVS = { clr11: "ikvm-clr11/env-classic.sh", mono11: "ikvm-mono11/en
 const CLR_STATIC = !MC && /^(clr11|mono11)s$/.test(arm || "");
 const CLR = MC ? (CLR_ENVS[arm] || CLR11_ENVS[arm]) : CLR_STATIC ? CLR11_ENVS[arm.slice(0, -1)] : CLR11_ENVS[arm];
 if (!(["ours", ...Object.keys(TEAVM_DIRS)].includes(arm) || /^hs\d+$/.test(arm || "") || CJ || CLR) || !outdir) {
-  console.error("usage: run.mjs <ours|tvfull|tvsimple|tvfull60|tvsimple60|teavm|hs<N>|cj<V>|cjgc<V>|clr|clrrelink|clrclassic (mctick)|clr11|mono11|clr11lazy|mono11lazy|clr11s|mono11s (jbox2d)> <outdir> [--events A|A4|B|C|D|L|E|ET|EB|EF|EM|ED|EW|ES|EL|EI] [--timeout S] [--no-attr] [--no-perf] [--no-jitdump]"
+  console.error("usage: run.mjs <ours|tvfull|tvsimple|tvfull60|tvsimple60|teavm|hs<N>|cj<V>|cjgc<V>|clr|clrrelink|clrclassic (mctick)|clr11|mono11|clr11lazy|mono11lazy|clr11s|mono11s (jbox2d)> <outdir> [--events A|A4|B|C|CM|D|F|U|L|W|E|ET|EB|EF|EM|ED|EW|ES|EL|EI] [--timeout S] [--no-attr] [--no-perf] [--no-jitdump] [--heapmap]"
     + " [--stop-after N] [--knob K=V (ours)] [--dumps (ours: dumpWasmJit at batch 1 and 12)] [--perf-extra 'ARGS'] [--js-flags-extra 'F1,F2' (browser arms: appended to V8's --js-flags)] [--tv-dir DIR (a TeaVM arm's served directory, e.g. a split-teavm.py output)] [--codemaps S (linux: renderer code mappings + VmData every S s)]");
   process.exit(1);
 }
@@ -125,6 +125,17 @@ const STOP_AFTER = Number(opt("stop-after", WB));
 const DUMPS = args.includes("--dumps");             // ours: dumpWasmJit() at batch 1 and batch 12, so the LAST dump is the window
 const PERF_EXTRA = (opt("perf-extra", "") || "").split(/\s+/).filter(Boolean);   // e.g. "-g" for fp call chains
 const dumpQueue = [];  // end the run at this batch (teavm-baseline is a 600-batch build)
+/* --heapmap (ours): memaudit/heapmap.js evaluated in the page at the window's first batch, written to <outdir>/heapmap.json,
+ * which j2d/addrregion.py (fe/emiss.py) reads to split wasm:heap into the nursery, major blocks by object size, the LOS and
+ * malloc. Addresses from the served build's DWARF (memaudit/heapaddrs.py). Added 2026-12-15 (findings, the THP addendums). */
+const HEAPMAP = args.includes("--heapmap");
+const heapQueue = [];
+let heapExpr = null;
+if (HEAPMAP) {
+  if (arm !== "ours") { console.error("--heapmap reads sgen's own structures: arm ours only"); process.exit(2); }
+  const A = execSync(`python3 ${JSON.stringify(join(HERE, "..", "memaudit", "heapaddrs.py"))}`, { encoding: "utf8" }).trim();
+  heapExpr = `(${readFileSync(join(HERE, "..", "memaudit", "heapmap.js"), "utf8").trim()})(${A})`;
+}
 /* --xctrace (darwin, browser arms): the macOS stand-in for the perf event sets. At the first batch line, Instruments'
  * "CPU Counters" template attaches to the busiest renderer (mctick: at the first batch line; jbox2d, whose batches are
  * ~0.1 s against xctrace's seconds of start-up: at navigation); it stops after batch WB, and fe/xctrace.py reads every
@@ -194,10 +205,51 @@ const EVENTS = {
     `${C}/br_misp_retired.all_branches,period=200003/u`,
     `${C}/memory_activity.stalls_l1d_miss,period=4000037/u`,
   ],
+  // W: where the P-cores' dTLB walks come from (fe/emiss.py --event stlb_miss), PEBS with data addresses (`-d`) and the
+  // renderer's maps at the window's edges, as EW on the E-cores. Added 2026-12-15 for mctick without huge pages (findings,
+  // the THP addendum: 2.8 M walk cycles a tick at 0% coverage). The period keeps the PEBS rate near 2 k samples / s at
+  // ~100 k STLB-miss loads a tick.
+  W: [
+    `${C}/instructions,period=20000003/u`,
+    `${C}/cycles,period=8000009/u`,
+    `${C}/mem_inst_retired.stlb_miss_loads,period=10007/upp`,
+    `${C}/dtlb_load_misses.walk_active,period=2000003/u`,
+    `${C}/mem_load_retired.l1_miss,period=100003/upp`,
+  ],
   // L: call edges (mctick split layouts, 2026-11-19): cycles at a coarse period with the branch stack filtered to calls
   // (-j any_call,u below), read by bench/mctick/lbredges.py into the edge profile split-teavm.py co-locates by.
   L: [
     `${C}/cycles,period=2000003/u`,
+  ],
+  // F: where the front end misses (2026-12-13, findings note "a cheaper cross-module call"): retired instructions whose
+  // fetch missed the L1i, PEBS, each at its own IP. With the jitdump, an IP in no record but inside wasm code is a
+  // jump-table or far-jump-table slot: every module-local `call <funcidx>` goes through one (RelocInfo::WASM_CALL,
+  // v8 src/wasm/wasm-code-manager.cc). Only one frontend_retired.* variant per run: they share MSR_PEBS_FRONTEND, and a
+  // second one multiplexes. iTLB walks and icache stall cycles ride along as counts.
+  F: [
+    `${C}/instructions,period=20000003/u`,
+    `${C}/cycles,period=8000009/u`,
+    `${C}/frontend_retired.l1i_miss,period=100003/upp`,
+    `${C}/itlb_misses.walk_completed,period=20011/u`,
+    `${C}/icache_data.stalls,period=4000037/u`,
+  ],
+  // U: front-end resteers for branches the predictor did not know (2026-12-13, findings note "direct calls and the jump
+  // table"): V8's jump-table slots are `jmp rel32` packed 8 bytes apart, and in a generated-code test two hot slots in
+  // one line already cost 14 cycles a call in such resteers (jt.c in that run). PEBS frontend_retired.unknown_branch
+  // at its IP, plus the resteers and their cycles as counts. The same MSR_PEBS_FRONTEND rule as F.
+  U: [
+    `${C}/instructions,period=20000003/u`,
+    `${C}/cycles,period=8000009/u`,
+    `${C}/frontend_retired.unknown_branch,period=100003/upp`,
+    `${C}/baclears.any,period=200003/u`,
+    `${C}/int_misc.unknown_branch_cycles,period=2000003/u`,
+  ],
+  // CM: set C for mctick (~0.5 M calls a tick at ~5.8 ms is ~86 M calls/s: C's 20011 would sample 4.3 a ms, over the
+  // throttle, and more with V8's inlining off).
+  CM: [
+    `${C}/instructions,period=20000003/upp`,
+    `${C}/cycles,period=8000009/upp`,
+    `${C}/br_inst_retired.near_call,period=100003/upp`,
   ],
   // C: call sites, PEBS (R432). The eventing IP of a retired near call is the CALL itself, so samples land on the
   // caller's call instruction: wledger.py's calls_per_step column, per caller and call form. ~30 k calls/step at
@@ -370,7 +422,8 @@ function onLine(text) {
     // stop at STOP_AFTER when the build runs more batches than that (teavm-baseline: 600; no checksum then)
     if (Number(m[1]) === STOP_AFTER && STOP_AFTER < Number(m[2])) { done = true; stoppedEarly = true; }
     if (DUMPS && (Number(m[1]) === WA || Number(m[1]) === WB)) dumpQueue.push(Number(m[1]));
-    if ((SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EW") && (Number(m[1]) === WA || Number(m[1]) === WB)) snapMaps(Number(m[1]) === WA ? "benchStart" : "benchEnd");
+    if (HEAPMAP && Number(m[1]) === WA) heapQueue.push(Number(m[1]));
+    if ((SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EW" || SET === "W") && (Number(m[1]) === WA || Number(m[1]) === WB)) snapMaps(Number(m[1]) === WA ? "benchStart" : "benchEnd");
     if (PERF && process.platform === "linux" && (Number(m[1]) === WA || Number(m[1]) === WB)) snapThp(Number(m[1]) === WA ? "benchStart" : "benchEnd");
   }
   m = text.match(/\[bench\] mean ([\d.]+) ms\/(step|tick|chunk)/); if (m) mean = Number(m[1]);
@@ -539,13 +592,13 @@ if (HS && MC) {
     "--disable-sync", "--disable-background-networking", "--disable-client-side-phishing-detection",
     "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
     "--ignore-gpu-blocklist", "--use-gl=angle", `--use-angle=${angleBackend()}`,
-    `--js-flags=--stack-trace-limit=64,--no-logfile-per-isolate,--logfile=+${XCPROF || XC_JIT ? ",--perf-basic-prof" : ""}${XCPROF_JIT || XC_JIT ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}${opt("js-flags-extra") ? "," + opt("js-flags-extra") : ""}${PERF && JITDUMP && (SET === "A" || SET === "C" || SET === "D" || SET === "L" || SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EB") ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}`,  // jitdump only where a by-function reader needs it (A, C's call-site census, D's stalls by function, EB's mispredicts by function: fe/cycfn --event); the logfile pair stops --perf-prof's implied --log writing isolate-*.log into the cwd (lib/mcdrive.mjs launchGame)
+    `--js-flags=--stack-trace-limit=64,--no-logfile-per-isolate,--logfile=+${XCPROF || XC_JIT ? ",--perf-basic-prof" : ""}${XCPROF_JIT || XC_JIT ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}${opt("js-flags-extra") ? "," + opt("js-flags-extra") : ""}${PERF && JITDUMP && (SET === "A" || SET === "C" || SET === "CM" || SET === "D" || SET === "F" || SET === "U" || SET === "L" || SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EB" || SET === "EW" || SET === "W") ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}`,  // jitdump only where a by-function reader needs it (A, C's call-site census, D's stalls by function, EB's mispredicts by function: fe/cycfn --event; EW and W, whose STLB-miss forms fe/emiss decodes from it, were missing until 2026-12-15); the logfile pair stops --perf-prof's implied --log writing isolate-*.log into the cwd (lib/mcdrive.mjs launchGame)
     "about:blank"];
   delete env.WAYLAND_DISPLAY; delete env.XDG_SESSION_TYPE;
   env.__J2D_PROFILE = prof;
 }
 
-const perfArgs = PERF ? ["record", "-q", "-k", "1", ...(SET === "L" ? ["-j", "any_call,u"] : []), ...(SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EW" ? ["-d"] : []), ...PERF_EXTRA, "-e", EVENTS.join(","), "-o", join(outdir, "perf.data"), "--", ...cmd] : cmd;
+const perfArgs = PERF ? ["record", "-q", "-k", "1", ...(SET === "L" ? ["-j", "any_call,u"] : []), ...(SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EW" || SET === "W" ? ["-d"] : []), ...PERF_EXTRA, "-e", EVENTS.join(","), "-o", join(outdir, "perf.data"), "--", ...cmd] : cmd;
 const exe = PERF ? "perf" : perfArgs.shift();
 writeFileSync(join(outdir, "cmd.txt"), [exe, ...perfArgs].join(" ") + "\n");
 // detached: perf and the workload get their own process group, so the teardown signals exactly them. cwd outdir: the
@@ -628,6 +681,15 @@ if (HS || CLR) {
        * trap leaves the page alive and silent until TIMEOUT) */
       if (faultWall && Date.now() - Math.max(lastProgress, faultWall) > FAULT_GRACE_MS) { failed = `fault ${faults[0].cls}: ${faults[0].key} (no bench progress for ${Math.round((Date.now() - lastProgress) / 1000)} s after it)`; break; }
       if (lastProgress && Date.now() - lastProgress > 120000) { failed = `stall: no bench progress for ${Math.round((Date.now() - lastProgress) / 1000)} s`; break; }
+      while (heapQueue.length && heapExpr) {
+        const b = heapQueue.shift();
+        const r = await conn.send("Runtime.evaluate", { expression: heapExpr, returnByValue: true, awaitPromise: true }, sid);
+        const v = r.result?.value;
+        if (typeof v === "string" && v.startsWith("{\"heapmap\"")) {
+          writeFileSync(join(outdir, "heapmap.json"), v);
+          onLine(`[j2d] heapmap at batch ${b}: ${JSON.stringify(JSON.parse(v).stats)}`);
+        } else onLine(`[j2d] heapmap at batch ${b} failed: ${typeof v === "string" ? v.slice(0, 200) : JSON.stringify(r.__error ?? r.exceptionDetails ?? r.result)}`);
+      }
       while (dumpQueue.length) {   // dump from here, not the console callback: the RPC needs the loop
         const b = dumpQueue.shift();
         const r = await conn.send("Runtime.evaluate", { expression: "globalThis.dumpWasmJit ? (globalThis.dumpWasmJit(), 1) : 0", returnByValue: true }, sid);
