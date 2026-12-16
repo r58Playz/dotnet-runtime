@@ -55,18 +55,34 @@ The backend is ~28% comments and that is fine. A comment that misleads is not.
 
 ## Verified V8 facts
 
-Checked against `~/Documents/chromium/src/v8` (15.4.77, re-checked in part on 15.5.35; the installed browser is a third
-version). Line numbers drift: if something surprising turns up, re-check the tree rather than this list.
+Checked against `~/Documents/chromium/src/v8` (15.4.77, re-checked in part on 15.5.35; the call path, code layout and
+feature flags re-checked on 15.9.128.52 = Chromium 159 and 16.1.152 on 2026-12-13, findings note "a cheaper cross-module
+call"). Line numbers drift: if something surprising turns up, re-check the tree rather than this list.
 
 * **V8 never inlines across modules.** Inlining candidates come from a module's own call sites, and an imported function
   scores 0 (`wasm/inlining-tree.h`), so with one method per module **mono's inliner is the only cross-method inliner in
   the pipeline**. V8 does speculatively inline `call_indirect` targets in the SAME instance (`CallIndirectIC`,
-  `builtins/wasm.tq`): co-locating a hot target makes its IC call inlinable too. Caps: `wasm_inlining_max_size` 500 wire
-  bytes, budget 5000 nodes (`flags/flag-definitions.h`).
-* **The three call forms** (read off emitted x86): `call <funcidx>` (module-local) is one `call rel32` and the only
-  inlinable form; `call <import>` is ~6 instructions ending in an indirect `call *` (`BuildImportedFunctionTargetAndImplicitArg`,
+  `builtins/wasm.tq`, which records a cross-instance target as `WasmCrossInstanceCallSymbol` and never inlines it):
+  co-locating a hot target makes its IC call inlinable too. Caps: `wasm_inlining_max_size` 500 wire bytes, budget 5000
+  nodes (`flags/flag-definitions.h`). The static alternative, compilation hints (`metadata.code.call_targets`, compilation
+  priority), is an experimental feature through 16.1 (`flags/feature-flags.h`), so no shipped Chrome reads it.
+* **The three call forms** (read off emitted x86): `call <funcidx>` (module-local) is a `call rel32` to the callee's
+  jump-table slot, a `jmp rel32` to its code (`RelocInfo::WASM_CALL`, `wasm/wasm-code-manager.cc`), and the one form V8
+  inlines without speculation; `call <import>` is ~6 instructions ending in an indirect `call *` (`BuildImportedFunctionTargetAndImplicitArg`,
   `wasm/turboshaft-graph-interface.cc`), so converting calls to imports buys almost nothing; `call_indirect` is ~15
-  (bounds, canonical-type check, index arithmetic, `call *`), and V8 does not fold a constant index into a direct call.
+  (bounds, canonical-type check, index arithmetic, `call *`) and goes straight to the code, and V8 does not fold a
+  constant index into a direct call. Measured hot (2026-12-13 microbenchmark, P-cores, Chromium 159 and 161 alike, n=2 a
+  cell): `call <funcidx>` ~2.7 cycles with V8's inlining off, `call_indirect` 5-6 whether or not it crosses an
+  instance, an import ~1 less, a typed `(ref $sig)` table ~0.5-1 less. **Crossing a module costs no more than an
+  indirect call; what it loses is inlining and the direct form.** No flag makes a direct call skip its slot. On mctick
+  ~144 k direct calls a tick stay real calls through a slot, and the detour is worth at most ~0.7-1.6% (slots take 3.6%
+  of the tick's unknown-branch resteers and 2.7% of its L1i misses). V8's inliner removes ~75 k of ~304 k calls a tick, and turning it off moved cycles
+  +0.2% (n=2 a side, 2026-12-13, findings note "direct calls and the jump table").
+* **Each module's code space opens with ~2.7 KB of jump tables**: 8 B a function, then 16 B a far-jump slot for each
+  of ~160 builtins and each function (`AddCodeSpaceLocked`, `wasm/wasm-code-manager.cc`; `wasm/jump-table-assembler.h`).
+  A module's TurboFan code lands after its Liftoff code. Callees spread over many modules cost the front end far more
+  than the call does, and the E-cores much more than the P-cores (256 callees round-robin: 5 cycles a call in one
+  module, 10 across modules on P, 76 on E).
 * **`local.get` / `local.set` / `local.tee` emit nothing** (`LocalGet` is an SSA rename). Local count and copy chains are
   wire size only; what costs is how many values are live across a call.
 * **An imported MUTABLE global costs 4 extra loads per access** (`compiler/turboshaft/wasm-lowering-reducer.h`). An
@@ -74,7 +90,9 @@ version). Line numbers drift: if something surprising turns up, re-check the tre
   untagged buffer (`wasm/module-instantiate.cc` ProcessImportedGlobal, `wasm/module-decoder-impl.h`
   CalculateGlobalOffsets), and a repeat read is removed only where an earlier one dominates it
   (`compiler/turboshaft/late-load-elimination-reducer.h`), so a loop poll with no dominating read re-derives `s.g` every
-  iteration. `s.p` (`__stack_pointer`) is the only mutable import, and every framed method reads and writes it.
+  iteration. `s.p` (`__stack_pointer`) is the only mutable import. Since 2026-11-12 (`MONO_WASM_JIT_SP_ARG=2`, mini-wasm.c)
+  a JIT `f` takes its caller's frame base as a trailing parameter and writes `s.p` only before a call that leaves JIT code
+  and in a landing pad, never in a prologue or at an exit.
 * **V8 eliminates no linear-memory load and has no wasm LICM** (every load is `.NotLoadEliminable()`; the passes are in
   `compiler/turboshaft/wasm-optimize-phase.cc`). Load CSE and LICM happen in mono's middle end or nowhere (R378).
 * **Every `WebAssembly.Module` is its own code space** (~8 KB of VmData at least), **and every worker re-validates it**:
@@ -516,8 +534,38 @@ mctick --no-perf --no-attr --schedule 40000,100,50 --window-batches 10,50`). n=2
   against 5.94, same build. 40,000 ticks also opens past the ~2.8 s stall (below). At that length dropped items have
   despawned, and the end state reads 234-247 entities on every arm (the README's ~250-265 is a short warm-up's).
 * **Lazy linking's residue is -7.6% on the P-cores** (2026-12-13, instrument: `IKVM_LAZY_CLASS_LOADING=0` +
-  `MONO_WASM_JIT_B4_QUIET_SMALL=0`). Lazy off read 5.50 (n=1) against 5.96 (n=3, one a same-session control). M95
-  g16 read ~0 on the E-cores on 2026-12-01; the E side was not re-taken.
+  `MONO_WASM_JIT_B4_QUIET_SMALL=0`). Lazy off read 5.50 (n=1) against 5.96 (n=3, one a same-session control). On
+  the E-cores it is -4.2% in cycles (n=1 against n=2, `runs/2026-12-13-2xhs`), not M95 g16's ~0.
+* **2x HotSpot is out of reach of every sized lever** (2026-12-13, `runs/2026-12-13-2xhs`, findings note "sized levers
+  for mctick at 2x HotSpot"). It needs -44% of cycles on P and -43% on E, i.e. 0.65x TeaVM FULL and better than
+  HotSpot's own C1.
+  * The sized levers, if they added:
+    * CHA guards dropped: -5.1% P, -8.0% E. That is `CHA_TRUST=1`'s unsound bound; the U/G split is bounded at ~-1%.
+    * The lazy residue: -7.2% P, -4.2% E.
+    * Inlining the small callees HotSpot inlines: -3 to -5%.
+    * getBlockState's EH record: ~-2%.
+    * dTLB walks: up to -6% here.
+  * Together that is ~-20%, to ~2.7-2.9x.
+  * The rest would have to come from deopt-backed speculation (HotSpot without traps is 1.22x), ~40 cycles of call
+    machinery a call against HotSpot's 6.6, and an L1D-miss stall 4.5x HotSpot's.
+  * HotSpot at our call count is only 1.12x its best: what separates us is the cost of each call and instruction, not
+    how many there are.
+  * **HotSpot without uncommon traps** (2.09 ms/tick, n=1, 2026-12-13, findings note "ours against HotSpot without
+    deoptimization") makes 191 k calls a tick against our 219 k and its own 96 k with traps. Against it we are 2.8x in
+    time, 2.04x in instructions and 1.47x in cycles an instruction. The extra instructions are loads (+5.2 M a tick),
+    branches (+4.2), stores (+2.8: frame, pins, EH records), guards (+2.7: explicit null and bounds checks, polls) and
+    spills (+1.9). Its traps-off figure includes 0.84 M cycles of `Unsafe.allocateInstance` falling back to JNI (an
+    intrinsic that needs a trap), and it keeps CHA (not a product flag).
+* **Huge pages confound ours' timings on this box, and users do not have them**:
+  * This box runs THP=always. Our wasm heap gets 20-65% coverage depending on free order-9 blocks at start (`thp.json`),
+    and two identical P runs read 28.30 and 30.66 M cycles. Read `thp.json` with any P-core A/B.
+  * Shipped V8 never madvises wasm memory: `v8_enable_hugepage` defaults to false (`v8/BUILD.gn`,
+    `src/base/platform/platform-posix.cc`). So ChromeOS, Windows, macOS and THP=madvise Linux run at 0% coverage.
+  * Measured there (`runs/2026-12-15-thp/thpoff.py`, `prctl(PR_SET_THP_DISABLE)` on the harness, inherited by the
+    browser; 2026-12-15, mctick P, set D, n=2 a side, both orders, disjoint): ours +4.5% ms/tick at the same
+    instructions, dTLB walks 1.2-1.4 -> 2.8 M cycles a tick. TeaVM FULL +6.4% (n=1).
+  * **A timing from this box flatters a user by ~4-5%.** `MONO_WASM_META_ARENA` is null with THP off too (findings
+    2026-12-15).
 * **IKVM on native CoreCLR runs 26.2 only with IKVM.Runtime rewritten** for a re-entrant `Finish` after `CreateType()`
   (`Recursive finish attempt for net.minecraft.util.TimeSource`, CoreCLR 10 and 11; `state/arms/ikvm-clr11/README.md`).
   It also needs R517's libcoreclr patch.
@@ -573,9 +621,12 @@ not the shipped defaults. TeaVM read 5.36 here against 5.77 on 2026-11-19, so co
   * once a silent stall at mctick tick 22,500.
 
   M94 saw one silent hang. Retry a failed TeaVM run before reading anything into it.
-* **Ours' calls are bimodal across runs** (0.545 or ~0.50 M a tick on mctick): tier 2's guarded inlining of the
-  block-state chain (`getBlockState` -> `SimpleBitStorage.get` / `valueFor`) lands one of two ways depending on the profile
-  when it compiles. ~2-3% of instructions, more than most single levers: stratify an A/B by it, or run n >= 6.
+* **Ours' calls are bimodal across runs** (2026-11-19, a build at ~15.5 ms/tick: 0.545 or ~0.50 M a tick on mctick):
+  tier 2's guarded inlining of the block-state chain (`getBlockState` -> `SimpleBitStorage.get` / `valueFor`) lands one
+  of two ways depending on the profile when it compiles. ~2-3% of instructions, more than most single levers: stratify an
+  A/B by it, or run n >= 6. Today's build makes far fewer calls: 218, 219, 219, 225, 233, 237 and 239 k a tick in
+  seven default runs (2026-12-13, P-cores, Chromium 158 and 159, `br_inst_retired.near_call`, unthrottled); whether they
+  still split two ways is not established.
 * The TeaVM arm is the pin plus `bench/teavm-patches` 0001-0012 (two FULL miscompiles of 26.2 among them); at FULL the
   build prints `wj: methods declared without a program: N` -- 1 is OptionalLong.isPresent, unreferenced.
 
@@ -684,7 +735,7 @@ number.
 | Liftoff / V8 tiering | 98.4% of the tier's time is TurboFan; the residue is ~1.8%, and `compilationPriority` is experimental (R370) |
 | local renaming, coalescing, `local.tee`, copy chains (`MONO_WASM_JIT_COALESCE`) | local ops are free in V8; wire size only |
 | method imports (`MONO_WASM_JIT_DIRECT_IMPORT`) | 100% of arms converted and nothing moved: an import call is still an indirect branch (R157-R159) |
-| the frame pointer as a parameter (`MONO_WASM_JIT_THREAD_SP`) | +39% on jbox2d (R218). Adding a parameter costs at every call site: price a calling-convention change there |
+| the frame pointer as a parameter ALONE (`MONO_WASM_JIT_THREAD_SP`) | +39% on jbox2d (R218): it replaced only the prologue's read. It ships as `MONO_WASM_JIT_SP_ARG=2` (2026-11-12, -8.8% cycles on the 26.2 tick), which also drops `s.p`'s writes except before native calls. Price a calling-convention change at the call sites |
 | `MONO_WASM_JIT_INLINE_ILOFS=1` | 9.8% worse: it kept the il_state pointer live across every call (`s.i` re-derives it per store) |
 | raising `MONO_INLINELIMIT` | bodies +3.5-4.4%, calls per method +1% |
 | `MONO_WASM_JIT_STABLE_IC_IDS` | two sites calling the same base share a PIC slot |
