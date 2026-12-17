@@ -3598,6 +3598,15 @@ mono_wasm_jit_imethod_tier_want (gpointer p)
 	return (im && (im->wasm_jit_t2_want || im->wasm_jit_tier == 2)) ? 2 : 1;
 }
 
+/* MONO_WASM_JIT_SWAP_FRESH bit 2 (mini-wasm.c): the IL generation of a compile's InterpMethod; 0 = never swapped. */
+int mono_wasm_jit_imethod_body_epoch (gpointer p);
+int
+mono_wasm_jit_imethod_body_epoch (gpointer p)
+{
+	InterpMethod *im = p ? interp_imethod_current ((InterpMethod *) p, TRUE) : NULL;
+	return im ? (int) im->body_epoch : 0;
+}
+
 /* mini-wasm-publish.inc: 1 once the publication log is exhausted, which is permanent. */
 extern int mono_wasm_jit_rendezvous_exhausted (void);
 

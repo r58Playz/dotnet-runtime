@@ -11172,8 +11172,8 @@ vcall_nullchk_done:
 									{ extern int mono_wasm_jit_vsite_w0first;
 									  /* MONO_WASM_JIT_VSITE_W0FIRST (mini-wasm.c): way 0 never filled on this pthread -> the stub, whose
 									   * resolver publishes way 0 and the profile's observation; F9 only behind a filled way 0. The same
-									   * depth as the F9 miss's branch below: $cslow. */
-									  if (mono_wasm_jit_vsite_w0first) {
+									   * depth as the F9 miss's branch below: $cslow. cfg->wasm_w0first: MONO_WASM_JIT_SWAP_FRESH bit 2. */
+									  if (mono_wasm_jit_vsite_w0first || cfg->wasm_w0first) {
 										wj_count (WJC_VSITE_W0FIRST_SITES);
 										wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) vc_ic_idx);
 										wasm_op (&body, WASM_OP_I64_EQZ);

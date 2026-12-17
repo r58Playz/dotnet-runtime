@@ -468,8 +468,12 @@ body_invalidate (MonoMethod *target, MonoMethodHeader *new_header, gpointer deto
 #else
 	new_imethod->wasm_jit_profile = old_imethod->wasm_jit_profile;
 #endif
-	/* R316: a NEW body (different IL) starts at tier 1 again; its hotness history carries over. */
-	new_imethod->wasm_jit_t2_samples = old_imethod->wasm_jit_t2_samples;
+	/* R316: a NEW body (different IL) starts at tier 1 again; its hotness history carries over, unless
+	 * MONO_WASM_JIT_SWAP_FRESH bit 1 (mini-wasm.c) gives it a tier-1 life of its own. */
+	{
+		extern int mono_wasm_jit_swap_fresh;
+		new_imethod->wasm_jit_t2_samples = (mono_wasm_jit_swap_fresh & 1) ? 0 : old_imethod->wasm_jit_t2_samples;
+	}
 
 	/* Link the displaced body to its replacement for caches the swap cannot re-point (interp_imethod_current;
 	 * patch_imethod_refs below only reaches REGISTERED data items). Barrier first: a reader that sees the link

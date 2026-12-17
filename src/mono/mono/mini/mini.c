@@ -3624,6 +3624,14 @@ mini_method_compile (MonoMethod *method, guint32 opts, JitFlags flags, int parts
 					}
 				}
 			}
+			/* MONO_WASM_JIT_SWAP_FRESH bit 2 (mini-wasm.c): a swapped method's tier-1 body fills way 0 through the resolver */
+			{
+				extern int mono_wasm_jit_swap_fresh;
+				extern int mono_wasm_jit_imethod_body_epoch (gpointer im);
+				if ((mono_wasm_jit_swap_fresh & 2) && cfg->wasm_jit_tier < 2 && cfg->wasm_jit_caller_imethod &&
+				    mono_wasm_jit_imethod_body_epoch (cfg->wasm_jit_caller_imethod) > 0)
+					cfg->wasm_w0first = TRUE;
+			}
 			/* MONO_WASM_JIT_EH_INLINE (plan zany-beacon E1): may this compile inline methods with exception clauses?
 			 * Bits 1/2 name the clause kinds (method-to-ir.c wj_eh_inst_begin); tier 2 always, tier 1 with bit 8 (where
 			 * an inlinee that keeps a call is still abandoned, as every tier-1 inline is). Inlinee clauses live only in

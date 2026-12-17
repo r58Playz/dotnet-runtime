@@ -1553,6 +1553,7 @@ typedef struct {
 	double           wasm_s2_ctx;
 	gint32           wasm_s2_spent;          /* IL bytes admitted above the static limit at hot sites, this compile */
 	gboolean         wasm_t2_strict;         /* plan2x S0b: the strict tier-2 retry after a T2_MAX_BODY failure */
+	gboolean         wasm_w0first;           /* MONO_WASM_JIT_SWAP_FRESH bit 2: this tier-1 body's empty way 0 misses to the stub */
 	gboolean         wasm_gi_cha_site;       /* plan2x S3: the GI size gate is judging a CHA-guarded inline (S2 & 4 skips it) */
 	GHashTable      *wasm_site_gi;           /* W3 census (SITE_COUNT only): IL pointer -> guarded-inline verdict char */
 	const char      *wasm_inline_fail_msg;   /* R316f: the last INLINE_FAILURE message (a static literal) */

@@ -151,6 +151,17 @@ gint32 mono_wasm_jit_vslow_f9fills;
  * Stays 0: with MONO_WASM_JIT_S2=7 it is M4 mctick -3.4% (e92, disjoint) but on the N100 proxy mctick +4.0% / +1.7% / +0.7%
  * cycles and mcgen -3.7% (g45 / g46, n=2 each), and on the N100 the bypass mostly did not occur (g46 census). */
 int mono_wasm_jit_vsite_w0first = 0;
+/* MONO_WASM_JIT_SWAP_FRESH (plan WP3; findings 2026-12-16 "measurements for a plan", section 7): the generation an IKVM body
+ * swap makes, a bit mask.
+ *   1  the new InterpMethod does not inherit the old one's tier-2 sample count (tiering.c): its tier-1 body runs
+ *      MONO_WASM_JIT_T2_THRESHOLD samples of its own before tier 2 is requested, so its sites can gather receivers and S2
+ *      heat. Inherited (R316), tier 2 is requested about one sample after the swap and compiles its new sites with no
+ *      record (mcgen: ~240 k interface calls a chunk 'no record' against 62 k with lazy linking off).
+ *   2  a tier-1 body of a swapped method (body_epoch > 0) sends a still-empty way 0's miss to the stub, as
+ *      MONO_WASM_JIT_VSITE_W0FIRST does for every body: F9 answers the pairs other bodies published, so the new body's
+ *      first miss would never reach the resolver, the profile's observation point after JIT.
+ * The census lines to read: `WJC_T2_GI_NOREC`, `WJC_S2_UNKNOWN`, `WJC_VSITE_W0FIRST_SITES`. */
+int mono_wasm_jit_swap_fresh = 0;
 /* MONO_WASM_JIT_AOT_DENY (plan typed-spindle J3's within-binary arm): methods the runtime treats as having NO AOT body
  * although the image carries one -- mono_interp_jit_call_supported (transform.c) answers FALSE for them, and it is the
  * one predicate the interpreter's code_type, the emitter's inline-AOT and AOT-IC paths and the lazy pool all ask, so a
@@ -1922,6 +1933,7 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_reframe_ms, "MONO_WASM_JIT_REFRAME_MS", 0, 3600000)
 	WJ_T2_KNOB (mono_wasm_jit_vslow_f9fill, "MONO_WASM_JIT_VSLOW_F9FILL", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_vsite_w0first, "MONO_WASM_JIT_VSITE_W0FIRST", 0, 1)
+	WJ_T2_KNOB (mono_wasm_jit_swap_fresh, "MONO_WASM_JIT_SWAP_FRESH", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_b4_once, "MONO_WASM_JIT_B4_ONCE", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_consol, "MONO_WASM_JIT_CONSOL", 0, 100)
 	WJ_T2_KNOB (mono_wasm_jit_consol_windows, "MONO_WASM_JIT_CONSOL_WINDOWS", 1, 100)
