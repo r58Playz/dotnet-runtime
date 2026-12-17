@@ -38,7 +38,8 @@ while i < len(args):
         name, _, kv = args[i + 1].partition(':')
         if not re.fullmatch(r'[A-Za-z0-9_.]+', name):
             sys.exit(f'arm name {name!r}: letters, digits, _ and . only')
-        arms.append((name, [k for k in kv.split(',') if k]))
+        # a comma starts the next knob only before KEY=, so a value may hold commas (MONO_WASM_JIT_EH_DROP's list)
+        arms.append((name, [k for k in re.split(r',(?=[A-Za-z_][A-Za-z0-9_]*=)', kv) if k]))
         i += 2
     elif a == '--cells':
         cells = args[i + 1].split(','); i += 2
