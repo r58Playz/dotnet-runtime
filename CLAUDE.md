@@ -561,11 +561,12 @@ mctick --no-perf --no-attr --schedule 40000,100,50 --window-batches 10,50`). n=2
     and two identical P runs read 28.30 and 30.66 M cycles. Read `thp.json` with any P-core A/B.
   * Shipped V8 never madvises wasm memory: `v8_enable_hugepage` defaults to false (`v8/BUILD.gn`,
     `src/base/platform/platform-posix.cc`). So ChromeOS, Windows, macOS and THP=madvise Linux run at 0% coverage.
-  * Measured there (`runs/2026-12-15-thp/thpoff.py`, `prctl(PR_SET_THP_DISABLE)` on the harness, inherited by the
+  * Measured there (`wj j2d/thpoff <cmd>`, `prctl(PR_SET_THP_DISABLE)` on the harness, inherited by the
     browser; 2026-12-15, mctick P, set D, n=2 a side, both orders, disjoint): ours +4.5% ms/tick at the same
     instructions, dTLB walks 1.2-1.4 -> 2.8 M cycles a tick. TeaVM FULL +6.4% (n=1).
-  * **A timing from this box flatters a user by ~4-5%.** `MONO_WASM_META_ARENA` is null with THP off too (findings
-    2026-12-15).
+  * **A timing from this box flatters a user by ~4-5%.** A knob A/B on the Minecraft benches runs `wj j2d/cells`
+    (mctick P with huge pages off, mctick and mcgen on one E cluster, mcgen P; gates by `j2d/cellgate`).
+    `MONO_WASM_META_ARENA` is null with THP off too (findings 2026-12-15).
 * **IKVM on native CoreCLR runs 26.2 only with IKVM.Runtime rewritten** for a re-entrant `Finish` after `CreateType()`
   (`Recursive finish attempt for net.minecraft.util.TimeSource`, CoreCLR 10 and 11; `state/arms/ikvm-clr11/README.md`).
   It also needs R517's libcoreclr patch.
