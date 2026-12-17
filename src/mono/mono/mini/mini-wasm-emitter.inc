@@ -3530,7 +3530,7 @@ mono_wasm_emit_method (MonoCompile *cfg)
 				has_rrem = TRUE;
 			if (wj_ins_is_move (ins->opcode) || ins->opcode == OP_WASM_JIT_SELECT)
 				continue;   /* typed from their operands: the unification below */
-			rt = wasm_valtype_of_opcode (ins->opcode);
+			rt = wasm_valtype_of_ins (ins);
 			if (!rt && (ins->opcode == OP_CALL || ins->opcode == OP_FCALL || ins->opcode == OP_LCALL || ins->opcode == OP_RCALL
 					|| ins->opcode == OP_CALL_REG || ins->opcode == OP_FCALL_REG || ins->opcode == OP_LCALL_REG || ins->opcode == OP_RCALL_REG
 					|| ins->opcode == OP_CALL_MEMBASE || ins->opcode == OP_FCALL_MEMBASE || ins->opcode == OP_LCALL_MEMBASE || ins->opcode == OP_RCALL_MEMBASE)) {
@@ -8614,12 +8614,20 @@ wj_ug_again:
 			case OP_FCOPYSIGN: case OP_RCOPYSIGN:
 				FBIN (WASM_OP_F32_COPYSIGN, WASM_OP_F64_COPYSIGN); break;
 
-			/* Integer bit intrinsics (BitOperations.LeadingZeroCount / PopCount). The 64-bit forms are
-			 * LREG->LREG in mono and i64.clz/i64.popcnt yield i64, so no wrap is needed. */
+			/* Integer bit intrinsics (BitOperations.LeadingZeroCount / TrailingZeroCount / PopCount, simd-intrinsics.c
+			 * emit_wasm_bitoperations_intrinsics). The 64-bit forms are LREG->LREG in mono and i64.clz / ctz / popcnt
+			 * yield i64; an int-typed result (wasm_valtype_of_ins) is wrapped. ctz of 0 is the operand width, as
+			 * BitOperations defines it. */
+			#define WJ_UN64(WOP) do { if (!wasm_ld (&body, &lc, ins->sreg1)) { fail = "un sreg"; goto done; } wasm_op (&body, (WOP)); \
+				if (wasm_valtype_of_ins (ins) == WASM_I32) wasm_op (&body, WASM_OP_I32_WRAP_I64); \
+				if (!wasm_st (&body, &lc, ins->dreg)) { fail = "un dreg"; goto done; } } while (0)
 			case OP_LZCNT32:  UN (WASM_OP_I32_CLZ);    break;
-			case OP_LZCNT64:  UN (WASM_OP_I64_CLZ);    break;
+			case OP_LZCNT64:  WJ_UN64 (WASM_OP_I64_CLZ);    break;
+			case OP_CTTZ32:   UN (WASM_OP_I32_CTZ);    break;
+			case OP_CTTZ64:   WJ_UN64 (WASM_OP_I64_CTZ);    break;
 			case OP_POPCNT32: UN (WASM_OP_I32_POPCNT); break;
-			case OP_POPCNT64: UN (WASM_OP_I64_POPCNT); break;
+			case OP_POPCNT64: WJ_UN64 (WASM_OP_I64_POPCNT); break;
+			#undef WJ_UN64
 			/* bit-reinterpret (Unsafe.BitCast intrinsic, what IKVM's Float/Double intBitsToFloat etc. lower
 			 * to via intrinsics.c): no value change, just reinterpret the bits */
 			case OP_MOVE_I4_TO_F: UN (WASM_OP_F32_REINTERPRET_I32); break;  /* i32 bits -> f32 */

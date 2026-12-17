@@ -89,7 +89,7 @@ wasm_valtype_of_opcode (int opcode)
 	case OP_RCONV_TO_I:  case OP_FCONV_TO_I:
 	case OP_RCONV_TO_I1: case OP_FCONV_TO_I1: case OP_RCONV_TO_U1: case OP_FCONV_TO_U1:
 	case OP_RCONV_TO_I2: case OP_FCONV_TO_I2: case OP_RCONV_TO_U2: case OP_FCONV_TO_U2:
-	case OP_LZCNT32: case OP_POPCNT32:
+	case OP_LZCNT32: case OP_POPCNT32: case OP_CTTZ32:
 	/* R360: the lowered atomics (all 32-bit or narrower; a pointer-sized one is i32 on wasm32) */
 	case OP_ATOMIC_LOAD_I1: case OP_ATOMIC_LOAD_U1: case OP_ATOMIC_LOAD_I2: case OP_ATOMIC_LOAD_U2:
 	case OP_ATOMIC_LOAD_I4: case OP_ATOMIC_LOAD_U4:
@@ -116,7 +116,7 @@ wasm_valtype_of_opcode (int opcode)
 	case OP_LNOT: case OP_LNEG:
 	case OP_MOVE_F_TO_I8:  /* f64 bits -> i64 (reinterpret) */
 	case OP_RCONV_TO_I8: case OP_FCONV_TO_I8: case OP_RCONV_TO_U8: case OP_FCONV_TO_U8:  /* float -> i64 */
-	case OP_LZCNT64: case OP_POPCNT64:
+	case OP_LZCNT64: case OP_POPCNT64: case OP_CTTZ64:
 		return WASM_I64;
 	case OP_R8CONST: case OP_FMOVE:
 	case OP_FADD: case OP_FSUB: case OP_FMUL: case OP_FDIV: case OP_FNEG:
@@ -141,6 +141,24 @@ wasm_valtype_of_opcode (int opcode)
 	default:
 		return 0;
 	}
+}
+
+/* wasm_valtype_of_opcode for one instruction. BitOperations.LeadingZeroCount / TrailingZeroCount (ulong) return int,
+ * and simd-intrinsics.c's wasm path (emit_wasm_zero_count -> emit_simd_ins_for_sig) gives their OP_LZCNT64 / OP_CTTZ64
+ * an ireg dreg (ins->type STACK_I4) where mini-ops.h says LREG; LLVM truncates at the use, and the emitter wraps the
+ * i64 result (WJ_UN64). Typed i64, `long.LeadingZeroCount` failed validation (`i64.extend_i32_s expected type i32`). */
+static WasmValtype
+wasm_valtype_of_ins (MonoInst *ins)
+{
+	switch (ins->opcode) {
+	case OP_LZCNT64: case OP_CTTZ64: case OP_POPCNT64:
+		if (ins->type == STACK_I4)
+			return WASM_I32;
+		break;
+	default:
+		break;
+	}
+	return wasm_valtype_of_opcode (ins->opcode);
 }
 
 static int
@@ -449,7 +467,7 @@ wj_ins_is_gcpoint (MonoInst *ins, gboolean raise_exempt)
 	case OP_ABS: case OP_SQRT: case OP_CEIL: case OP_FLOOR: case OP_TRUNC: case OP_ROUND:
 	case OP_ABSF: case OP_SQRTF: case OP_CEILF: case OP_FLOORF: case OP_TRUNCF:
 	case OP_FMIN: case OP_FMAX: case OP_RMIN: case OP_RMAX: case OP_FCOPYSIGN: case OP_RCOPYSIGN:
-	case OP_LZCNT32: case OP_LZCNT64: case OP_POPCNT32: case OP_POPCNT64:
+	case OP_LZCNT32: case OP_LZCNT64: case OP_POPCNT32: case OP_POPCNT64: case OP_CTTZ32: case OP_CTTZ64:
 	case OP_SEXT_I4: case OP_ZEXT_I4:
 	/* compares + setcc + branches (and MONO_WASM_JIT_SELECT's setcc and select: no memory, no allocation) */
 	case OP_WASM_JIT_SETCC_BR: case OP_WASM_JIT_SELECT:
@@ -1587,7 +1605,7 @@ wj_sel_rename_arm (MonoCompile *cfg, MonoBasicBlock *a, MonoInst *insert_before,
 			if (apply) {
 				ins->sreg1 = ins->sreg1 >= 0 ? wj_sel_lookup (m, n, ins->sreg1) : ins->sreg1;
 				ins->sreg2 = ins->sreg2 >= 0 ? wj_sel_lookup (m, n, ins->sreg2) : ins->sreg2;
-				switch (wasm_valtype_of_opcode (ins->opcode)) {
+				switch (wasm_valtype_of_ins (ins)) {
 				case WASM_I64: v = (int) alloc_lreg (cfg); break;
 				case WASM_F32: case WASM_F64: v = (int) alloc_freg (cfg); break;
 				default: v = (int) alloc_ireg (cfg); break;
