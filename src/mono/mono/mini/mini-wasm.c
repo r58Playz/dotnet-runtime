@@ -1109,14 +1109,19 @@ int mono_wasm_jit_cha_trust = 0;
  * tick); 4 places checks where the design needs them (the emitter's wj_dep_plan: after a call only when an elided site, marked
  * in the IR, is reachable before the next call; at entry when one is reachable before any call); 8 counts executed checks (an
  * i64 add each: reach runs, not timing); 16 (without 2) gives each body the next word of one dense array in compile order, 16
- * a line, as a design with a word per body would lay them out. 0 = off. */
+ * a line, as a design with a word per body would lay them out; 32 makes each check's cold edge first store the locals live
+ * there (after a call, its live-outs; at entry, the entry block's live-ins; CHA_DEOPT_LIVE's rules, no exception edges) to their own words of
+ * mono_wasm_jit_ug_sink before `unreachable`, as an exit handing its state to a guarded copy would: 32 against the same
+ * mask without it prices that hand-over, the way CHA_DEOPT=6 against 7 priced it at a guard (2026-12-17, findings). A body
+ * whose liveness does not fit (more than 2^18 words) keeps bare checks, counted. 0 = off. */
 int mono_wasm_jit_cha_depchk = 0;
 gint32 mono_wasm_jit_cha_zero_n [2];   /* MONO_WASM_JIT_CHA_TRUST=4: guard word loads emitted as 0, and lost to a pass */
 gint32 mono_wasm_jit_cha_trap_n [2];   /* MONO_WASM_JIT_CHA_TRUST=5: guard miss blocks emitted as a trap; guards with none of their own */
 gint32 mono_wasm_jit_cha_never_word __attribute__ ((aligned (64)));   /* MONO_WASM_JIT_CHA_TRUST=5's guard word: never set */
 gint32 mono_wasm_jit_cha_depchk_bodies, mono_wasm_jit_cha_depchk_sites, mono_wasm_jit_cha_depchk_entries, mono_wasm_jit_cha_depchk_marks,
 	mono_wasm_jit_cha_depchk_handler;
-gint64 mono_wasm_jit_cha_depchk_exec;
+gint64 mono_wasm_jit_cha_depchk_exec, mono_wasm_jit_cha_depchk_stores;
+gint32 mono_wasm_jit_cha_depchk_nolive;
 const char mono_wasm_jit_cha_elide_tag [] = "wj-cha-elide";
 /* MONO_WASM_JIT_CHA_CENSUS: AN INSTRUMENT, a bit mask; each bit emits an i64 increment before every CHA guard, and
  * `[wasm-jit chacensus]` prints at a stats dump. 0 = off.
@@ -2037,7 +2042,7 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_recv_class, "MONO_WASM_JIT_RECV_CLASS", 0, 31)
 	WJ_T2_KNOB (mono_wasm_jit_cha_novt, "MONO_WASM_JIT_CHA_NOVT", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_cha_trust, "MONO_WASM_JIT_CHA_TRUST", 0, 5)
-	WJ_T2_KNOB (mono_wasm_jit_cha_depchk, "MONO_WASM_JIT_CHA_DEPCHK", 0, 31)
+	WJ_T2_KNOB (mono_wasm_jit_cha_depchk, "MONO_WASM_JIT_CHA_DEPCHK", 0, 63)
 	WJ_T2_KNOB (mono_wasm_jit_cha_census, "MONO_WASM_JIT_CHA_CENSUS", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_cha_miss_mid, "MONO_WASM_JIT_CHA_MISS_MID", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_cha_deopt, "MONO_WASM_JIT_CHA_DEOPT", 0, 7)

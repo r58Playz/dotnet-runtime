@@ -2947,7 +2947,173 @@ wj_cha_recv_plan (MonoCompile *cfg, int *rk)
 
 /* MONO_WASM_JIT_CHA_DEPCHK (an instrument, mini-wasm.c): load the body's dependency word, a set word traps (nothing sets it);
  * & 8 counts each execution first (an i64 add: for reach runs, not timing). */
-#define WJ_EMIT_DEP_CHECK() do { \
+#ifdef HOST_BROWSER
+/* MONO_WASM_JIT_CHA_DEPCHK & 32 (an instrument, mini-wasm.c): the wasm locals live into each of the body's N blocks (in
+ * next_bb order, W words a block) and live out of each, over the whole body. The rules are CHA_DEOPT_LIVE's for G
+ * (CHA_DEOPT's liveness): mentions as wj_pc_uses enumerates them, a def a non-store dreg with a destination before the
+ * block's first terminator, no local for an address-taken or slot-homed vreg (a write-through ref keeps its local).
+ * NULL when the body is too large or the fixpoint does not settle. */
+#define WJ_DL_LOC(V) ({ int _v = (V), _l = -1; \
+		if (_v >= 0 && _v < nvreg && !(lc->addrslot && lc->addrslot [_v] >= 0) && \
+		    !(lc->refslot && lc->refslot [_v] >= 0 && !(lc->ref_wt && lc->ref_wt [_v])) && li [_v] >= 0 && li [_v] < nloc) \
+			_l = li [_v]; \
+		_l; })
+#define WJ_DL_BIT(A, L) ((A) [(L) >> 6] & (1ULL << ((L) & 63)))
+#define WJ_DL_SET(A, L) ((A) [(L) >> 6] |= (1ULL << ((L) & 63)))
+#define WJ_DL_CLR(A, L) ((A) [(L) >> 6] &= ~(1ULL << ((L) & 63)))
+#define WJ_DL_TERM(X) (MONO_IS_BRANCH_OP (X) || MONO_IS_COND_BRANCH_OP (X) || (X)->opcode == OP_SWITCH || (X)->opcode == OP_THROW || \
+		(X)->opcode == OP_RETHROW || (X)->opcode == OP_NOT_REACHED || (X)->opcode == OP_BR_REG || (X)->opcode == OP_CALL_HANDLER)
+static guint64 *
+wj_dep_liveness (MonoCompile *cfg, int N, const int *bbidx, int nvreg, const int *li, int nloc, const WjCtx *lc, int *W_out,
+                 guint64 **lout_out)
+{
+	int W = (nloc + 63) / 64, j, it = 0;
+	MonoBasicBlock **bo, *b;
+	guint64 *luse, *ldef, *llin, *lall, *lout;
+	gboolean chg = TRUE;
+
+	if (W <= 0 || N <= 0 || (gint64) N * W > (1 << 18))
+		return NULL;
+	bo = (MonoBasicBlock **) mono_mempool_alloc0 (cfg->mempool, sizeof (gpointer) * N);
+	for (b = cfg->bb_entry, j = 0; b && j < N; b = b->next_bb)
+		bo [j++] = b;
+	luse = (guint64 *) mono_mempool_alloc0 (cfg->mempool, sizeof (guint64) * N * W);
+	ldef = (guint64 *) mono_mempool_alloc0 (cfg->mempool, sizeof (guint64) * N * W);
+	llin = (guint64 *) mono_mempool_alloc0 (cfg->mempool, sizeof (guint64) * N * W);
+	lall = (guint64 *) mono_mempool_alloc0 (cfg->mempool, sizeof (guint64) * N * W);
+	lout = (guint64 *) mono_mempool_alloc0 (cfg->mempool, sizeof (guint64) * W);
+	for (j = 0; j < N; ++j) {
+		MonoInst *x;
+		guint64 *uj = luse + (gsize) j * W, *dj = ldef + (gsize) j * W;
+		gboolean term = FALSE;
+		if (!bo [j])
+			continue;
+		MONO_BB_FOR_EACH_INS (bo [j], x) {
+			int us [256], nu = wj_pc_uses (x, us, 256), k, L;
+			if (nu < 0)
+				return NULL;
+			for (k = 0; k < nu; ++k)
+				if ((L = WJ_DL_LOC (us [k])) >= 0 && !WJ_DL_BIT (dj, L))
+					WJ_DL_SET (uj, L);
+			if (!term && x->dreg >= 0 && !wj_pc_dreg_is_base (x->opcode) && INS_INFO (x->opcode) [MONO_INST_DEST] != ' ' &&
+			    (L = WJ_DL_LOC (x->dreg)) >= 0)
+				WJ_DL_SET (dj, L);
+			if (WJ_DL_TERM (x))
+				term = TRUE;
+		}
+	}
+	while (chg) {
+		if (++it > 4 * N + 64)
+			return NULL;   /* monotone, so this only trips on a bug */
+		chg = FALSE;
+		for (j = N - 1; j >= 0; --j) {
+			MonoInst *si;
+			guint64 *ij = llin + (gsize) j * W;
+			int lo, w;
+			gboolean lfall = TRUE;
+			if (!bo [j])
+				continue;
+			memset (lout, 0, sizeof (guint64) * W);
+#define WJ_DL_OR(B) do { MonoBasicBlock *_sb = (B); int _sj; \
+		if (_sb && _sb->block_num >= 0 && _sb->block_num <= (int) cfg->max_block_num && (_sj = bbidx [_sb->block_num]) >= 0 && _sj < N) { \
+			const guint64 *_si = llin + (gsize) _sj * W; int _w; for (_w = 0; _w < W; ++_w) lout [_w] |= _si [_w]; } } while (0)
+			for (lo = 0; lo < bo [j]->out_count; ++lo)
+				WJ_DL_OR (bo [j]->out_bb [lo]);
+			MONO_BB_FOR_EACH_INS (bo [j], si) {
+				if (si->opcode == OP_BR || MONO_IS_COND_BRANCH_OP (si) || si->opcode == OP_SWITCH || si->opcode == OP_THROW ||
+				    si->opcode == OP_RETHROW || si->opcode == OP_CALL_HANDLER || si->opcode == OP_ENDFINALLY)
+					lfall = FALSE;
+				if (si->opcode == OP_BR) {
+					WJ_DL_OR (si->inst_target_bb);
+				} else if (MONO_IS_COND_BRANCH_OP (si)) {
+					WJ_DL_OR (si->inst_true_bb);
+					WJ_DL_OR (si->inst_false_bb);
+				} else if (si->opcode == OP_SWITCH) {
+					guint us, unsw = GPOINTER_TO_UINT (si->klass);
+					for (us = 0; us < unsw; ++us)
+						WJ_DL_OR (si->inst_many_bb [us]);
+				}
+			}
+			if (lfall && j + 1 < N)
+				WJ_DL_OR (bo [j + 1]);
+#undef WJ_DL_OR
+			memcpy (lall + (gsize) j * W, lout, sizeof (guint64) * W);
+			for (w = 0; w < W; ++w) {
+				guint64 nv = luse [(gsize) j * W + w] | (lout [w] & ~ldef [(gsize) j * W + w]);
+				if (nv != ij [w]) { ij [w] = nv; chg = TRUE; }
+			}
+		}
+	}
+	*W_out = W;
+	*lout_out = lall;
+	return llin;
+}
+
+/* ... the locals live just before AT in BB (block index J): BB's live-out walked back to AT, inclusive (OUT, W words) */
+static void
+wj_dep_live_before (MonoCompile *cfg, MonoBasicBlock *bb, MonoInst *at, const guint64 *lout, int W, int nvreg, const int *li,
+                    int nloc, const WjCtx *lc, guint64 *out)
+{
+	MonoInst *x, *term = NULL;
+	gboolean after = FALSE;
+	memcpy (out, lout, sizeof (guint64) * W);
+	MONO_BB_FOR_EACH_INS (bb, x)
+		if (WJ_DL_TERM (x)) { term = x; break; }
+	for (x = bb->last_ins; x; x = x->prev) {
+		int us [256], nu, k, L;
+		if (term && x == term)
+			after = TRUE;   /* from here back, defs count (the forward pass's rule: defs before the first terminator) */
+		if ((after || !term) && x->dreg >= 0 && !wj_pc_dreg_is_base (x->opcode) && INS_INFO (x->opcode) [MONO_INST_DEST] != ' ' &&
+		    (L = WJ_DL_LOC (x->dreg)) >= 0 && x != term)
+			WJ_DL_CLR (out, L);
+		nu = wj_pc_uses (x, us, 256);
+		for (k = 0; k < nu; ++k)
+			if ((L = WJ_DL_LOC (us [k])) >= 0)
+				WJ_DL_SET (out, L);
+		if (x == at)
+			break;
+	}
+}
+
+/* ... store each local in LIVE (but SKIP) to its own word of mono_wasm_jit_ug_sink, as a cold exit handing them over would.
+ * Returns the count. */
+static int
+wj_dep_emit_stores (WasmBuf *body, const guint64 *live, int W, int nwparams, const WasmLocalGroup *groups,
+                    const WasmFuncType *self_ft, int skip)
+{
+	extern gint64 mono_wasm_jit_ug_sink [512];
+	int w, ns = 0;
+	for (w = 0; w < W; ++w) {
+		guint64 z = live [w];
+		while (z) {
+			int L = w * 64 + __builtin_ctzll (z), x = L - nwparams;
+			WasmValtype t;
+			guint32 sa = (guint32) (gsize) &mono_wasm_jit_ug_sink [ns & 511];
+			z &= z - 1;
+			if (L == skip)
+				continue;
+			if (L < nwparams)
+				t = L < (int) self_ft->nparams ? self_ft->params [L] : WASM_I32;
+			else if (x < (int) groups [0].count) t = WASM_I32;
+			else if ((x -= (int) groups [0].count) < (int) groups [1].count) t = WASM_I64;
+			else if ((x -= (int) groups [1].count) < (int) groups [2].count) t = WASM_F32;
+			else t = WASM_F64;
+			wasm_i32_const (body, 0);
+			wasm_op_local (body, WASM_OP_LOCAL_GET, (guint32) L);
+			switch (t) {
+			case WASM_I64: wasm_op (body, WASM_OP_I64_STORE); wasm_memarg (body, 3, sa); break;
+			case WASM_F32: wasm_op (body, WASM_OP_F32_STORE); wasm_memarg (body, 2, sa); break;
+			case WASM_F64: wasm_op (body, WASM_OP_F64_STORE); wasm_memarg (body, 3, sa); break;
+			default: wasm_op (body, WASM_OP_I32_STORE); wasm_memarg (body, 2, sa); break;
+			}
+			ns++;
+		}
+	}
+	return ns;
+}
+#endif
+
+#define WJ_EMIT_DEP_CHECK(LIVE) do { \
 	extern int mono_wasm_jit_cha_depchk; extern gint64 mono_wasm_jit_cha_depchk_exec; \
 	if (mono_wasm_jit_cha_depchk & 8) { \
 		guint32 _xa = (guint32) (gsize) &mono_wasm_jit_cha_depchk_exec; \
@@ -2960,9 +3126,22 @@ wj_cha_recv_plan (MonoCompile *cfg, int *rk)
 	wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 0); \
 	{ extern int mono_wasm_jit_branch_hints; if (mono_wasm_jit_branch_hints) wasm_hint (&body, 0); }   /* WJ_HINT (0), defined later */ \
 	wasm_op (&body, WASM_OP_IF); wasm_u8 (&body, 0x40); \
+	if ((LIVE) != NULL) { extern gint64 mono_wasm_jit_cha_depchk_stores; \
+		mono_atomic_add_i64 (&mono_wasm_jit_cha_depchk_stores, \
+			wj_dep_emit_stores (&body, (LIVE), wj_dep_W, nwparams, groups, &self_ci.ftype, dispatch_idx)); } \
 	wasm_op (&body, WASM_OP_UNREACHABLE); \
 	wasm_op (&body, WASM_OP_END); \
 } while (0)
+/* ... & 32: the body's liveness, computed at its first check (the vreg -> local map is final by the prologue) */
+#define WJ_DEP_LIVE_ENSURE() do { extern int mono_wasm_jit_cha_depchk; \
+	if ((mono_wasm_jit_cha_depchk & 32) && !wj_dep_live_tried) { \
+		int _nl = nwparams + (int) (groups [0].count + groups [1].count + groups [2].count + groups [3].count); \
+		wj_dep_live_tried = TRUE; \
+		wj_dep_lin = wj_dep_liveness (cfg, N, bbidx, nvreg, li, _nl, &lc, &wj_dep_W, &wj_dep_lout); \
+		wj_dep_nloc = _nl; \
+		if (wj_dep_lin) wj_dep_tmp = (guint64 *) mono_mempool_alloc0 (cfg->mempool, sizeof (guint64) * wj_dep_W); \
+		else { extern gint32 mono_wasm_jit_cha_depchk_nolive; mono_atomic_inc_i32 (&mono_wasm_jit_cha_depchk_nolive); } \
+	} } while (0)
 
 void
 mono_wasm_emit_method (MonoCompile *cfg)
@@ -3024,6 +3203,9 @@ mono_wasm_emit_method (MonoCompile *cfg)
 	int wj_cha_rk [2] = { 0, 0 };     /* ... distinct own words of the argument guards, and of argument and field guards */
 	guint32 wj_dep_addr = 0;          /* MONO_WASM_JIT_CHA_DEPCHK (an instrument): this body's dependency word, 0 = no checks */
 	int wj_dep_after_call = 0;         /* ... the instruction before this one was a call: check before emitting it */
+	gboolean wj_dep_live_tried G_GNUC_UNUSED = FALSE;   /* ... & 32: the liveness below was attempted */
+	guint64 *wj_dep_lin G_GNUC_UNUSED = NULL, *wj_dep_lout G_GNUC_UNUSED = NULL, *wj_dep_tmp G_GNUC_UNUSED = NULL;
+	int wj_dep_W G_GNUC_UNUSED = 0, wj_dep_nloc G_GNUC_UNUSED = 0;
 	GHashTable *wj_dep_need = NULL;   /* ... & 4: the calls whose return needs the check (wj_dep_plan); NULL = after every call */
 	gboolean wj_dep_entry = FALSE;    /* ... & 4: and the entry */
 #endif
@@ -6584,7 +6766,8 @@ co_ranges_done:
 #ifdef HOST_BROWSER
 	if (G_UNLIKELY (wj_dep_addr != 0) && wj_dep_entry) {   /* MONO_WASM_JIT_CHA_DEPCHK & 4: an elided site before any call */
 		extern gint32 mono_wasm_jit_cha_depchk_entries;
-		WJ_EMIT_DEP_CHECK ();
+		WJ_DEP_LIVE_ENSURE ();
+		WJ_EMIT_DEP_CHECK (wj_dep_lin);   /* & 32: the entry block's live-ins */
 		mono_atomic_inc_i32 (&mono_wasm_jit_cha_depchk_entries);
 	}
 #endif
@@ -7486,7 +7669,10 @@ wj_ug_again:
 			if (G_UNLIKELY (wj_dep_addr != 0)) {   /* MONO_WASM_JIT_CHA_DEPCHK: the check a call's return would make */
 				if (wj_dep_after_call) {
 					extern gint32 mono_wasm_jit_cha_depchk_sites;
-					WJ_EMIT_DEP_CHECK ();
+					WJ_DEP_LIVE_ENSURE ();
+					if (wj_dep_lin)   /* & 32: what is live just before this instruction, i.e. after the call */
+						wj_dep_live_before (cfg, bb, ins, wj_dep_lout + (gsize) i * wj_dep_W, wj_dep_W, nvreg, li, wj_dep_nloc, &lc, wj_dep_tmp);
+					WJ_EMIT_DEP_CHECK (wj_dep_lin ? wj_dep_tmp : NULL);
 					mono_atomic_inc_i32 (&mono_wasm_jit_cha_depchk_sites);
 				}
 				wj_dep_after_call = MONO_IS_CALL (ins) && (!wj_dep_need || g_hash_table_lookup (wj_dep_need, ins));
@@ -12502,7 +12688,8 @@ vcall_compact_done:   /* typed-spindle C1: a compact site skips straight here, i
 		if (G_UNLIKELY (wj_dep_addr != 0) && wj_dep_after_call && wj_dep_need && !terminated) {
 			/* MONO_WASM_JIT_CHA_DEPCHK & 4: a planned call that ends its block checks before the block's exit edge */
 			extern gint32 mono_wasm_jit_cha_depchk_sites;
-			WJ_EMIT_DEP_CHECK ();
+			WJ_DEP_LIVE_ENSURE ();
+			WJ_EMIT_DEP_CHECK (wj_dep_lin ? wj_dep_lout + (gsize) i * wj_dep_W : NULL);   /* & 32: the block's live-outs */
 			mono_atomic_inc_i32 (&mono_wasm_jit_cha_depchk_sites);
 			wj_dep_after_call = 0;
 		}
