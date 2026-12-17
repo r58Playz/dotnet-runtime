@@ -1175,8 +1175,12 @@ gint32 mono_wasm_jit_cha_retired_hits;
  * that reaches one finishes in G. 4 and 5 are instruments, never configurations: every such guard (U's and G's) reads
  * mono_wasm_jit_cha_never_word, so nothing deopts and G is code only (4: what G's presence costs U); 5 also sets every declared
  * local to 0 at G's entry, so no value of U's is live into G (5 against 4: the live ranges G's dispatcher extends to the stubs).
- * Both trust a flipped word, as CHA_TRUST=5 does. 0 = off. */
+ * 6 and 7 price plan WP4b's design (G a function of its own, a stub that hands U's live values over): no G is emitted, and each
+ * stub traps after, under 6, storing its block's live-in locals (CHA_DEOPT_LIVE's liveness, which 6 needs) to
+ * mono_wasm_jit_ug_sink, the values such a stub would pass; 7 only traps. 6 against 7 is what handing the values over costs U.
+ * 4 to 7 trust a flipped word, as CHA_TRUST=5 does. 0 = off. */
 int mono_wasm_jit_cha_deopt = 0;
+gint64 mono_wasm_jit_ug_sink [512];   /* CHA_DEOPT=6's stores; never executed (the guards read the never-set word) */
 /* MONO_WASM_JIT_CHA_DEOPT_LIVE: each deopt stub sets to 0 every local G may read before writing (the union of G's blocks' live-ins)
  * that is dead at the stub's own block, so V8 sees only that block's live-ins flow from the stub into G. Without it every value G
  * might read is live at every stub, i.e. at every split guard of U (CHA_DEOPT=5 prices that). A block-level backward liveness over
@@ -2036,7 +2040,7 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_cha_depchk, "MONO_WASM_JIT_CHA_DEPCHK", 0, 31)
 	WJ_T2_KNOB (mono_wasm_jit_cha_census, "MONO_WASM_JIT_CHA_CENSUS", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_cha_miss_mid, "MONO_WASM_JIT_CHA_MISS_MID", 0, 3)
-	WJ_T2_KNOB (mono_wasm_jit_cha_deopt, "MONO_WASM_JIT_CHA_DEOPT", 0, 5)
+	WJ_T2_KNOB (mono_wasm_jit_cha_deopt, "MONO_WASM_JIT_CHA_DEOPT", 0, 7)
 	WJ_T2_KNOB (mono_wasm_jit_cha_deopt_live, "MONO_WASM_JIT_CHA_DEOPT_LIVE", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_cha_fb_slim, "MONO_WASM_JIT_CHA_FB_SLIM", 0, 2)
 	WJ_T2_KNOB (mono_wasm_jit_cha_fb_nogc, "MONO_WASM_JIT_CHA_FB_NOGC", 0, 1)

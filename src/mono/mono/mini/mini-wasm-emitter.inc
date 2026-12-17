@@ -7385,6 +7385,45 @@ wj_ug_again:
 				wasm_i64_const (&body, 1); wasm_op (&body, WASM_OP_I64_ADD);
 				wasm_op (&body, WASM_OP_I64_STORE); wasm_memarg (&body, 3, _xa);
 				wj_ug_rec->nstubs++;
+				if (mono_wasm_jit_cha_deopt >= 6) {
+					/* CHA_DEOPT=6 / 7 (mini-wasm.c): no G. 6 first stores what G would need here: the block's live-in locals,
+					 * each to its own word of the sink, as a stub calling G out of line would hand them over. */
+					extern gint64 mono_wasm_jit_ug_sink [512];
+					if (mono_wasm_jit_cha_deopt == 6 && wj_ug_lin) {
+						const guint64 *_lk = wj_ug_lin + (gsize) i * wj_ug_W;
+						int _w, _ns = 0;
+						for (_w = 0; _w < wj_ug_W; ++_w) {
+							guint64 _z = _lk [_w];
+							while (_z) {
+								int _L = _w * 64 + __builtin_ctzll (_z), _x = _L - nwparams;
+								WasmValtype _t;
+								guint32 _sa = (guint32) (gsize) &mono_wasm_jit_ug_sink [_ns++ & 511];
+								_z &= _z - 1;
+								if (_L == dispatch_idx)
+									continue;
+								if (_L < nwparams)
+									_t = _L < (int) self_ci.ftype.nparams ? self_ci.ftype.params [_L] : WASM_I32;
+								else if (_x < (int) groups [0].count) _t = WASM_I32;
+								else if ((_x -= (int) groups [0].count) < (int) groups [1].count) _t = WASM_I64;
+								else if ((_x -= (int) groups [1].count) < (int) groups [2].count) _t = WASM_F32;
+								else _t = WASM_F64;
+								wasm_i32_const (&body, 0);
+								wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) _L);
+								switch (_t) {
+								case WASM_I64: wasm_op (&body, WASM_OP_I64_STORE); wasm_memarg (&body, 3, _sa); break;
+								case WASM_F32: wasm_op (&body, WASM_OP_F32_STORE); wasm_memarg (&body, 2, _sa); break;
+								case WASM_F64: wasm_op (&body, WASM_OP_F64_STORE); wasm_memarg (&body, 3, _sa); break;
+								default: wasm_op (&body, WASM_OP_I32_STORE); wasm_memarg (&body, 2, _sa); break;
+								}
+							}
+						}
+						mono_atomic_add_i64 (&mono_wasm_jit_cha_deopt_n [6], _ns);
+					}
+					wasm_op (&body, WASM_OP_UNREACHABLE);
+					mono_atomic_inc_i64 (&mono_wasm_jit_cha_deopt_n [1]);
+					terminated = TRUE;
+					continue;
+				}
 				if (mono_wasm_jit_cha_deopt == 1 && cfg->wasm_jit_caller_imethod) {
 					/* CHA_DEOPT=1: the body's first deopt queues its re-emission. Not a GC point: the helper only enqueues. */
 					extern void mono_wasm_jit_cha_deopt_reemit (gpointer imethod);
@@ -12551,9 +12590,15 @@ vcall_compact_done:   /* typed-spindle C1: a compact site skips straight here, i
 			/* MONO_WASM_JIT_CHA_DEOPT: U is done; G next, in the dispatch form, its edges unrecorded (B4 would weigh each
 			 * call site twice) and its guard words real */
 			int _k;
+			extern int mono_wasm_jit_cha_deopt;
 			wasm_op (&body, WASM_OP_UNREACHABLE);   /* U never falls out of its structure */
 			wasm_op (&body, WASM_OP_END);           /* end $toG: a stub left U with $blk set */
-			{ extern int mono_wasm_jit_cha_deopt;
+			if (mono_wasm_jit_cha_deopt >= 6) {
+				/* CHA_DEOPT=6 / 7: no G; no stub leaves U */
+				wasm_op (&body, WASM_OP_UNREACHABLE);
+				goto wj_ug_done;
+			}
+			{
 			  if (mono_wasm_jit_cha_deopt == 5) {
 				/* CHA_DEOPT=5 (an instrument: G is never entered): no value of U's is live into G */
 				int _g, _l, _x = nwparams;
@@ -12589,6 +12634,7 @@ vcall_compact_done:   /* typed-spindle C1: a compact site skips straight here, i
 		}
 		wj_edge_on = wj_ug_edge;
 	}
+wj_ug_done:
 #endif
 
 	wasm_origin_push (&body, WJO_THROW_SITES);

@@ -11175,8 +11175,8 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						gboolean gi_trap = G_UNLIKELY (mono_wasm_jit_cha_trust == 5) && gi_cm_bb;
 						if (G_UNLIKELY (mono_wasm_jit_cha_trust == 5) && !gi_cm_bb)
 							mono_atomic_inc_i32 (&mono_wasm_jit_cha_trap_n [1]);
-						/* CHA_DEOPT=4 / 5 (instruments, mini-wasm.c): a guard U would split on reads the never-set word too, so no
-						 * activation deopts and G is code only */
+						/* CHA_DEOPT=4 to 7 (instruments, mini-wasm.c): a guard U would split on reads the never-set word too, so no
+						 * activation deopts and G is code only (6, 7: there is no G) */
 						gboolean gi_never = G_UNLIKELY (mono_wasm_jit_cha_deopt >= 4) && mono_wasm_jit_cha_trust == 0 && gi_cm_bb &&
 							!cfg->header->num_clauses;
 						MONO_EMIT_NEW_PCONST (cfg, gi_areg, (gi_trap || gi_never) ? (gpointer) &mono_wasm_jit_cha_never_word : (gpointer) gi_cha);
