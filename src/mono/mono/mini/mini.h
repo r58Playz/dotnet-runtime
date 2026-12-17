@@ -1520,6 +1520,7 @@ typedef struct {
 	GSList          *wasm_cha_zero;          /* MONO_WASM_JIT_CHA_TRUST=4: each CHA guard's word load, emitted as the constant 0 */
 	GSList          *wasm_cha_trap;          /* MONO_WASM_JIT_CHA_TRUST=5: each CHA guard's miss block, emitted as a trap */
 	GSList          *wasm_cha_deopt;         /* MONO_WASM_JIT_CHA_DEOPT: each CHA guard's miss block, a deopt stub in U */
+	gint32          *wasm_cha_retired_flag;  /* MONO_WASM_JIT_CHA_RETIRED: this body's one-shot word (allocated at its first site) */
 	GSList          *wasm_cha_dload;         /* ... and its word load, which U reads as set under CHA_DEOPT=3 */
 	/* MONO_WASM_JIT_EH_INLINE (plan zany-beacon E1): importing inlinees' exception clauses. All of it is inert unless
 	 * wasm_eh_inline is set for the compile (mini.c), and an instance exists only if wasm_eh_ninst > 0. */

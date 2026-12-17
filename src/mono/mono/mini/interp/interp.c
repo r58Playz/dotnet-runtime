@@ -3652,6 +3652,30 @@ mono_wasm_jit_cha_deopt_reemit (gpointer imethod)
 	}
 }
 
+/* MONO_WASM_JIT_CHA_RETIRED (mini-wasm.c): called once per body from a CHA guard whose shard word reads set while the
+ * method's own word is 0, i.e. the body baked a shard word another method's flip retired. As mono_wasm_jit_cha_deopt_reemit
+ * above, and for the same reasons a REQUIRED request: the re-emission bakes the shard's fresh word. */
+void mono_wasm_jit_cha_retired_reemit (gpointer imethod);
+void
+mono_wasm_jit_cha_retired_reemit (gpointer imethod)
+{
+	extern gint64 mono_wasm_jit_cha_retired_n [5];
+	InterpMethod *im = (InterpMethod *) imethod;
+	gint32 desc_id = im ? mono_atomic_load_i32 (&im->wasm_jit_desc) : 0;
+	if (desc_id > 0) {
+		extern int mono_wasm_jit_method_known_dead (MonoMethod *method, int site);
+		InterpMethod *rim = (InterpMethod *) mono_wasm_jit_desc_logical_imethod (desc_id);
+		if (!rim || mono_wasm_jit_method_known_dead ((MonoMethod *) rim, -1))   /* the freed set keys InterpMethods too */
+			rim = im;   /* running, so alive */
+		rim->wasm_jit_reemit_required = 1;
+		mono_memory_barrier ();   /* the flag before the queue entry the drain pops */
+		(void) wj_reemit_enqueue (desc_id, TRUE);
+		mono_atomic_inc_i64 (&mono_wasm_jit_cha_retired_n [2]);
+	} else {
+		mono_atomic_inc_i64 (&mono_wasm_jit_cha_retired_n [3]);
+	}
+}
+
 /*
  * PLAN H5/H6: a behaviour-altering swap (MONO_BODY_HOOK) of a method whose JIT generation `desc_id` is live. Route
  * its f-slot to a stub that runs the hook in the interpreter, on every worker; queue the new body's compile; then wait

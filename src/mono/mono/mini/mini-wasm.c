@@ -1152,6 +1152,19 @@ gint64 mono_wasm_jit_cha_recv_entry [4];    /* & 2: entries of bodies with [0] a
  * rescued 747 M receivers in one mcgen run with mode 1, wrong=0 (e40). Per-method words (CHA_SHARED=0) and wider shard
  * arrays rescue more mcgen but cost mctick 6-12% of its L1D load misses on Gracemont (findings g23, g24). */
 int mono_wasm_jit_cha_miss_mid = 3;
+/* MONO_WASM_JIT_CHA_RETIRED (plan WP4a; M4's design "Re-emission after a late CHA flip"): under CHA_SHARED a body compiled
+ * before another method's flip bakes the shard word that flip retired (cha_shared_rotate), and every activation then takes
+ * CHA_MISS_MID's path (shard word set, own word 0, body) for good. On mcgen all ten late flips land at +53 s and +115 s,
+ * before consolidation, and that path is most of what the guards cost the E cores (findings 2026-12-16 section 8:
+ * per-method words -5.0%). 1 = the own word's 0 runs a one-shot per body (a word of the compile's, leaked) that asks for
+ * the body's REQUIRED re-emission (mono_wasm_jit_cha_retired_reemit, interp.c), whose compile bakes the shard's fresh
+ * word; `[wasm-jit chaold]` counts sites, requests and, with MONO_WASM_JIT_STATS, the path's executions. 0 = off. */
+int mono_wasm_jit_cha_retired = 0;
+const char mono_wasm_jit_cha_retired_tag [] = "wj-cha-retired";
+/* CHA_RETIRED: sites lowered, sites left as they were (a lazy frame), re-emissions queued, requests with no descriptor,
+ * (unused); the path's executions (STATS only) */
+gint64 mono_wasm_jit_cha_retired_n [5];
+gint32 mono_wasm_jit_cha_retired_hits;
 /* MONO_WASM_JIT_CHA_DEOPT (findings "Design: sound guard-free CHA, C' first"): a tier-2 body without EH clauses, on an eager frame,
  * whose CHA guards have a CHA_MISS_MID block and a word still 0 at compile time is emitted twice in one wasm function: U, the
  * structured body, in which each such miss block is a stub (set $blk to it, leave U), so V8 sees each guard with no miss path
@@ -1934,6 +1947,11 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_vslow_f9fill, "MONO_WASM_JIT_VSLOW_F9FILL", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_vsite_w0first, "MONO_WASM_JIT_VSITE_W0FIRST", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_swap_fresh, "MONO_WASM_JIT_SWAP_FRESH", 0, 3)
+	WJ_T2_KNOB (mono_wasm_jit_cha_retired, "MONO_WASM_JIT_CHA_RETIRED", 0, 1)
+#ifdef HOST_BROWSER
+	{ extern int mono_wasm_jit_compiling_here_get (void);   /* plan WP4c: guarded flips during a compile (class-setup-vtable.c) */
+	  mono_class_cha_compiling_probe = mono_wasm_jit_compiling_here_get; }
+#endif
 	WJ_T2_KNOB (mono_wasm_jit_b4_once, "MONO_WASM_JIT_B4_ONCE", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_consol, "MONO_WASM_JIT_CONSOL", 0, 100)
 	WJ_T2_KNOB (mono_wasm_jit_consol_windows, "MONO_WASM_JIT_CONSOL_WINDOWS", 1, 100)

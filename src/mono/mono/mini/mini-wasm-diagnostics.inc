@@ -1552,6 +1552,12 @@ mono_wasm_jit_dump_stats (void)
 		WJC_(WJC_S3_GI_MISSMID), mono_wasm_jit_cha_rescued, WJC_(WJC_S3_ARM_PRED),
 		WJC_(WJC_S3_ARM_OVERRIDDEN), WJC_(WJC_S3_ARM_EMITTED), WJC_(WJC_S3_VERIFY_SITES), mono_wasm_jit_cha_wrong, mono_wasm_jit_s3, (mono_wasm_jit_s3 & 8) ? 1 : 0,
 		mono_wasm_jit_cha_novt, mono_class_cha_dense (), mono_class_cha_shared (&rot), rot, mono_wasm_jit_cha_miss_mid); }
+	{ extern int mono_wasm_jit_cha_retired; extern gint64 mono_wasm_jit_cha_retired_n [5]; extern gint32 mono_wasm_jit_cha_retired_hits;
+	  /* MONO_WASM_JIT_CHA_RETIRED and plan WP4c's count (mini-wasm.c, class-setup-vtable.c) */
+	  printf ("[wasm-jit chaold] sites=%lld left (lazy frame)=%lld | re-emissions queued=%lld no descriptor=%lld | path taken=%d | late flips in a JIT compile=%d of %d (chaold=%d)\n",
+		(long long) mono_wasm_jit_cha_retired_n [0], (long long) mono_wasm_jit_cha_retired_n [1], (long long) mono_wasm_jit_cha_retired_n [2],
+		(long long) mono_wasm_jit_cha_retired_n [3], mono_wasm_jit_cha_retired_hits, mono_class_cha_late_flips_compiling (),
+		mono_class_cha_late_flips (), mono_wasm_jit_cha_retired); }
 	{ extern int mono_wasm_jit_s2;
 	  printf ("[wasm-jit s2] sites=%lld entries=%lld full=%lld | unknown=%lld cold=%lld warm=%lld hot=%lld raised=%lld noprof=%lld budget_out=%lld inlined=%lld | ctx match=%lld miss=%lld (s2=%d)\n",
 		WJC_(WJC_S2_SITES), WJC_(WJC_S2_ENTRIES), WJC_(WJC_S2_FULL), WJC_(WJC_S2_UNKNOWN), WJC_(WJC_S2_COLD),

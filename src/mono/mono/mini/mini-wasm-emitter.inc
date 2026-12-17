@@ -7469,6 +7469,48 @@ wj_ug_again:
 					wj_census_inc64 (&body, &mono_wasm_jit_cha_recv_n [rc - 1], 1);
 				}
 			}
+			if (G_UNLIKELY (ins->opcode == OP_DUMMY_USE) && ins->inst_p1 == (gpointer) mono_wasm_jit_cha_retired_tag) {
+				/* MONO_WASM_JIT_CHA_RETIRED (mini-wasm.c): this guard read its shard word set and the method's own word 0, so
+				 * the body baked a shard word another method's flip retired. Once per body, ask for its required
+				 * re-emission. Not a GC point: the helper only enqueues. The call needs s.p at this frame's base, which a
+				 * lazy frame may not have materialised here: those bodies keep the path as it was (counted). */
+				extern gint64 mono_wasm_jit_cha_retired_n [5];
+				if (lazy_ref_frame || lazy_cold_frame || !cfg->wasm_jit_caller_imethod) {
+					mono_atomic_inc_i64 (&mono_wasm_jit_cha_retired_n [1]);
+				} else {
+					extern void mono_wasm_jit_cha_retired_reemit (gpointer imethod);
+					extern gint32 mono_wasm_jit_cha_retired_hits;
+					WasmFuncType _st; int _sti = -1, _sk;
+					guint32 _fa;
+					if (!cfg->wasm_cha_retired_flag)
+						cfg->wasm_cha_retired_flag = g_new0 (gint32, 1);   /* leaked: the body bakes its address for good */
+					_fa = (guint32) (gsize) cfg->wasm_cha_retired_flag;
+					memset (&_st, 0, sizeof (_st)); _st.params [0] = WASM_I32; _st.nparams = 1; _st.ret = WASM_VOID;
+					for (_sk = 0; _sk < nextra; ++_sk) if (functype_eq (&extra_types [_sk], &_st)) { _sti = ti_base + _sk; break; }
+					if (_sti < 0) {
+						if (nextra >= WJ_EXTRA_TYPES_MAX) { fail = "too many callee types"; goto done; }
+						extra_types [nextra] = _st; _sti = ti_base + nextra++;
+					}
+					uses_calls = TRUE;
+					if (G_UNLIKELY (mono_wasm_jit_stats)) {   /* the path's executions, racy: a rate */
+						guint32 _ha = (guint32) (gsize) &mono_wasm_jit_cha_retired_hits;
+						wasm_i32_const (&body, 0); wasm_i32_const (&body, 0);
+						wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, _ha);
+						wasm_i32_const (&body, 1); wasm_op (&body, WASM_OP_I32_ADD);
+						wasm_op (&body, WASM_OP_I32_STORE); wasm_memarg (&body, 2, _ha);
+					}
+					wasm_i32_const (&body, 0);
+					wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, _fa);
+					wasm_op (&body, WASM_OP_I32_EQZ);
+					wasm_op (&body, WASM_OP_IF); wasm_u8 (&body, 0x40);
+					wasm_i32_const (&body, 0); wasm_i32_const (&body, 1);
+					wasm_op (&body, WASM_OP_I32_STORE); wasm_memarg (&body, 2, _fa);
+					wasm_i32_const (&body, (gint32) (gsize) cfg->wasm_jit_caller_imethod);
+					wj_emit_helper_call (&body, (gpointer) mono_wasm_jit_cha_retired_reemit, (guint32) _sti);
+					wasm_op (&body, WASM_OP_END);
+					mono_atomic_inc_i64 (&mono_wasm_jit_cha_retired_n [0]);
+				}
+			}
 #endif
 			{ extern int mono_wasm_jit_site_count;   /* call-site census: diagnostic, never in a timing arm */
 			  wj_site_cur = NULL;

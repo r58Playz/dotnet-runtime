@@ -78,6 +78,11 @@ gint32 *
 mono_class_cha_word_for_guard (MonoMethod *m);
 gint32
 mono_class_cha_late_flips (void);
+
+extern int (*mono_class_cha_compiling_probe) (void);
+
+gint32
+mono_class_cha_late_flips_compiling (void);
 int
 mono_class_cha_shared (gint32 *rotations);
 int

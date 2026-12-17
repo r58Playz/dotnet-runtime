@@ -1267,6 +1267,18 @@ mono_class_cha_late_flips (void)
 	return cha_nlate;
 }
 
+/* Plan WP4c's lock question: is a guarded flip ever reached on a thread that owns the wasm JIT's compilation (interp.c
+ * wj_compiling)? A guard-free design that stops the world at the flip needs the answer to be no. The JIT installs the
+ * probe at startup (mono_wasm_jit_auto_init); the late-flip line says which flips it saw. */
+int (*mono_class_cha_compiling_probe) (void);
+static volatile gint32 cha_nlate_compiling;
+
+gint32
+mono_class_cha_late_flips_compiling (void)
+{
+	return cha_nlate_compiling;
+}
+
 /* MONO_WASM_JIT_CHA_SHARED's K (0: per-method words, -1: not read yet) and its rotations so far */
 int
 mono_class_cha_shared (gint32 *rotations)
@@ -1315,18 +1327,23 @@ cha_note_overrides (MonoClass *klass, MonoMethod **vtable)
 			if (r->guarded) {
 				gint32 n = mono_atomic_inc_i32 (&cha_nlate);
 				int sh = cha_shared_rotate (pm);
+				gboolean in_compile = mono_class_cha_compiling_probe && mono_class_cha_compiling_probe ();
+				if (in_compile)
+					mono_atomic_inc_i32 (&cha_nlate_compiling);
 				if (n <= 64) {
 					MonoClass *pk = pm->klass;
 					if (sh >= 0)
-						printf ("[wasm-jit s3] guarded word flipped (#%d, %lld ms): %s%s%s::%s overridden in %s%s%s | shared word rotated (K=%d), shard %d\n", n,
+						printf ("[wasm-jit s3] guarded word flipped (#%d, %lld ms): %s%s%s::%s overridden in %s%s%s | shared word rotated (K=%d), shard %d%s\n", n,
 							(long long) mono_msec_ticks (), m_class_get_name_space (pk), *m_class_get_name_space (pk) ? "." : "",
 							m_class_get_name (pk), pm->name, m_class_get_name_space (klass),
-							*m_class_get_name_space (klass) ? "." : "", m_class_get_name (klass), cha_shared, sh);
+							*m_class_get_name_space (klass) ? "." : "", m_class_get_name (klass), cha_shared, sh,
+							in_compile ? " | in a JIT compile" : "");
 					else
-						printf ("[wasm-jit s3] guarded word flipped (#%d, %lld ms): %s%s%s::%s overridden in %s%s%s\n", n,
+						printf ("[wasm-jit s3] guarded word flipped (#%d, %lld ms): %s%s%s::%s overridden in %s%s%s%s\n", n,
 							(long long) mono_msec_ticks (), m_class_get_name_space (pk), *m_class_get_name_space (pk) ? "." : "",
 							m_class_get_name (pk), pm->name, m_class_get_name_space (klass),
-							*m_class_get_name_space (klass) ? "." : "", m_class_get_name (klass));
+							*m_class_get_name_space (klass) ? "." : "", m_class_get_name (klass),
+							in_compile ? " | in a JIT compile" : "");
 				}
 			}
 		}

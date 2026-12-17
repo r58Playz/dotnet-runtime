@@ -108,7 +108,7 @@ gpointer mono_wasm_jit_prof_ancestor (MonoCompile *cfg, MonoMethod *base);   /* 
  * for a frame whose IL never writes an argument, so a load of the argument anywhere in the frame reads the value the
  * frame was entered with. Nothing here trusts MonoInst.klass: a stack merge types its temporary from the first branch. */
 extern int mono_wasm_jit_recv_class;
-extern int mono_wasm_jit_cha_novt, mono_wasm_jit_cha_trust, mono_wasm_jit_cha_miss_mid, mono_wasm_jit_cha_fb_nogc, mono_wasm_jit_cha_depchk;
+extern int mono_wasm_jit_cha_novt, mono_wasm_jit_cha_trust, mono_wasm_jit_cha_miss_mid, mono_wasm_jit_cha_fb_nogc, mono_wasm_jit_cha_depchk, mono_wasm_jit_cha_retired;
 extern int mono_wasm_jit_cha_deopt;
 extern int mono_wasm_jit_cha_census;   /* MONO_WASM_JIT_CHA_CENSUS (an instrument, mini-wasm.c) */
 extern gint32 *mono_class_cha_word (MonoMethod *m);   /* class-init.h: a method's own CHA word */
@@ -11225,12 +11225,19 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 							 * check (& 1) -- then the body or the callvirt */
 							MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_BR, gi_cm_hot);
 							MONO_START_BB (cfg, gi_cm_bb);
+							/* MONO_WASM_JIT_CHA_RETIRED (mini-wasm.c): the own word's 0 goes through gi_cm_ret, which asks once
+							 * for this body's re-emission (the emitter lowers its marker), then to the body */
+							MonoBasicBlock *gi_cm_ret = NULL;
 							if (gi_cm_own) {
 								int cm_oa = alloc_preg (cfg), cm_ow = alloc_ireg (cfg);
+								if (G_UNLIKELY (mono_wasm_jit_cha_retired) && cfg->wasm_jit_caller_imethod) {
+									NEW_BBLOCK (cfg, gi_cm_ret);
+									gi_cm_ret->wasm_cold = 1;
+								}
 								MONO_EMIT_NEW_PCONST (cfg, cm_oa, gi_cm_own);
 								MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADI4_MEMBASE, cm_ow, cm_oa, 0);
 								MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ICOMPARE_IMM, -1, cm_ow, 0);
-								MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_IBEQ, gi_cm_hot);
+								MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_IBEQ, gi_cm_ret ? gi_cm_ret : gi_cm_hot);
 							}
 							if (gi_cm_slot < 0) {
 								MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_BR, gi_fallback_bb);
@@ -11262,6 +11269,17 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 								MONO_EMIT_NEW_BIALU_IMM (cfg, OP_IADD_IMM, cm_cv, cm_cv, 1);
 								MONO_EMIT_NEW_STORE_MEMBASE (cfg, OP_STOREI4_MEMBASE_REG, cm_ca, 0, cm_cv);
 							}
+							}
+							if (gi_cm_ret) {
+								extern const char mono_wasm_jit_cha_retired_tag [];
+								MonoInst *mk;
+								if (gi_cm_slot >= 0)   /* the slot check's pass skips the request */
+									MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_BR, gi_cm_hot);
+								MONO_START_BB (cfg, gi_cm_ret);
+								MONO_INST_NEW (cfg, mk, OP_DUMMY_USE);
+								mk->sreg1 = gi_this->dreg;
+								mk->inst_p1 = (gpointer) mono_wasm_jit_cha_retired_tag;
+								MONO_ADD_INS (cfg->cbb, mk);
 							}
 							MONO_START_BB (cfg, gi_cm_hot);
 							wj_gi_count (WJC_S3_GI_MISSMID);
