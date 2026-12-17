@@ -3427,12 +3427,49 @@ static char *wj_eh_drop_list;
 static volatile int wj_eh_drop_init;
 gint32 mono_wasm_jit_eh_drop_n [3];   /* compiled clause-free; refused (a finally or fault clause); refused (a region) */
 
+/* TRUE if `method` is named in `list`, a comma-separated list of `Class:method` (the class by its simple name). Field
+ * reads only: no metadata is resolved. */
+static gboolean
+wj_method_listed (const char *list, MonoMethod *method)
+{
+	const char *l, *cn = m_class_get_name (method->klass), *mn = method->name;
+	size_t cl = strlen (cn), ml = strlen (mn);
+	for (l = list; l && *l; ) {
+		const char *c = strchr (l, ',');
+		size_t n = c ? (size_t) (c - l) : strlen (l);
+		if (n == cl + 1 + ml && !strncmp (l, cn, cl) && l [cl] == ':' && !strncmp (l + cl + 1, mn, ml))
+			return TRUE;
+		l += n;
+		if (*l == ',')
+			++l;
+	}
+	return FALSE;
+}
+
+/* MONO_WASM_JIT_EH_NOREC (an instrument for plan WP6; UNSOUND): the same list form as EH_DROP. A listed EH method keeps
+ * its clauses, its frame (record space included) and its landing pad, but never links its R353 record: no push in the
+ * prologue, no pop at an exit, no IL-offset store a block. Mono's exception passes then do not stop at the frame, so an
+ * exception through it is handled out of order. Against EH_DROP it splits what an EH root pays into the record (this)
+ * and the rest (the dispatcher CFG, no lazy or cold frames, no no-GC credit). Unset = off. */
+static char *wj_eh_norec_list;
+static volatile int wj_eh_norec_init;
+gint32 mono_wasm_jit_eh_norec_n;   /* bodies emitted without their record */
+
+static gboolean
+wj_eh_norec_listed (MonoMethod *method)
+{
+	if (!wj_eh_norec_init) {
+		const char *e = g_getenv ("MONO_WASM_JIT_EH_NOREC");
+		wj_eh_norec_list = (e && *e) ? g_strdup (e) : NULL;
+		mono_memory_barrier ();
+		wj_eh_norec_init = 1;
+	}
+	return wj_eh_norec_list && wj_method_listed (wj_eh_norec_list, method);
+}
+
 MonoMethodHeader *
 mono_wasm_jit_eh_drop_header (MonoCompile *cfg, MonoMethod *method, MonoMethodHeader *h)
 {
-	const char *l, *cn, *mn;
-	size_t cl, ml;
-	gboolean hit = FALSE;
 	guint8 *code;
 	MonoMethodHeader *nh;
 	gsize sz;
@@ -3444,21 +3481,7 @@ mono_wasm_jit_eh_drop_header (MonoCompile *cfg, MonoMethod *method, MonoMethodHe
 		mono_memory_barrier ();
 		wj_eh_drop_init = 1;
 	}
-	if (!wj_eh_drop_list || !h->num_clauses)
-		return NULL;
-	cn = m_class_get_name (method->klass);   /* field reads: no metadata is resolved */
-	mn = method->name;
-	cl = strlen (cn);
-	ml = strlen (mn);
-	for (l = wj_eh_drop_list; *l && !hit; ) {
-		const char *c = strchr (l, ',');
-		size_t n = c ? (size_t) (c - l) : strlen (l);
-		hit = n == cl + 1 + ml && !strncmp (l, cn, cl) && l [cl] == ':' && !strncmp (l + cl + 1, mn, ml);
-		l += n;
-		if (*l == ',')
-			++l;
-	}
-	if (!hit)
+	if (!wj_eh_drop_list || !h->num_clauses || !wj_method_listed (wj_eh_drop_list, method))
 		return NULL;
 	for (i = 0; i < h->num_clauses; ++i) {
 		MonoExceptionClause *c = &h->clauses [i];

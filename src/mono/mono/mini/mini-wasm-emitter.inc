@@ -3163,6 +3163,7 @@ mono_wasm_emit_method (MonoCompile *cfg)
 	gboolean ehrec_on G_GNUC_UNUSED = FALSE;   /* eh_on + MONO_WASM_JIT_EH_REC: inline frame record instead of the island calls (R353) */
 	int ehrec_off G_GNUC_UNUSED = 0;           /* the record's byte offset in the frame, from refbase */
 	gboolean ehslim G_GNUC_UNUSED = FALSE;     /* ehrec_on + MONO_WASM_JIT_EH_SLIM: the slim push / pop and the pad's record argument */
+	gboolean ehnorec G_GNUC_UNUSED = FALSE;    /* ehrec_on + a method MONO_WASM_JIT_EH_NOREC lists: the record is never linked */
 	int ehlmf_idx G_GNUC_UNUSED = 0;           /* i32 local: this thread's LMF address, re-derived at each push/pop */
 	int eh_dispatch_ti = -1, eh_endcatch_ti = -1;  /* functype indices: (i32,i32)->i32 dispatch + ()->void end_catch */
 	int resid_void_ti = -1;            /* ()->void: mono_wasm_jit_continue_unwind. Registered UNCONDITIONALLY --
@@ -4232,6 +4233,9 @@ co_ranges_done:
 		extern int mono_wasm_jit_eh_rec, mono_wasm_jit_eh_slim;
 		ehrec_on = eh_on && mono_wasm_jit_eh_rec;
 		ehslim = ehrec_on && mono_wasm_jit_eh_slim;
+		ehnorec = ehrec_on && !ehslim && wj_eh_norec_listed (cfg->method);   /* MONO_WASM_JIT_EH_NOREC, an instrument */
+		if (ehnorec)
+			mono_atomic_inc_i32 (&mono_wasm_jit_eh_norec_n);
 		if (ehrec_on) {
 			ehlmf_idx = nwparams + cnt [0];
 			cnt [0] += 1;
@@ -5738,7 +5742,7 @@ co_ranges_done:
 	wasm_op (&body, WASM_OP_END); \
 	} while (0)
 #define EMIT_REF_LEAVE() do { guint16 _wjo_rl = wasm_origin_push (&body, WJO_EXIT); \
-	if (ehrec_on) { guint16 _wjo_ep = wasm_origin_push (&body, WJO_EH_POP); if (ehslim) EMIT_EHSLIM_POP (); else EMIT_EHREC_POP (); wasm_origin_pop (&body, _wjo_ep); } \
+	if (ehrec_on && !ehnorec) { guint16 _wjo_ep = wasm_origin_push (&body, WJO_EH_POP); if (ehslim) EMIT_EHSLIM_POP (); else EMIT_EHREC_POP (); wasm_origin_pop (&body, _wjo_ep); } \
 	if (framebytes > 0 && !lazy_cold_frame && mono_wasm_jit_sp_arg < 2) { \
 		if (lazy_ref_frame) { \
 			wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) spentry_idx); \
@@ -6541,7 +6545,8 @@ co_ranges_done:
 			mono_wasm_jit_count (WJC_EHREC_EMITTED);
 			mono_wasm_jit_count (WJC_EHSLIM_EMITTED);
 		} else if (ehrec_on) {
-			EMIT_EHREC_PUSH ();
+			if (!ehnorec)   /* MONO_WASM_JIT_EH_NOREC: the record is never linked */
+				EMIT_EHREC_PUSH ();
 			mono_wasm_jit_count (WJC_EHREC_EMITTED);
 		} else {
 		wasm_i32_const (&body, (gint32) (intptr_t) cfg->method);
@@ -7314,6 +7319,8 @@ wj_ug_again:
 				 * NOTHING live across the method's calls. */
 				if (WJ_EHSLIM_ENTRY_FOLD (i, bb)) {
 					/* the slim push wrote this block's offset */
+				} else if (ehnorec) {
+					/* MONO_WASM_JIT_EH_NOREC: no record, no offset */
 				} else if (ehrec_on && ilofs_skip && ilofs_skip [i]) {
 					/* MONO_WASM_JIT_ILOFS_DEDUPE: the record already holds this offset. Modes 2 and 3 check it, and on
 					 * a miss count WJC_ILOFS_DEDUPE_RT_BAD and store it after all. */
@@ -12723,9 +12730,10 @@ wj_ug_done:
 #ifdef HOST_BROWSER
 		if (ehslim)
 			EMIT_EHSLIM_POP ();
-		else if (ehrec_on)
-			EMIT_EHREC_POP ();
-		else
+		else if (ehrec_on) {
+			if (!ehnorec)
+				EMIT_EHREC_POP ();
+		} else
 		{ extern void mono_wasm_jit_leave_island (void); wj_emit_helper_call (&body, (gpointer) mono_wasm_jit_leave_island, eh_endcatch_ti); }
 #else
 		wj_emit_helper_call (&body, (gpointer) (intptr_t) 0x7ff7, (guint32) eh_endcatch_ti);   /* leave_island ()->void */
