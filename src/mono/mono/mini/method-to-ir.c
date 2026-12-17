@@ -8904,6 +8904,14 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 	} else {
 		cfg->headers_to_free = g_slist_prepend_mempool (cfg->mempool, cfg->headers_to_free, header);
 	}
+	/* MONO_WASM_JIT_EH_DROP: the root's IL is cfg->header's clause-free copy (mini.c) */
+	if (G_UNLIKELY (cfg->wasm_eh_dropped) && !inline_args) {
+		if (method != cfg->method || header->code_size != cfg->header->code_size) {
+			mono_cfg_set_exception_invalid_program (cfg, g_strdup ("MONO_WASM_JIT_EH_DROP: the root is not the method whose header was copied"));
+			goto exception_exit;
+		}
+		header = cfg->header;
+	}
 
 	generic_container = mono_method_get_generic_container (method);
 	sig = mono_method_signature_internal (method);

@@ -1552,6 +1552,10 @@ mono_wasm_jit_dump_stats (void)
 		WJC_(WJC_S3_GI_MISSMID), mono_wasm_jit_cha_rescued, WJC_(WJC_S3_ARM_PRED),
 		WJC_(WJC_S3_ARM_OVERRIDDEN), WJC_(WJC_S3_ARM_EMITTED), WJC_(WJC_S3_VERIFY_SITES), mono_wasm_jit_cha_wrong, mono_wasm_jit_s3, (mono_wasm_jit_s3 & 8) ? 1 : 0,
 		mono_wasm_jit_cha_novt, mono_class_cha_dense (), mono_class_cha_shared (&rot), rot, mono_wasm_jit_cha_miss_mid); }
+	{ extern gint32 mono_wasm_jit_eh_drop_n [3];
+	  if (g_getenv ("MONO_WASM_JIT_EH_DROP"))
+		printf ("[wasm-jit ehdrop] compiled clause-free=%d refused: finally or fault=%d, a region=%d (list %s)\n",
+			mono_wasm_jit_eh_drop_n [0], mono_wasm_jit_eh_drop_n [1], mono_wasm_jit_eh_drop_n [2], g_getenv ("MONO_WASM_JIT_EH_DROP")); }
 	{ extern int mono_wasm_jit_cha_retired; extern gint64 mono_wasm_jit_cha_retired_n [5]; extern gint32 mono_wasm_jit_cha_retired_hits;
 	  /* MONO_WASM_JIT_CHA_RETIRED and plan WP4c's count (mini-wasm.c, class-setup-vtable.c) */
 	  printf ("[wasm-jit chaold] sites=%lld left (lazy frame)=%lld | re-emissions queued=%lld no descriptor=%lld | path taken=%d | late flips in a JIT compile=%d of %d (chaold=%d)\n",

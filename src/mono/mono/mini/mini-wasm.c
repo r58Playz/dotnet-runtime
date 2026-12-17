@@ -3417,6 +3417,87 @@ static int wj_lazy_arm_fslot (MonoMethod *target, MonoMethod *self, const WasmFu
 #endif
 
 #ifdef HOST_BROWSER
+/* MONO_WASM_JIT_EH_DROP (plan WP6's instrument; UNSOUND): a comma-separated list of `Class:method`, the class by its
+ * simple name. A listed method whose clauses are all catch or filter clauses is compiled as though it had none: each
+ * filter and handler region becomes nops ending in `ldnull; throw`, never reached, and an exception its try regions raise
+ * leaves the body as if uncaught. It prices what an EH root pays for its clauses (the R353 record, the dispatcher CFG,
+ * lazy and cold frames, no-GC credit for its callers) on a method whose catch only builds a crash report, as
+ * LevelChunk.getBlockState's does. The interpreter and OSR bodies keep the real header. Unset = off. */
+static char *wj_eh_drop_list;
+static volatile int wj_eh_drop_init;
+gint32 mono_wasm_jit_eh_drop_n [3];   /* compiled clause-free; refused (a finally or fault clause); refused (a region) */
+
+MonoMethodHeader *
+mono_wasm_jit_eh_drop_header (MonoCompile *cfg, MonoMethod *method, MonoMethodHeader *h)
+{
+	const char *l, *cn, *mn;
+	size_t cl, ml;
+	gboolean hit = FALSE;
+	guint8 *code;
+	MonoMethodHeader *nh;
+	gsize sz;
+	guint i;
+
+	if (!wj_eh_drop_init) {
+		const char *e = g_getenv ("MONO_WASM_JIT_EH_DROP");
+		wj_eh_drop_list = (e && *e) ? g_strdup (e) : NULL;
+		mono_memory_barrier ();
+		wj_eh_drop_init = 1;
+	}
+	if (!wj_eh_drop_list || !h->num_clauses)
+		return NULL;
+	cn = m_class_get_name (method->klass);   /* field reads: no metadata is resolved */
+	mn = method->name;
+	cl = strlen (cn);
+	ml = strlen (mn);
+	for (l = wj_eh_drop_list; *l && !hit; ) {
+		const char *c = strchr (l, ',');
+		size_t n = c ? (size_t) (c - l) : strlen (l);
+		hit = n == cl + 1 + ml && !strncmp (l, cn, cl) && l [cl] == ':' && !strncmp (l + cl + 1, mn, ml);
+		l += n;
+		if (*l == ',')
+			++l;
+	}
+	if (!hit)
+		return NULL;
+	for (i = 0; i < h->num_clauses; ++i) {
+		MonoExceptionClause *c = &h->clauses [i];
+		if (c->flags != MONO_EXCEPTION_CLAUSE_NONE && c->flags != MONO_EXCEPTION_CLAUSE_FILTER) {
+			mono_atomic_inc_i32 (&mono_wasm_jit_eh_drop_n [1]);
+			return NULL;
+		}
+		if (c->handler_len < 2 || c->handler_offset + c->handler_len > h->code_size ||
+		    (c->flags == MONO_EXCEPTION_CLAUSE_FILTER &&
+		     (c->data.filter_offset + 2 > c->handler_offset || c->handler_offset > h->code_size))) {
+			mono_atomic_inc_i32 (&mono_wasm_jit_eh_drop_n [2]);
+			return NULL;
+		}
+	}
+	code = (guint8 *) mono_mempool_alloc (cfg->mempool, h->code_size);
+	memcpy (code, h->code, h->code_size);
+	for (i = 0; i < h->num_clauses; ++i) {
+		MonoExceptionClause *c = &h->clauses [i];
+		guint32 s = c->flags == MONO_EXCEPTION_CLAUSE_FILTER ? c->data.filter_offset : c->handler_offset;
+		guint32 e = c->handler_offset + c->handler_len;
+		memset (code + s, CEE_NOP, e - s);
+		if (c->flags == MONO_EXCEPTION_CLAUSE_FILTER) {   /* the filter region ends in its own throw */
+			code [c->handler_offset - 2] = CEE_LDNULL;
+			code [c->handler_offset - 1] = CEE_THROW;
+		}
+		code [e - 2] = CEE_LDNULL;
+		code [e - 1] = CEE_THROW;
+	}
+	sz = MONO_SIZEOF_METHOD_HEADER + h->num_locals * sizeof (MonoType *);
+	nh = (MonoMethodHeader *) mono_mempool_alloc0 (cfg->mempool, sz);
+	memcpy (nh, h, sz);
+	nh->is_transient = FALSE;
+	nh->code = code;
+	nh->num_clauses = 0;
+	nh->clauses = NULL;
+	mono_atomic_inc_i32 (&mono_wasm_jit_eh_drop_n [0]);
+	return nh;
+}
+
 #include "mini-wasm-diagnostics.inc"
 /* Per-thread record of which function-table slots THIS thread actually instantiated (instantiate_local
  * returned 1). The wasm function table is per-thread for dynamic entries, and the jiterpreter PREFILLS

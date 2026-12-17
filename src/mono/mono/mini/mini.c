@@ -3759,6 +3759,19 @@ mini_method_compile (MonoMethod *method, guint32 opts, JitFlags flags, int parts
 			MONO_PROBE_METHOD_COMPILE_END (method, FALSE);
 		return cfg;
 	}
+#ifdef HOST_BROWSER
+	/* MONO_WASM_JIT_EH_DROP (an instrument, mini-wasm.c): a listed method compiles from a clause-free copy of its header;
+	 * mono_method_to_ir takes the same copy for the root, and mono_destroy_compile frees the original */
+	if (COMPILE_WASM (cfg) && header->num_clauses && !cfg->wasm_osr_entry && cfg->method->wrapper_type == MONO_WRAPPER_NONE) {
+		extern MonoMethodHeader *mono_wasm_jit_eh_drop_header (MonoCompile *cfg, MonoMethod *method, MonoMethodHeader *h);
+		MonoMethodHeader *dh = mono_wasm_jit_eh_drop_header (cfg, cfg->method, header);
+		if (dh) {
+			cfg->wasm_eh_orig_header = header;
+			header = cfg->header = dh;
+			cfg->wasm_eh_dropped = TRUE;
+		}
+	}
+#endif
 
 	/* COMPILE_WASM: never build the llvmonly il_state deopt frame — the wasm JIT's island EH pushes
 	 * its il_state LMFExt from the interp glue (mono_wasm_jit_enter_island), not from IR, and with

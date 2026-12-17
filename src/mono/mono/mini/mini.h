@@ -1528,6 +1528,7 @@ typedef struct {
 	guint8           wasm_eh_want;           /* inline_method -> the next mono_method_to_ir: become an EH instance */
 	guint8           wasm_eh_in_handler;     /* the method being imported is (transitively) inlined inside a handler */
 	MonoMethodHeader *wasm_eh_orig_header;   /* what cfg->header was cloned from: restored before it is freed */
+	gboolean wasm_eh_dropped;                /* MONO_WASM_JIT_EH_DROP: cfg->header is the root's clause-free copy */
 	MonoMethodHeader *wasm_eh_cur_header;    /* the header of the method being imported */
 	gint32           wasm_eh_root_size;      /* the root's code size: EH positions below it are root IL offsets */
 	gint32           wasm_eh_root_nclauses;  /* cfg->header->clauses [0, n) are the root's own */
