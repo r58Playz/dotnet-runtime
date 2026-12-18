@@ -1163,8 +1163,12 @@ int mono_wasm_jit_cha_miss_mid = 3;
  * before consolidation, and that path is most of what the guards cost the E cores (findings 2026-12-16 section 8:
  * per-method words -5.0%). 1 = the own word's 0 runs a one-shot per body (a word of the compile's, leaked) that asks for
  * the body's REQUIRED re-emission (mono_wasm_jit_cha_retired_reemit, interp.c), whose compile bakes the shard's fresh
- * word; `[wasm-jit chaold]` counts sites, requests and, with MONO_WASM_JIT_STATS, the path's executions. 0 = off. */
-int mono_wasm_jit_cha_retired = 0;
+ * word; `[wasm-jit chaold]` counts sites, requests and, with MONO_WASM_JIT_STATS, the path's executions. 0 = off.
+ * 1 since 2026-12-17 (findings notes of that afternoon, runs/2026-12-17-b1 s2 / j2dret / q60; one binary, n=3 a side):
+ * mcgen P -2.3% cycles a chunk (260.8-263.5 against 266.6-269.2 M), mcgen E -0.6%, mctick P (huge pages off) -1.1%, mctick
+ * E +0.3%; jbox2d +0.5%, inside the control's range; 262n Q60 server thread -6.1% cycles a tick (52.61-55.74 against
+ * 56.78-58.98 M) at -1.0% instructions and level loads and stores, an IPC gain whose size is not established. */
+int mono_wasm_jit_cha_retired = 1;
 const char mono_wasm_jit_cha_retired_tag [] = "wj-cha-retired";
 /* CHA_RETIRED: sites lowered, sites left as they were (a lazy frame), re-emissions queued, requests with no descriptor,
  * (unused); the path's executions (STATS only) */
