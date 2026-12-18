@@ -1122,6 +1122,17 @@ gint32 mono_wasm_jit_cha_depchk_bodies, mono_wasm_jit_cha_depchk_sites, mono_was
 	mono_wasm_jit_cha_depchk_handler;
 gint64 mono_wasm_jit_cha_depchk_exec, mono_wasm_jit_cha_depchk_stores;
 gint32 mono_wasm_jit_cha_depchk_nolive;
+/* MONO_WASM_JIT_CHA_FLIP_WAIT: AN INSTRUMENT, the evidence plan WP4c's design note asks for before a guard-free CHA is built
+ * (findings 2026-12-18). There, a flip sets its dependents' words, then waits until every thread has passed a check
+ * (a poll, a call's return, a re-entry) before the overriding class's vtable is published. The flip happens in
+ * cha_note_overrides, under the loader lock, where the existing wait (mono_wasm_jit_hook_wait, documented as called
+ * outside every lock) has never run. 1: at each class setup that flips a guarded word (a late flip), publish an empty
+ * epoch (mono_wasm_jit_rendezvous_barrier) and wait for every other thread to adopt it, GC-safe, as the design would;
+ * today's guards stay, so nothing depends on the wait. It gives up at 10 s, counted, so a lock-order deadlock shows as a
+ * timeout in `[wasm-jit chaflip]` (with the stragglers named after 1 s) instead of a hung run. 0 = off. */
+int mono_wasm_jit_cha_flip_wait = 0;
+gint32 mono_wasm_jit_cha_flipw_n [3];   /* waits, skipped (not RUNNING, log full, draining), timed out */
+gint64 mono_wasm_jit_cha_flipw_us [2];   /* total, max */
 const char mono_wasm_jit_cha_elide_tag [] = "wj-cha-elide";
 /* MONO_WASM_JIT_CHA_CENSUS: AN INSTRUMENT, a bit mask; each bit emits an i64 increment before every CHA guard, and
  * `[wasm-jit chacensus]` prints at a stats dump. 0 = off.
@@ -1753,6 +1764,46 @@ int mono_wasm_jit_vcall_aot_ways = 1; /* MONO_WASM_JIT_VCALL_AOT_WAYS: N-way inl
  * (Minecraft plateau, 2026-08, 2 rounds): p90 -12.8%, mean frame -12.0%, fps +13.6%. Costs boot: classload
  * +5.0%, resources +7.1% -- fewer ways means more misses while receivers are still being discovered. */
 
+#ifdef HOST_BROWSER
+/* MONO_WASM_JIT_CHA_FLIP_WAIT (the knob's comment): class setup's hook, under the loader lock, before the vtable is
+ * published. Runs only on a thread in RUNNING state; anything else is counted as skipped. */
+static void
+wj_cha_flip_wait (MonoClass *klass)
+{
+	extern gint32 mono_wasm_jit_rendezvous_barrier (void);
+	extern int mono_wasm_jit_hook_wait_kind (gint32 epoch, int timeout_ms, int flip);
+	extern int mono_wasm_jit_compiling_here_get (void);
+	MonoThreadInfo *self = mono_thread_info_current_unchecked ();
+	gint64 t0, us, mx;
+	gint32 ep, n;
+	int to;
+	if (!self || mono_thread_info_current_state (self) != STATE_RUNNING) {
+		mono_atomic_inc_i32 (&mono_wasm_jit_cha_flipw_n [1]);
+		return;
+	}
+	t0 = mono_100ns_ticks ();
+	ep = mono_wasm_jit_rendezvous_barrier ();
+	if (ep <= 0) {
+		mono_atomic_inc_i32 (&mono_wasm_jit_cha_flipw_n [1]);
+		return;
+	}
+	to = mono_wasm_jit_hook_wait_kind (ep, 10000, 1);
+	if (to)
+		mono_atomic_inc_i32 (&mono_wasm_jit_cha_flipw_n [2]);
+	us = (mono_100ns_ticks () - t0) / 10;
+	n = mono_atomic_inc_i32 (&mono_wasm_jit_cha_flipw_n [0]);
+	mono_atomic_add_i64 (&mono_wasm_jit_cha_flipw_us [0], us);
+	do
+		mx = mono_atomic_load_i64 (&mono_wasm_jit_cha_flipw_us [1]);
+	while (us > mx && mono_atomic_cas_i64 (&mono_wasm_jit_cha_flipw_us [1], us, mx) != mx);
+	if (n <= 64)
+		printf ("[wasm-jit chaflip] #%d (%lld ms): waited %lld us for every thread to adopt epoch %d, %s%s%s's vtable not yet published%s%s\n",
+			n, (long long) mono_msec_ticks (), (long long) us, ep, m_class_get_name_space (klass),
+			*m_class_get_name_space (klass) ? "." : "", m_class_get_name (klass), to ? " | TIMED OUT at 10 s" : "",
+			mono_wasm_jit_compiling_here_get () ? " | in a JIT compile" : "");
+}
+#endif
+
 /* NB: compiled into BOTH the browser runtime and mono-aot-cross (no longer HOST_BROWSER-gated) so the
  * OFFLINE cross-compiler dump path (mini.c COMPILE_WASM fork) reads MONO_WASM_JIT_VERBOSE/DUMP_IR/STATS +
  * every lever from the env, exactly like the in-browser transform — that's what makes
@@ -1964,6 +2015,11 @@ mono_wasm_jit_auto_init (void)
 #ifdef HOST_BROWSER
 	{ extern int mono_wasm_jit_compiling_here_get (void);   /* plan WP4c: guarded flips during a compile (class-setup-vtable.c) */
 	  mono_class_cha_compiling_probe = mono_wasm_jit_compiling_here_get; }
+#endif
+	WJ_T2_KNOB (mono_wasm_jit_cha_flip_wait, "MONO_WASM_JIT_CHA_FLIP_WAIT", 0, 1)
+#ifdef HOST_BROWSER
+	if (mono_wasm_jit_cha_flip_wait)
+		mono_class_cha_flip_hook = wj_cha_flip_wait;
 #endif
 	WJ_T2_KNOB (mono_wasm_jit_b4_once, "MONO_WASM_JIT_B4_ONCE", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_consol, "MONO_WASM_JIT_CONSOL", 0, 100)

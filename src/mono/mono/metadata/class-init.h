@@ -80,6 +80,7 @@ gint32
 mono_class_cha_late_flips (void);
 
 extern int (*mono_class_cha_compiling_probe) (void);
+extern void (*mono_class_cha_flip_hook) (MonoClass *klass);
 
 gint32
 mono_class_cha_late_flips_compiling (void);

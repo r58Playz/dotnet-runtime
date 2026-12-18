@@ -1103,6 +1103,45 @@ mono_wasm_jit_rendezvous_epoch (const int *descs, int n)
 	return epoch + 1;
 }
 
+/* MONO_WASM_JIT_CHA_FLIP_WAIT (an instrument, mini-wasm.c): a publication with no descriptor, only an epoch for every thread
+ * to adopt at its next poll or re-entry, so a late CHA flip can wait for all of them (mono_wasm_jit_hook_wait_kind). The
+ * record is empty (n 0; the drain walks nothing). Unlike mono_wasm_jit_rendezvous_epoch it does not drain this thread:
+ * its caller holds the loader lock, and a drain admits, which can want the compile section, whose holder can be waiting
+ * for the loader lock. This thread adopts the epoch at its next poll; the wait does not count it. 0 = refused (the log
+ * is full, or this thread is draining). */
+gint32 mono_wasm_jit_rendezvous_barrier (void);
+gint32
+mono_wasm_jit_rendezvous_barrier (void)
+{
+	gint32 epoch, *rec;
+	if (wj_rv_log_full || wj_global_epoch >= WJ_RV_LOG_MAX || wj_draining)
+		return 0;
+	rec = g_new0 (gint32, 1);
+	mono_loader_lock ();
+	epoch = wj_global_epoch;
+	if (epoch >= WJ_RV_LOG_MAX) {
+		wj_rv_log_full = 1;
+		mono_wasm_jit_counters [WJC_RV_LOG_FULL]++;
+		mono_loader_unlock ();
+		g_free (rec);
+		return 0;
+	}
+	if (!wj_rv_chunk [epoch >> WJ_RV_CHUNK_BITS]) {
+		WjRendezvous *chunk = g_new0 (WjRendezvous, WJ_RV_CHUNK);
+		mono_memory_barrier ();
+		wj_rv_chunk [epoch >> WJ_RV_CHUNK_BITS] = chunk;
+	}
+	wj_rv_at (epoch)->n = 0;
+	wj_rv_at (epoch)->epoch = epoch + 1;
+	mono_memory_barrier ();
+	wj_rv_at (epoch)->desc = rec;
+	mono_memory_barrier ();
+	wj_global_epoch = epoch + 1;
+	mono_loader_unlock ();
+	wj_worker_action_raise_all (WJ_ACT_PUB);
+	return epoch + 1;
+}
+
 /*
  * PLAN H6: wait until every thread has adopted rendezvous `epoch` (a hook's route), so that when Apply returns no new
  * call anywhere runs the displaced body. A thread is acknowledged when its drain reached the epoch, or by PROXY when it
@@ -1112,20 +1151,31 @@ mono_wasm_jit_rendezvous_epoch (const int *descs, int n)
  * MONO_WASM_JIT_HOOK_ACK_TIMEOUT_MS (default 0 = forever) bounds it; stragglers are named after 1 s either way.
  */
 static volatile gint32 wj_hook_waiters;
+int mono_wasm_jit_hook_wait_kind (gint32 epoch, int timeout_ms, int flip);
 void mono_wasm_jit_hook_wait (gint32 epoch);
 void
 mono_wasm_jit_hook_wait (gint32 epoch)
 {
-	extern void mono_threads_polling_update (size_t set, size_t clear);
 	static int timeout_ms = -1;
-	MonoThreadInfo *self = mono_thread_info_current_unchecked ();
-	gint64 t0 = mono_100ns_ticks (), el_ms, us;
-	gboolean warned = FALSE;
 	if (timeout_ms < 0) {
 		const char *t = g_getenv ("MONO_WASM_JIT_HOOK_ACK_TIMEOUT_MS");
 		timeout_ms = (t && *t) ? atoi (t) : 0;
 	}
-	mono_wasm_jit_counters [WJC_HOOK_WAITS]++;
+	mono_wasm_jit_hook_wait_kind (epoch, timeout_ms, 0);
+}
+
+/* The wait; `flip` = a MONO_WASM_JIT_CHA_FLIP_WAIT wait, which leaves the hook's counters alone and names its stragglers
+ * as `[wasm-jit chaflip]`. Returns 1 if it gave up at timeout_ms (0 = never). */
+int
+mono_wasm_jit_hook_wait_kind (gint32 epoch, int timeout_ms, int flip)
+{
+	extern void mono_threads_polling_update (size_t set, size_t clear);
+	MonoThreadInfo *self = mono_thread_info_current_unchecked ();
+	gint64 t0 = mono_100ns_ticks (), el_ms, us;
+	gboolean warned = FALSE;
+	int timed_out = 0;
+	if (!flip)
+		mono_wasm_jit_counters [WJC_HOOK_WAITS]++;
 	{   /* BEFORE the scan: a drain this wait proxies must find it (see the loop in mono_wasm_jit_rendezvous_drain) */
 		gint32 old;
 		do
@@ -1150,22 +1200,25 @@ mono_wasm_jit_hook_wait (gint32 epoch)
 			}
 			pending++;
 			if (warned == 1) {
-				printf ("[wasm-jit hook] waiting on thread %p (worker slot %d, state %d, acked %d < epoch %d)\n",
-					(gpointer) (gsize) mono_thread_info_get_tid (info), s, st,
+				printf ("[wasm-jit %s] waiting on thread %p (worker slot %d, state %d, acked %d < epoch %d)\n",
+					flip ? "chaflip" : "hook", (gpointer) (gsize) mono_thread_info_get_tid (info), s, st,
 					mono_atomic_load_i32 (&wj_worker_action [s].acked), epoch);
 			}
 		} FOREACH_THREAD_SAFE_END
 		if (warned == 1)
 			warned = 2;   /* named once */
 		if (!pending) {
-			mono_wasm_jit_add (WJC_HOOK_ACK_PROXY, proxied);
+			if (!flip)
+				mono_wasm_jit_add (WJC_HOOK_ACK_PROXY, proxied);
 			break;
 		}
 		el_ms = (mono_100ns_ticks () - t0) / 10000;
 		if (!warned && el_ms > 1000)
 			warned = 1;   /* the next pass names the stragglers */
 		if (timeout_ms > 0 && el_ms > timeout_ms) {
-			mono_wasm_jit_counters [WJC_HOOK_ACK_TIMEOUT]++;
+			if (!flip)
+				mono_wasm_jit_counters [WJC_HOOK_ACK_TIMEOUT]++;
+			timed_out = 1;
 			break;
 		}
 		g_usleep (50);
@@ -1174,8 +1227,9 @@ mono_wasm_jit_hook_wait (gint32 epoch)
 	if (mono_atomic_dec_i32 (&wj_hook_waiters) == 0)
 		mono_threads_polling_update (0, 2 /* MONO_POLLING_HOOK */);
 	us = (mono_100ns_ticks () - t0) / 10;
-	if (us > mono_wasm_jit_counters [WJC_HOOK_WAIT_US_MAX])
+	if (!flip && us > mono_wasm_jit_counters [WJC_HOOK_WAIT_US_MAX])
 		mono_wasm_jit_counters [WJC_HOOK_WAIT_US_MAX] = us;
+	return timed_out;
 }
 
 /* M76 instrument: what this thread is doing, for `[wasm-jit latesuspend]` (mono-threads-coop.c): 1 = in an admission walk,

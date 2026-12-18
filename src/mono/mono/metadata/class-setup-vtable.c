@@ -1272,6 +1272,10 @@ mono_class_cha_late_flips (void)
  * probe at startup (mono_wasm_jit_auto_init); the late-flip line says which flips it saw. */
 int (*mono_class_cha_compiling_probe) (void);
 static volatile gint32 cha_nlate_compiling;
+/* MONO_WASM_JIT_CHA_FLIP_WAIT (an instrument, mini-wasm.c): called once for a class whose vtable setup flipped a guarded
+ * word, under the loader lock and before the vtable is published -- where a guard-free design's flip would wait for every
+ * thread to pass a check. NULL unless the JIT installs it. */
+void (*mono_class_cha_flip_hook) (MonoClass *klass);
 
 gint32
 mono_class_cha_late_flips_compiling (void)
@@ -1296,6 +1300,7 @@ cha_note_overrides (MonoClass *klass, MonoMethod **vtable)
 {
 	MonoClass *parent = klass->parent;
 	int i;
+	gboolean late = FALSE;
 	if (!parent || !parent->vtable || !mono_class_cha_enabled ())
 		return;
 	for (i = 0; i < parent->vtable_size; ++i) {
@@ -1327,6 +1332,7 @@ cha_note_overrides (MonoClass *klass, MonoMethod **vtable)
 			if (r->guarded) {
 				gint32 n = mono_atomic_inc_i32 (&cha_nlate);
 				int sh = cha_shared_rotate (pm);
+				late = TRUE;
 				gboolean in_compile = mono_class_cha_compiling_probe && mono_class_cha_compiling_probe ();
 				if (in_compile)
 					mono_atomic_inc_i32 (&cha_nlate_compiling);
@@ -1348,6 +1354,8 @@ cha_note_overrides (MonoClass *klass, MonoMethod **vtable)
 			}
 		}
 	}
+	if (late && mono_class_cha_flip_hook)
+		mono_class_cha_flip_hook (klass);
 }
 
 /* MONO_WASM_JIT_CHA_RTA: AN INSTRUMENT (a census), read once; 0 = off. A CHA word is set when a class whose vtable OVERRIDES

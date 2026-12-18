@@ -1384,6 +1384,11 @@ mono_wasm_jit_dump_stats (void)
 					printf ("[wasm-jit chadep] bodies=%d after-call checks=%d entry checks=%d elided-site marks=%d handlers unchecked=%d executed=%lld (cha_depchk=%d: 1 a word per body, 2 one shared word, 4 planned, 8 counted, 16 dense words, 32 exits store live locals; cha_trust=%d: an instrument, bodies whose guards CHA_TRUST=1 or 3 dropped)\n",
 						mono_wasm_jit_cha_depchk_bodies, mono_wasm_jit_cha_depchk_sites, mono_wasm_jit_cha_depchk_entries, mono_wasm_jit_cha_depchk_marks,
 						mono_wasm_jit_cha_depchk_handler, (long long) mono_wasm_jit_cha_depchk_exec, mono_wasm_jit_cha_depchk, mono_wasm_jit_cha_trust); }
+				{ extern int mono_wasm_jit_cha_flip_wait; extern gint32 mono_wasm_jit_cha_flipw_n [3]; extern gint64 mono_wasm_jit_cha_flipw_us [2];
+				  if (mono_wasm_jit_cha_flip_wait)
+					printf ("[wasm-jit chaflip] late flips waited for every thread=%d (total %lld us, max %lld us), skipped=%d, timed out at 10 s=%d (cha_flip_wait=1: an instrument; timed out must read 0)\n",
+						mono_wasm_jit_cha_flipw_n [0], (long long) mono_wasm_jit_cha_flipw_us [0], (long long) mono_wasm_jit_cha_flipw_us [1],
+						mono_wasm_jit_cha_flipw_n [1], mono_wasm_jit_cha_flipw_n [2]); }
 				{ extern int mono_wasm_jit_cha_trust; extern gint32 mono_wasm_jit_cha_zero_n [2], mono_wasm_jit_cha_trap_n [2];
 				  if (mono_wasm_jit_cha_trust == 4)
 					printf ("[wasm-jit chazero] guard word loads emitted as 0=%d lost to a pass=%d (cha_trust=4: an instrument, 0's IR with every guard word read as 0)\n",
