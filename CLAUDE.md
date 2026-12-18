@@ -481,12 +481,17 @@ E = `taskset 8-11` (one Gracemont cluster, the N100 proxy; not cgroup-fenced). m
 | OpenJDK 25.0.5.1 (HotSpot) | 0.302 (0.299-0.305) | 1.00x | 0.486 (0.484-0.487) | 1.00x |
 | IKVM classic on native CoreCLR 11 | 0.352 (0.349-0.354) | 1.17x | 0.551 (0.549-0.554) | 1.14x |
 | TeaVM FULL (AOT to wasm, linear memory) | 0.406 (0.396-0.412) | 1.35x | 0.658 (0.657-0.659) | 1.35x |
-| **ours** | **0.442 (0.440-0.446)** | **1.47x** | **0.683 (0.676-0.693)** | **1.41x** |
+| **ours, 2026-12-18** (below) | **0.4396 (0.4243-0.4496)** | **1.46x** | **0.6743 (0.6720-0.6756)** | **1.39x** |
+| ours, 2026-12-12 | 0.442 (0.440-0.446) | 1.47x | 0.683 (0.676-0.693) | 1.41x |
 | ours on the ikvmc'd jar (no lazy linking) | 0.434 (0.428-0.445) | 1.44x | 0.659 (0.658-0.659) | 1.36x |
 | IKVM classic on native mono (this fork's x64 JIT) | 0.573 (0.569-0.576) | 1.90x | 0.991 (0.990-0.993) | 2.04x |
 | mono's wasm AOT (ikvmc'd jar + IKVM.Java AOT'd, tier off) | 0.852 (0.850-0.855) | 2.82x | 1.381 (1.378-1.386) | 2.84x |
 | ours, tier off (the AOT set + the interpreter) | 3.77 (3.63-4.06) | 12.5x | 7.22 (7.14-7.36) | 14.9x |
 
+* **The 2026-12-18 rows** (here and in mctick's and mcgen's tables) re-take ours and HotSpot only, n=3 jbox2d / n=2 the
+  two Minecraft benches, both orders, Chromium 159, on f78b7800158 (`MONO_WASM_JIT_CHA_RETIRED=1`) with the IKVM fork's
+  b5f5a68c4 (`IKVM_MATH_INTRINSICS`) (`runs/2026-12-18-xrt2`, findings note of that morning). Ratios are against that
+  session's HotSpot: 0.3011 (0.2951-0.3070) P, 0.4848 (0.4809-0.4878) E. The other rows are 2026-12-12's.
 * **Lazy linking no longer costs jbox2d anything**: the ikvmc'd jar under the same JIT is within 2% of ours on both
   core sets. M95 g32 (2026-12-03) first read it gone: RETYPE_RET and the knob promotions took R527's erased-signature
   residue (`object modopt(__<Unloadable>)` in baked signatures, a cast after every use). That, not a new lever, is most
@@ -525,7 +530,8 @@ mctick --no-perf --no-attr --schedule 40000,100,50 --window-batches 10,50`). n=2
 | HotSpot 25 | 1.675 (1.671-1.680) | 1.00x | 3.105 (3.00-3.21) | 1.00x |
 | IKVM classic on native CoreCLR 11 | 3.97 (3.96-3.99) | 2.37x | 7.72 (7.70-7.75) | 2.49x |
 | TeaVM FULL (linear-memory wasm) | 5.15 (5.13-5.17) | 3.07x | 9.95 (9.87-10.03) | 3.20x |
-| **ours** | **5.94 (5.94-5.95)** | **3.55x** | **10.80 (10.62-10.97)** | **3.48x** |
+| **ours, 2026-12-18** (HotSpot that session 1.649 / 3.107) | **5.65 (5.60-5.70)** | **3.43x** | **10.19 (10.08-10.30)** | **3.28x** |
+| ours, 2026-12-12 | 5.94 (5.94-5.95) | 3.55x | 10.80 (10.62-10.97) | 3.48x |
 | IKVM classic on native mono (this fork's x64 JIT) | 10.07 (9.43-11.28), n=3 | 6.01x | 20.81 (20.69-20.93) | 6.70x |
 
 * **Warm 40,000 ticks, and check that window.json's `consol.before_window` is true.** Consolidation
@@ -649,10 +655,14 @@ E = `taskset 8-11`, not fenced. ms/chunk, mean (range):
 |---|---|---|---|---|
 | HotSpot 25 | 26.3 (24.6-28.1) | 1.00x | 43.9 (40.4-47.4) | 1.00x |
 | IKVM classic on native CoreCLR 11 | 32.3 (32.2-32.3) | 1.23x | 57.2 (57.1-57.3) | 1.30x |
-| **ours** | **56.7 (56.4-57.0)** | **2.15x** | **96.6 (96.0-97.2)** | **2.20x** |
+| **ours, 2026-12-18** (HotSpot that session 22.55 / 43.96) | **56.7 (56.5-56.9)** | **2.51x** (2.32x on both sessions' HotSpot) | **92.0 (91.2-92.8)** | **2.09x** |
+| ours, 2026-12-12 | 56.7 (56.4-57.0) | 2.15x | 96.6 (96.0-97.2) | 2.20x |
 | TeaVM FULL | 69.5 (69.4-69.5) | 2.64x | 119.2 (n=1: the other run failed twice) | 2.72x |
 | IKVM classic on native mono (this fork's x64 JIT) | 98.9 (97.4-100.4) | 3.75x | 159.7 (158.1-161.3) | 3.64x |
 
+- **HotSpot's mcgen time moves between sessions more than ours does**: P read 22.55 (21.59-23.51) on 2026-12-18 against
+  26.3 (24.6-28.1) on 2026-12-12, so a ratio from one session's pair is not a trend. Pooled n=4, P is 24.45 and ours
+  2.32x. The 12-18 rows are described under jbox2d's table.
 - **Ours is 0.82x TeaVM** on both core sets, so worldgen's target is HotSpot (user, 2026-11-30).
 - Ours' warm-up must outlast consolidation's settle (+159-171 s P, +242 s E here): read window.json's `consol`.
 - Batch 17 reads 1.6x the window median in every run of ours and in no other arm's, a deterministic ~1.5% of ours'
