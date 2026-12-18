@@ -19,6 +19,7 @@ bench/
                       build.sh
   osr/                MONO_WASM_JIT_OSR's positive control: osrtest.jar (Java loops + a C# library), see "osr"
   vsb/                a store-buffer litmus for Java volatile under IKVM + the JIT (MONO_WASM_JIT_VOLATILE_LOAD), see "vsb"
+  mathx/              an edge-value check for IKVM_MATH_INTRINSICS (floor / ceil and the bit counts), see "mathx"
   dnperf/             dotnet/performance's MicroBenchmarks in a browser page: chrome-engine.mjs (a BenchmarkDotNet
                       wasm engine), benchmark-main.mjs (BDN's main.mjs template + hooks), mt-shim/ (see "dnperf")
 ```
@@ -229,6 +230,16 @@ locals, a struct return, foreach, using) in osrcs.dll, run by AppDomain.ExecuteA
 `wj j2d/run ours <dir> --jar osrtest.jar --no-perf --no-attr --dumps --window-batches 1,13` (add
 `--knob MONO_WASM_JIT_OSR=0` for the control arm): the checksum and every `[osr-cs]` line must equal expected.txt, and
 `[wasm-jit osr]` counts the transfers and names the first refusals.
+
+## mathx
+
+`wj bench/mathx/build [--install]` writes `$WJ_STATE/arms/mathx/mathx.jar`. Each batch hashes `Math` / `StrictMath`
+`floor` / `ceil` and `Integer` / `Long` `numberOfTrailingZeros` / `numberOfLeadingZeros` / `bitCount` over fixed edge
+values and pseudo-random inputs (raw bit patterns with NaNs and subnormals, every magnitude, halves). The checksum is the
+hash, so it must equal HotSpot's: -9079374641702988230 at the defaults (200,000 inputs, 20 batches; JDK 21 and 25, JIT
+and `-Xint` agree, 2026-12-17). A batch whose hash differs from the first is printed and zeroes the checksum, so a tier
+change that alters a result fails the run. Run it with `wj j2d/run ours <dir> --jar mathx.jar --no-perf --no-attr
+--window-batches 1,20`, once with `--knob IKVM_MATH_INTRINSICS=0` (the calls) for the same checksum.
 
 ## vsb
 
