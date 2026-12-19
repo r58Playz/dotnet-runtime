@@ -1574,6 +1574,21 @@ mono_wasm_jit_dump_stats (void)
 		(long long) mono_wasm_jit_cha_retired_n [0], (long long) mono_wasm_jit_cha_retired_n [1], (long long) mono_wasm_jit_cha_retired_n [2],
 		(long long) mono_wasm_jit_cha_retired_n [3], mono_wasm_jit_cha_retired_hits, mono_class_cha_late_flips_compiling (),
 		mono_class_cha_late_flips (), mono_wasm_jit_cha_retired); }
+	{ extern int mono_wasm_jit_cha_dep; extern gint64 mono_wasm_jit_cha_dep_n [16]; extern gint32 mono_wasm_jit_cha_dep_exits;
+	  extern gint32 mono_wasm_jit_cha_flipw_n [3];
+	  /* MONO_WASM_JIT_CHA_DEP (mini-wasm.c, the counters' key there) */
+	  if (mono_wasm_jit_cha_dep)
+		printf ("[wasm-jit chadep] bodies split=%lld refused: EH=%lld lazy frame=%lld no liveness=%lld other=%lld | sites unreachable (guards kept)=%lld | "
+			"checks at entry=%lld after a call=%lld after another GC point=%lld in a poll=%lld | blocks split=%lld locals stored=%lld "
+			"spill slots=%lld G bytes=%lld | exits=%d (stats only) re-emissions asked=%lld | words retired=%d | flips waited=%d did not wait=%d "
+			"timed out=%d (cha_dep=%d)\n",
+			(long long) mono_wasm_jit_cha_dep_n [0], (long long) mono_wasm_jit_cha_dep_n [1], (long long) mono_wasm_jit_cha_dep_n [2],
+			(long long) mono_wasm_jit_cha_dep_n [3], (long long) mono_wasm_jit_cha_dep_n [4], (long long) mono_wasm_jit_cha_dep_n [12],
+			(long long) mono_wasm_jit_cha_dep_n [5], (long long) mono_wasm_jit_cha_dep_n [6], (long long) mono_wasm_jit_cha_dep_n [7],
+			(long long) mono_wasm_jit_cha_dep_n [8], (long long) mono_wasm_jit_cha_dep_n [9], (long long) mono_wasm_jit_cha_dep_n [10],
+			(long long) mono_wasm_jit_cha_dep_n [15], (long long) mono_wasm_jit_cha_dep_n [11], mono_wasm_jit_cha_dep_exits,
+			(long long) mono_wasm_jit_cha_dep_n [14], mono_class_cha_dep_retired (), mono_wasm_jit_cha_flipw_n [0],
+			mono_wasm_jit_cha_flipw_n [1], mono_wasm_jit_cha_flipw_n [2], mono_wasm_jit_cha_dep); }
 	{ extern int mono_wasm_jit_s2;
 	  printf ("[wasm-jit s2] sites=%lld entries=%lld full=%lld | unknown=%lld cold=%lld warm=%lld hot=%lld raised=%lld noprof=%lld budget_out=%lld inlined=%lld | ctx match=%lld miss=%lld (s2=%d)\n",
 		WJC_(WJC_S2_SITES), WJC_(WJC_S2_ENTRIES), WJC_(WJC_S2_FULL), WJC_(WJC_S2_UNKNOWN), WJC_(WJC_S2_COLD),

@@ -2902,6 +2902,218 @@ wj_dep_plan (MonoCompile *cfg, gboolean *need_entry, int *nmarks, int *nhandler)
 	return need;
 }
 
+/* MONO_WASM_JIT_CHA_DEP (mini-wasm.c): a flip point -- after it another thread's late CHA flip may have completed, because
+ * it can reach a drain point (a safepoint poll's helper, a GC-safe transition: wj_cha_flip_wait): an effective GC point.
+ * Not a raise, nor an explicit null check or an integer division, which raise through the shared throw blocks and call
+ * nothing on the path that continues: a raise never returns to a clause-free body. */
+static gboolean
+wj_cd_is_flip (MonoCompile *cfg, MonoInst *ins)
+{
+	switch (ins->opcode) {
+	case OP_CHECK_THIS:
+	case OP_IDIV: case OP_IDIV_UN: case OP_IREM: case OP_IREM_UN:
+	case OP_IDIV_IMM: case OP_IDIV_UN_IMM: case OP_IREM_IMM: case OP_IREM_UN_IMM:
+	case OP_LDIV: case OP_LDIV_UN: case OP_LREM: case OP_LREM_UN:
+		return FALSE;
+	default:
+		break;
+	}
+	return !wj_ins_is_raise (ins) && wj_ins_is_effective_gcpoint (cfg, ins);
+}
+
+/* MONO_WASM_JIT_CHA_DEP: BB's index among the body's N blocks (the emitter's bbidx), or -1 */
+static int
+wj_cd_bbidx (MonoBasicBlock *bb, MonoCompile *cfg, const int *bbidx, int N)
+{
+	int j;
+	if (!bb || bb->block_num < 0 || bb->block_num > (int) cfg->max_block_num)
+		return -1;
+	j = bbidx [bb->block_num];
+	return j >= 0 && j < N ? j : -1;
+}
+
+/* MONO_WASM_JIT_CHA_DEP: plan U's checks and split the IR so that each one is at a block's end. Sites are the guard word
+ * loads U reads as 0 (DZERO) and every instruction that reads their value, through copies: the check must come between
+ * the last flip point and the instruction that acts on the word, wherever a pass put the load. A flip point needs a check
+ * when a site is reachable from it before the next flip point, whose own check covers the site; the entry needs one when
+ * a site is reachable before any (*need_entry). Backward to a fixpoint, as wj_dep_plan, over every successor the emitter
+ * could take (out_bb, branch targets, the next block when the block has no terminator). Each planned flip point that is
+ * not its block's last instruction gets the rest of its block split off into a new block, its fallthrough successor, so U
+ * resumes in G at a block start. Returns the blocks whose end is a check (NULL: no site is reachable, nothing to check);
+ * *nsplit counts the blocks split off, *nflip the planned flip points. Before nvreg and any block numbering. */
+static GHashTable *
+wj_cd_plan_split (MonoCompile *cfg, GSList *dzero, gboolean *need_entry, int *nsplit, int *nflip)
+{
+	int nb = (int) cfg->max_block_num + 1, i, nv = (int) cfg->next_vreg;
+	guint8 *pin, *wv = (guint8 *) mono_mempool_alloc0 (cfg->mempool, nv > 0 ? nv : 1);
+	GHashTable *sites = g_hash_table_new (NULL, NULL), *need = g_hash_table_new (NULL, NULL), *blocks;
+	MonoBasicBlock *bb;
+	MonoInst *ins;
+	GSList *l;
+	gboolean changed = TRUE;
+	guint old_nbb;
+	int next_num;
+
+	for (bb = cfg->bb_entry; bb; bb = bb->next_bb)
+		if (bb->block_num >= nb)
+			nb = bb->block_num + 1;
+	pin = (guint8 *) mono_mempool_alloc0 (cfg->mempool, nb);
+
+	*need_entry = FALSE;
+	*nsplit = *nflip = 0;
+	for (l = dzero; l; l = l->next) {
+		MonoInst *di = (MonoInst *) l->data;
+		g_hash_table_insert (sites, di, di);
+		if (di->dreg >= 0 && di->dreg < nv)
+			wv [di->dreg] = 1;
+	}
+	while (changed) {   /* the word's readers, through copies */
+		changed = FALSE;
+		for (bb = cfg->bb_entry; bb; bb = bb->next_bb)
+			MONO_BB_FOR_EACH_INS (bb, ins) {
+				int srcs [MONO_MAX_SRC_REGS], ns = mono_inst_get_src_registers (ins, srcs), k;
+				for (k = 0; k < ns; ++k)
+					if (srcs [k] >= 0 && srcs [k] < nv && wv [srcs [k]]) {
+						if (!g_hash_table_lookup (sites, ins)) {
+							g_hash_table_insert (sites, ins, ins);
+							changed = TRUE;
+						}
+						if (MONO_IS_MOVE (ins) && ins->dreg >= 0 && ins->dreg < nv && !wv [ins->dreg]) {
+							wv [ins->dreg] = 1;
+							changed = TRUE;
+						}
+					}
+			}
+	}
+	changed = TRUE;
+	while (changed) {
+		changed = FALSE;
+		for (bb = cfg->bb_entry; bb; bb = bb->next_bb) {
+			int p = 0;
+			gboolean term = FALSE;
+			if (bb->block_num < 0 || bb->block_num >= nb)
+				continue;
+#define WJ_CD_SUCC(B) do { MonoBasicBlock *_sb = (B); if (_sb && _sb->block_num >= 0 && _sb->block_num < nb && pin [_sb->block_num]) p = 1; } while (0)
+			for (i = 0; i < bb->out_count; ++i)
+				WJ_CD_SUCC (bb->out_bb [i]);
+			MONO_BB_FOR_EACH_INS (bb, ins) {
+				if (MONO_IS_BRANCH_OP (ins) || MONO_IS_COND_BRANCH_OP (ins) || ins->opcode == OP_SWITCH || ins->opcode == OP_THROW ||
+				    ins->opcode == OP_RETHROW || ins->opcode == OP_NOT_REACHED || ins->opcode == OP_BR_REG || ins->opcode == OP_CALL_HANDLER)
+					term = TRUE;   /* wj_dep_liveness's WJ_DL_TERM */
+				if (ins->opcode == OP_BR) {
+					WJ_CD_SUCC (ins->inst_target_bb);
+				} else if (MONO_IS_COND_BRANCH_OP (ins)) {
+					WJ_CD_SUCC (ins->inst_true_bb);
+					WJ_CD_SUCC (ins->inst_false_bb);
+				} else if (ins->opcode == OP_SWITCH) {
+					guint us, unsw = GPOINTER_TO_UINT (ins->klass);
+					for (us = 0; us < unsw; ++us)
+						WJ_CD_SUCC (ins->inst_many_bb [us]);
+				}
+			}
+			if (!term)
+				WJ_CD_SUCC (bb->next_bb);
+#undef WJ_CD_SUCC
+			for (ins = bb->last_ins; ins; ins = ins->prev) {
+				if (g_hash_table_lookup (sites, ins)) {
+					p = 1;
+				} else if (wj_cd_is_flip (cfg, ins)) {
+					if (p)
+						g_hash_table_insert (need, ins, ins);
+					p = 0;
+				}
+			}
+			if (p && !pin [bb->block_num]) {
+				pin [bb->block_num] = 1;
+				changed = TRUE;
+			}
+		}
+	}
+	*need_entry = cfg->bb_entry && cfg->bb_entry->block_num >= 0 && cfg->bb_entry->block_num < nb && pin [cfg->bb_entry->block_num];
+	g_hash_table_destroy (sites);
+	if (!*need_entry && g_hash_table_size (need) == 0) {
+		g_hash_table_destroy (need);
+		return NULL;
+	}
+	blocks = g_hash_table_new (NULL, NULL);
+	/* A new block's number must be unused: after mono_bb_ordering num_bblocks counts the reachable blocks, and a live
+	 * block's number can be above it (mini-llvm.c rescans for the largest), while the backend indexes by block_num. */
+	old_nbb = cfg->num_bblocks;
+	next_num = (int) cfg->max_block_num;
+	for (bb = cfg->bb_entry; bb; bb = bb->next_bb)
+		if (bb->block_num >= next_num)
+			next_num = bb->block_num + 1;
+	for (bb = cfg->bb_entry; bb; bb = bb->next_bb) {
+		for (ins = bb->code; ins; ins = ins->next) {
+			MonoBasicBlock *nb2, **nout;
+			if (!g_hash_table_lookup (need, ins))
+				continue;
+			++*nflip;
+			g_hash_table_insert (blocks, bb, bb);
+			if (!ins->next)
+				break;   /* already its block's last: the check goes at the end */
+			/* nb2 takes the rest of bb and bb's successors; bb falls through to nb2 alone */
+			NEW_BBLOCK (cfg, nb2);
+			nb2->block_num = next_num++;
+			nb2->code = ins->next;
+			nb2->code->prev = NULL;
+			nb2->last_ins = bb->last_ins;
+			ins->next = NULL;
+			bb->last_ins = ins;
+			nb2->cil_code = bb->cil_code;
+			nb2->real_offset = bb->real_offset;
+			nb2->region = bb->region;
+			nb2->flags = bb->flags & ~BB_EXCEPTION_HANDLER;
+			nb2->nesting = bb->nesting;
+			nb2->idom = bb;
+			nb2->out_of_line = bb->out_of_line;
+			nb2->wasm_cold = bb->wasm_cold;
+			nb2->wasm_cha_fb = bb->wasm_cha_fb;
+			nb2->wasm_cold_tail = bb->wasm_cold_tail;
+			nb2->wasm_eh_pos = bb->wasm_eh_pos;
+			nb2->out_bb = bb->out_bb;
+			nb2->out_count = bb->out_count;
+			for (i = 0; i < nb2->out_count; ++i) {
+				MonoBasicBlock *sb = nb2->out_bb [i];
+				int k;
+				for (k = 0; sb && k < sb->in_count; ++k)
+					if (sb->in_bb [k] == bb)
+						sb->in_bb [k] = nb2;
+			}
+			nout = (MonoBasicBlock **) mono_mempool_alloc (cfg->mempool, sizeof (gpointer));
+			nout [0] = nb2;
+			bb->out_bb = nout;
+			bb->out_count = 1;
+			nb2->in_bb = (MonoBasicBlock **) mono_mempool_alloc (cfg->mempool, sizeof (gpointer));
+			nb2->in_bb [0] = bb;
+			nb2->in_count = 1;
+			nb2->next_bb = bb->next_bb;
+			bb->next_bb = nb2;
+			if (cfg->bb_exit == bb)
+				cfg->bb_exit = nb2;   /* not expected: the exit block holds no flip point */
+			++*nsplit;
+			break;   /* the outer walk reaches nb2 next */
+		}
+	}
+	if (*nsplit) {
+		/* NEW_BBLOCK counted each in num_bblocks; mono's teardown walks cfg->bblocks [0, num_bblocks) by dfn
+		 * (dominators.c clear_loops / clear_idominators), so each gets the entry after the last, and that dfn */
+		MonoBasicBlock **nbbs = (MonoBasicBlock **) mono_mempool_alloc0 (cfg->mempool, sizeof (gpointer) * (cfg->num_bblocks + 1));
+		int first = next_num - *nsplit, k = (int) old_nbb;
+		if (cfg->bblocks)
+			memcpy (nbbs, cfg->bblocks, sizeof (gpointer) * old_nbb);
+		for (bb = cfg->bb_entry; bb && k < (int) cfg->num_bblocks; bb = bb->next_bb)
+			if (bb->block_num >= first && bb->block_num < next_num) {
+				bb->dfn = k;
+				nbbs [k++] = bb;
+			}
+		cfg->bblocks = nbbs;
+		cfg->max_block_num = (guint) next_num;
+	}
+	g_hash_table_destroy (need);
+	return blocks;
+}
+
 /*
  * MONO_WASM_JIT_CHA_CENSUS & 2 (an instrument, mini-wasm.c): each CHA guard still in the IR, by its receiver's fact
  * (cfg->wasm_cha_recv, method-to-ir.c): returns ins -> fact + 1 (4 = other), adds the sites, and sets RK [0] / RK [1] to
@@ -3111,6 +3323,97 @@ wj_dep_emit_stores (WasmBuf *body, const guint64 *live, int W, int nwparams, con
 	}
 	return ns;
 }
+
+/* The wasm type of declared local L (not a parameter): the four groups in order, as wj_dep_emit_stores reads them */
+static WasmValtype
+wj_cd_local_type (int L, int nwparams, const WasmLocalGroup *groups)
+{
+	int x = L - nwparams;
+	if (x < (int) groups [0].count) return WASM_I32;
+	if ((x -= (int) groups [0].count) < (int) groups [1].count) return WASM_I64;
+	if ((x -= (int) groups [1].count) < (int) groups [2].count) return WASM_F32;
+	return WASM_F64;
+}
+
+/* MONO_WASM_JIT_CHA_DEP (mini-wasm.c): one of U's checks, where control goes on at block RESUME (an index into the
+ * body's blocks). If the dependency word at WORD is set, the activation moves to G:
+ *   - RESUME, then each local LIVE holds (W words) that is not a parameter, go to the spill area SPILL_BYTES below the
+ *     local BASE (U's frame base, where its callees put their frames and nothing is live at a check): RESUME at 0, local L
+ *     at OFF [L];
+ *   - unless IMETHOD is NULL, the first exit of this body asks for its re-emission (the one-shot word at FLAG_ADDR),
+ *     with s.p at the spill: the helper's frame goes below it, and a collection while it runs scans the spill with U's
+ *     frame, so a reference that only a local held stays pinned;
+ *   - `return_call` G with U's parameters (WASM_RELOC_AUX), which reloads the area before it calls anything.
+ * Returns the locals stored. */
+static int
+wj_cd_emit_check (WasmBuf *body, guint32 word, int resume, const guint64 *live, int W, int nwparams,
+                  const WasmLocalGroup *groups, const int *off, int spill_bytes, int base, int tmp, guint32 flag_addr,
+                  gpointer imethod, int reemit_ti)
+{
+	extern int mono_wasm_jit_branch_hints, mono_wasm_jit_stats;
+	extern gint32 mono_wasm_jit_cha_dep_exits;
+	extern void mono_wasm_jit_cha_dep_reemit (gpointer imethod);
+	int w, ns = 0, p;
+	guint16 o = wasm_origin_push (body, WJO_DISPATCH);
+	wasm_i32_const (body, 0);
+	wasm_op (body, WASM_OP_I32_LOAD); wasm_memarg (body, 2, word);
+	if (mono_wasm_jit_branch_hints)
+		wasm_hint (body, 0);
+	wasm_op (body, WASM_OP_IF); wasm_u8 (body, 0x40);
+	if (G_UNLIKELY (mono_wasm_jit_stats)) {   /* racy: a rate */
+		guint32 xa = (guint32) (gsize) &mono_wasm_jit_cha_dep_exits;
+		wasm_i32_const (body, 0); wasm_i32_const (body, 0);
+		wasm_op (body, WASM_OP_I32_LOAD); wasm_memarg (body, 2, xa);
+		wasm_i32_const (body, 1); wasm_op (body, WASM_OP_I32_ADD);
+		wasm_op (body, WASM_OP_I32_STORE); wasm_memarg (body, 2, xa);
+	}
+	wasm_op_local (body, WASM_OP_LOCAL_GET, (guint32) base);
+	wasm_i32_const (body, spill_bytes);
+	wasm_op (body, WASM_OP_I32_SUB);
+	wasm_op_local (body, WASM_OP_LOCAL_TEE, (guint32) tmp);
+	wasm_i32_const (body, resume);
+	wasm_op (body, WASM_OP_I32_STORE); wasm_memarg (body, 2, 0);
+	for (w = 0; live && w < W; ++w) {
+		guint64 z = live [w];
+		while (z) {
+			int L = w * 64 + __builtin_ctzll (z);
+			z &= z - 1;
+			if (L < nwparams || off [L] < 0)
+				continue;
+			wasm_op_local (body, WASM_OP_LOCAL_GET, (guint32) tmp);
+			wasm_op_local (body, WASM_OP_LOCAL_GET, (guint32) L);
+			switch (wj_cd_local_type (L, nwparams, groups)) {
+			case WASM_I64: wasm_op (body, WASM_OP_I64_STORE); wasm_memarg (body, 3, (guint32) off [L]); break;
+			case WASM_F32: wasm_op (body, WASM_OP_F32_STORE); wasm_memarg (body, 2, (guint32) off [L]); break;
+			case WASM_F64: wasm_op (body, WASM_OP_F64_STORE); wasm_memarg (body, 3, (guint32) off [L]); break;
+			default: wasm_op (body, WASM_OP_I32_STORE); wasm_memarg (body, 2, (guint32) off [L]); break;
+			}
+			ns++;
+		}
+	}
+	if (imethod) {
+		wasm_i32_const (body, 0);
+		wasm_op (body, WASM_OP_I32_LOAD); wasm_memarg (body, 2, flag_addr);
+		wasm_op (body, WASM_OP_I32_EQZ);
+		wasm_op (body, WASM_OP_IF); wasm_u8 (body, 0x40);
+		wasm_i32_const (body, 0); wasm_i32_const (body, 1);
+		wasm_op (body, WASM_OP_I32_STORE); wasm_memarg (body, 2, flag_addr);
+		wasm_op_local (body, WASM_OP_LOCAL_GET, (guint32) tmp);
+		wasm_op (body, WASM_OP_GLOBAL_SET); wasm_uleb (body, 0);   /* s.p: not wj_emit_sp_sync's frame base */
+		wasm_i32_const (body, (gint32) (gsize) imethod);
+		{ guint16 _o = wasm_origin_push (body, WJO_HELPER_CALL);
+		  wasm_reloc (body, WASM_RELOC_HELPER, (guint32) reemit_ti, (guint32) (gsize) mono_wasm_jit_cha_dep_reemit, NULL);
+		  wj_site_link_reloc (body, 0);
+		  wasm_origin_pop (body, _o); }
+		wasm_op (body, WASM_OP_END);
+	}
+	for (p = 0; p < nwparams; ++p)
+		wasm_op_local (body, WASM_OP_LOCAL_GET, (guint32) p);
+	wasm_reloc (body, WASM_RELOC_AUX, 0, 0, NULL);
+	wasm_op (body, WASM_OP_END);
+	wasm_origin_pop (body, o);
+	return ns;
+}
 #endif
 
 #define WJ_EMIT_DEP_CHECK(LIVE) do { \
@@ -3208,7 +3511,24 @@ mono_wasm_emit_method (MonoCompile *cfg)
 	int wj_dep_W G_GNUC_UNUSED = 0, wj_dep_nloc G_GNUC_UNUSED = 0;
 	GHashTable *wj_dep_need = NULL;   /* ... & 4: the calls whose return needs the check (wj_dep_plan); NULL = after every call */
 	gboolean wj_dep_entry = FALSE;    /* ... & 4: and the entry */
+	/* MONO_WASM_JIT_CHA_DEP (mini-wasm.c): this body is U and G; the pass (0 U, 1 G, 2 both done); U's checks: at entry, at
+	 * the end of these blocks (each ends in a planned flip point; a poll's is inside its slow path, wj_cd_polled), the word
+	 * they read; the guard word loads U reads as 0, and their IR while it does; the spill: each local's offset in it (-1:
+	 * not spilled), its size, the locals each block has live in (wj_cd_W words a block) and the union G reloads; U's buffer
+	 * while G is emitted, then G's */
+	gboolean wj_cd_on = FALSE, wj_cd_entry = FALSE, wj_cd_edge = FALSE, wj_cd_polled = FALSE;
+	int wj_cd_pass = 0, wj_cd_nsplit = 0, wj_cd_nflip = 0, wj_cd_nzl = 0, wj_cd_W = 0, wj_cd_bytes = 0, wj_cd_reemit_ti = -1;
+	int wj_cd_skind = 0;
+	guint32 wj_cd_word = 0;
+	GHashTable *wj_cd_blocks = NULL;
+	MonoInst **wj_cd_zl = NULL, *wj_cd_zsave = NULL;
+	int *wj_cd_off = NULL;
+	guint64 *wj_cd_lin = NULL, *wj_cd_all = NULL, *wj_cd_tmp = NULL;
+	WasmBuf wj_cd_u, wj_cd_g;
+	memset (&wj_cd_u, 0, sizeof (wj_cd_u));
+	memset (&wj_cd_g, 0, sizeof (wj_cd_g));
 #endif
+	guint32 wj_cd_glen = 0;   /* MONO_WASM_JIT_CHA_DEP: G's bytes, which the tier-2 size cap does not count (V8 compiles G lazily) */
 	MonoMethodSignature *sig = mono_method_signature_internal (cfg->method);
 	/* MONO_WASM_JIT_SELECT: before next_vreg is read below, so its temps and conditions are ordinary vregs. S4 runs first
 	 * when it applies to this tier: it turns an arm's reload (javac's `c ? a.f : b.f` re-reads the field) into a move, which
@@ -3232,6 +3552,33 @@ mono_wasm_emit_method (MonoCompile *cfg)
 	{ extern int mono_wasm_jit_fill;
 	  if (mono_wasm_jit_fill > 0)
 		wj_fill_run (cfg); }
+#ifdef HOST_BROWSER
+	/* MONO_WASM_JIT_CHA_DEP (mini-wasm.c): plan U's checks and split the IR after each planned flip point, after the last
+	 * readers of mono's loop info (S4, bchain, fill) and before anything numbers the blocks. Whether the body is split for
+	 * good is decided at the prologue, once its frame is known; until then the guards stay guards. */
+	if (G_UNLIKELY (cfg->wasm_cha_dep_word != NULL) && cfg->wasm_cha_dzero) {
+		extern gint64 mono_wasm_jit_cha_dep_n [16];
+		extern int mono_wasm_jit_outline_census, mono_wasm_jit_sp_arg;
+		const char *why = NULL;
+		if (cfg->header && cfg->header->num_clauses) {
+			mono_atomic_inc_i64 (&mono_wasm_jit_cha_dep_n [1]);
+		} else if (cfg->wasm_osr_entry) {
+			why = "an OSR body";   /* not expected: mini.c reads no word for one */
+		} else if (mono_wasm_jit_sp_arg < 2) {
+			why = "MONO_WASM_JIT_SP_ARG < 2";
+		} else if (mono_wasm_jit_outline_census) {
+			why = "the outline census";
+		} else {
+			wj_cd_blocks = wj_cd_plan_split (cfg, cfg->wasm_cha_dzero, &wj_cd_entry, &wj_cd_nsplit, &wj_cd_nflip);
+			if (!wj_cd_blocks)
+				mono_atomic_inc_i64 (&mono_wasm_jit_cha_dep_n [12]);
+			else
+				wj_cd_on = TRUE;
+		}
+		if (why && mono_atomic_inc_i64 (&mono_wasm_jit_cha_dep_n [4]) <= 8)
+			printf ("[wasm-jit chadep] refused %s: %s\n", cfg->method ? cfg->method->name : "?", why);
+	}
+#endif
 	int nvreg = cfg->next_vreg;
 	int nargs = sig->hasthis + sig->param_count;
 	WasmValtype *vt = (WasmValtype *) mono_mempool_alloc0 (cfg->mempool, sizeof (WasmValtype) * nvreg);
@@ -3264,7 +3611,7 @@ mono_wasm_emit_method (MonoCompile *cfg)
 	WjSwInl *wj_sw_tab = NULL;
 	WjSwRange *wj_sw_ranges = NULL;
 	int wj_sw_n = 0;
-	WasmSites *wj_sw_sites [1] = { NULL };
+	WasmSites *wj_sw_sites [2] = { NULL, NULL };   /* [1]: G's (MONO_WASM_JIT_CHA_DEP) */
 #ifdef HOST_BROWSER
 	WjOc *wj_oc = NULL;   /* MONO_WASM_JIT_OUTLINE_CENSUS state for this compile, NULL when off */
 #endif
@@ -6764,12 +7111,111 @@ co_ranges_done:
 		wasm_eh_region_open (&body);   /* loop $outer ; block $lp (result i32) ; try_table (catch x.e -> $lp) */
 	}
 #ifdef HOST_BROWSER
+	/* MONO_WASM_JIT_CHA_DEP (mini-wasm.c): split for good, or not at all. G runs on U's frame, so the frame must exist from
+	 * U's prologue (no lazy frame) and no landing pad may re-enter U; the spill needs each resume block's live-in locals.
+	 * A refused body keeps its guards (its split blocks are only blocks). */
+#define WJ_CD_RESUME(BB) (((BB) == cfg->bb_exit || !(BB)->next_bb) ? -1 : \
+	wj_cd_bbidx ((cfg_sorted && (BB)->out_count == 1) ? (BB)->out_bb [0] : (BB)->next_bb, cfg, bbidx, N))
+	if (G_UNLIKELY (wj_cd_on)) {
+		extern gint64 mono_wasm_jit_cha_dep_n [16];
+		const char *why = NULL;
+		int nloc = nwparams + (int) (groups [0].count + groups [1].count + groups [2].count + groups [3].count);
+		guint64 *lout = NULL;
+		if (eh_on) {
+			why = "an EH frame";
+		} else if (lazy_ref_frame || lazy_cold_frame) {
+			mono_atomic_inc_i64 (&mono_wasm_jit_cha_dep_n [2]);
+			wj_cd_on = FALSE;
+		} else if (sp_param_idx < 0 || !cfg->wasm_jit_caller_imethod) {
+			why = sp_param_idx < 0 ? "no frame-base parameter" : "no InterpMethod";
+		} else if (!(wj_cd_lin = wj_dep_liveness (cfg, N, bbidx, nvreg, li, nloc, &lc, &wj_cd_W, &lout))) {
+			mono_atomic_inc_i64 (&mono_wasm_jit_cha_dep_n [3]);
+			wj_cd_on = FALSE;
+		} else {
+			MonoBasicBlock *cb;
+			int ci = 0, slot = 0, L, rv = cfg->ret ? cfg->ret->dreg : -1;
+			WasmFuncType _st;
+			int _sk;
+			wj_cd_all = (guint64 *) mono_mempool_alloc0 (cfg->mempool, sizeof (guint64) * wj_cd_W);
+			wj_cd_tmp = (guint64 *) mono_mempool_alloc0 (cfg->mempool, sizeof (guint64) * wj_cd_W);
+			wj_cd_off = (int *) mono_mempool_alloc (cfg->mempool, sizeof (int) * (nloc > 0 ? nloc : 1));
+			for (L = 0; L < nloc; ++L)
+				wj_cd_off [L] = -1;
+#define WJ_CD_OR(J) do { int _j = (J), _w; if (_j >= 0 && _j < N) \
+		for (_w = 0; _w < wj_cd_W; ++_w) wj_cd_all [_w] |= wj_cd_lin [(gsize) _j * wj_cd_W + _w]; } while (0)
+			for (cb = cfg->bb_entry; cb && ci < N; cb = cb->next_bb, ++ci)
+				if (g_hash_table_lookup (wj_cd_blocks, cb)) {
+					if (WJ_CD_RESUME (cb) < 0)
+						why = "a check with nowhere to resume";
+					WJ_CD_OR (WJ_CD_RESUME (cb));
+				}
+			if (wj_cd_entry)
+				WJ_CD_OR (wj_cd_bbidx (cfg->bb_entry, cfg, bbidx, N));
+#undef WJ_CD_OR
+			/* the epilogue reads cfg->ret's local outside the IR, so the liveness does not see it: every exit stores it */
+			if (rv >= 0 && rv < nvreg && !(lc.addrslot && lc.addrslot [rv] >= 0) &&
+			    !(lc.refslot && lc.refslot [rv] >= 0 && !(lc.ref_wt && lc.ref_wt [rv])) && li [rv] >= 0 && li [rv] < nloc)
+				wj_cd_all [li [rv] >> 6] |= 1ULL << (li [rv] & 63);
+			for (L = 0; L < nloc; ++L)
+				if (L >= nwparams && (wj_cd_all [L >> 6] & (1ULL << (L & 63))))
+					wj_cd_off [L] = 8 + 8 * slot++;
+			wj_cd_bytes = (8 + 8 * slot + 15) & ~15;
+			if (why) {
+				/* below */
+			} else if (wj_cd_bytes > 8192) {
+				why = "a spill over 8 KB";
+			} else {
+				rv = (rv >= 0 && rv < nvreg && li [rv] >= 0 && li [rv] < nloc && wj_cd_off [li [rv]] >= 0) ? li [rv] : -1;
+				for (L = 0; L < wj_cd_W; ++L)   /* from here wj_cd_all is the ret bit alone, ORed into each exit's set */
+					wj_cd_all [L] = 0;
+				if (rv >= 0)
+					wj_cd_all [rv >> 6] |= 1ULL << (rv & 63);
+				memset (&_st, 0, sizeof (_st)); _st.params [0] = WASM_I32; _st.nparams = 1; _st.ret = WASM_VOID;
+				for (_sk = 0; _sk < nextra; ++_sk) if (functype_eq (&extra_types [_sk], &_st)) { wj_cd_reemit_ti = ti_base + _sk; break; }
+				if (wj_cd_reemit_ti < 0) {
+					if (nextra >= WJ_EXTRA_TYPES_MAX) { fail = "too many callee types"; goto done; }
+					extra_types [nextra] = _st; wj_cd_reemit_ti = ti_base + nextra++;
+				}
+				if (!cfg->wasm_cha_retired_flag)
+					cfg->wasm_cha_retired_flag = g_new0 (gint32, 1);   /* leaked: the body bakes its address for good */
+				wj_cd_word = (guint32) (gsize) cfg->wasm_cha_dep_word;
+				uses_calls = TRUE;
+				mono_atomic_add_i64 (&mono_wasm_jit_cha_dep_n [15], slot);
+				mono_atomic_add_i64 (&mono_wasm_jit_cha_dep_n [9], wj_cd_nsplit);
+			}
+		}
+		if (why) {
+			if (mono_atomic_inc_i64 (&mono_wasm_jit_cha_dep_n [4]) <= 8)
+				printf ("[wasm-jit chadep] refused %s: %s\n", mname ? mname : "?", why);
+			wj_cd_on = FALSE;
+		}
+	}
+	/* ... U's check of the word, where control goes on at block index RESUME (U's pass only) */
+#define WJ_CD_CHECK(RESUME) do { \
+	int _r = (RESUME), _w; \
+	extern gint64 mono_wasm_jit_cha_dep_n [16]; \
+	extern int mono_wasm_jit_cha_dep; \
+	g_assert (_r >= 0 && _r < N); \
+	for (_w = 0; _w < wj_cd_W; ++_w) \
+		wj_cd_tmp [_w] = wj_cd_lin [(gsize) _r * wj_cd_W + _w] | wj_cd_all [_w]; \
+	mono_atomic_add_i64 (&mono_wasm_jit_cha_dep_n [10], \
+		wj_cd_emit_check (&body, wj_cd_word, _r, wj_cd_tmp, wj_cd_W, nwparams, groups, wj_cd_off, wj_cd_bytes, \
+			framebytes > 0 ? refbase_idx : sp_param_idx, rtmp_idx, (guint32) (gsize) cfg->wasm_cha_retired_flag, \
+			mono_wasm_jit_cha_dep == 2 ? NULL : cfg->wasm_jit_caller_imethod, wj_cd_reemit_ti)); \
+} while (0)
+	if (G_UNLIKELY (wj_cd_on) && wj_cd_entry) {
+		extern gint64 mono_wasm_jit_cha_dep_n [16];
+		WJ_CD_CHECK (wj_cd_bbidx (cfg->bb_entry, cfg, bbidx, N));
+		mono_atomic_inc_i64 (&mono_wasm_jit_cha_dep_n [5]);
+	}
 	if (G_UNLIKELY (wj_dep_addr != 0) && wj_dep_entry) {   /* MONO_WASM_JIT_CHA_DEPCHK & 4: an elided site before any call */
 		extern gint32 mono_wasm_jit_cha_depchk_entries;
 		WJ_DEP_LIVE_ENSURE ();
 		WJ_EMIT_DEP_CHECK (wj_dep_lin);   /* & 32: the entry block's live-ins */
 		mono_atomic_inc_i32 (&mono_wasm_jit_cha_depchk_entries);
 	}
+	/* MONO_WASM_JIT_CHA_DEP: G's pass starts here, after its own prologue (below, where U's ends), with the throw blocks */
+wj_cd_again:
 #endif
 	wasm_origin_push (&body, WJO_DISPATCH);
 	/*
@@ -6884,7 +7330,11 @@ co_ranges_done:
 	 * continuation). The per-bb write of the block's own index in an EH method is not a dispatch: the landing pad
 	 * reads it, and every branch to the dispatcher writes $blk first. A value outside the table traps. */
 	{ extern int mono_wasm_jit_sparse_dispatch;
-	  if (mono_wasm_jit_sparse_dispatch && !skip_dispatch && N > 1) {
+	  gboolean sparse_ok = TRUE;
+#ifdef HOST_BROWSER
+	  sparse_ok = wj_cd_pass == 0;   /* not in G (MONO_WASM_JIT_CHA_DEP): its prologue dispatches to whichever block U left at */
+#endif
+	  if (mono_wasm_jit_sparse_dispatch && !skip_dispatch && N > 1 && sparse_ok) {
 		MonoBasicBlock *_b; MonoInst *_in; int _i = 0, _k;
 #define WJ_DISP_IDX(BB) (((BB) && (BB)->block_num >= 0 && (BB)->block_num <= (int) cfg->max_block_num) ? bbidx [(BB)->block_num] : -1)
 		disp_id = (int *) mono_mempool_alloc (cfg->mempool, sizeof (int) * N);
@@ -7353,6 +7803,29 @@ wj_ug_again:
 		} \
 	} while (0)
 
+#ifdef HOST_BROWSER
+	if (G_UNLIKELY (wj_cd_on) && wj_cd_pass == 0) {
+		/* MONO_WASM_JIT_CHA_DEP: U reads each guard word as 0 (whatever a pass made of the load, its dreg is the word), from
+		 * here only: every analysis above saw the IR G runs. Restored at the switch to G. */
+		extern gint64 mono_wasm_jit_cha_dep_n [16];
+		GSList *zl;
+		int nz = g_slist_length (cfg->wasm_cha_dzero);
+		wj_cd_zl = (MonoInst **) mono_mempool_alloc0 (cfg->mempool, sizeof (gpointer) * (nz ? nz : 1));
+		wj_cd_zsave = (MonoInst *) mono_mempool_alloc0 (cfg->mempool, sizeof (MonoInst) * (nz ? nz : 1));
+		for (zl = cfg->wasm_cha_dzero; zl; zl = zl->next) {
+			MonoInst *zi = (MonoInst *) zl->data;
+			if (zi->opcode == OP_NOP || zi->opcode == OP_ICONST || zi->dreg < 0)
+				continue;
+			wj_cd_zsave [wj_cd_nzl] = *zi;
+			wj_cd_zl [wj_cd_nzl++] = zi;
+			zi->opcode = OP_ICONST;
+			zi->inst_c0 = 0;
+			zi->sreg1 = zi->sreg2 = -1;
+			zi->type = STACK_I4;
+		}
+		mono_atomic_inc_i64 (&mono_wasm_jit_cha_dep_n [0]);
+	}
+#endif
 	i = 0;
 	int sl_ord = 0;   /* running ins ordinal, mirroring the SLOTLIVE walk exactly (same bb/ins iteration) */
 #ifdef HOST_BROWSER
@@ -7393,6 +7866,7 @@ wj_ug_again:
 		gboolean terminated = FALSE;
 		wasm_origin_push (&body, WJO_DISPATCH);   /* this bb's label ends / loop headers, until its first ins */
 #ifdef HOST_BROWSER
+		wj_cd_polled = FALSE;
 		WJ_COLD_ACCOUNT ();
 		wj_cold_cls = wj_bb_cold_class (bb);
 		if (G_UNLIKELY (wj_oc != NULL)) {
@@ -8444,6 +8918,14 @@ wj_ug_again:
 							wj_emit_helper_call (&body, (gpointer) &mono_wasm_jit_safepoint_poll, (guint32) pti);
 					}
 					RELEASE_LAZY_REF_FRAME ();
+					if (G_UNLIKELY (wj_cd_on) && wj_cd_pass == 0 && !ins->next && g_hash_table_lookup (wj_cd_blocks, bb)) {
+						/* MONO_WASM_JIT_CHA_DEP: a planned poll ends its block (wj_cd_plan_split), and only its helper can
+						 * drain: the check goes here, off the loop's path, and the block's end has none */
+						extern gint64 mono_wasm_jit_cha_dep_n [16];
+						WJ_CD_CHECK (WJ_CD_RESUME (bb));
+						mono_atomic_inc_i64 (&mono_wasm_jit_cha_dep_n [8]);
+						wj_cd_polled = TRUE;
+					}
 					wasm_op (&body, WASM_OP_END);
 				}
 #endif
@@ -12693,6 +13175,12 @@ vcall_compact_done:   /* typed-spindle C1: a compact site skips straight here, i
 			mono_atomic_inc_i32 (&mono_wasm_jit_cha_depchk_sites);
 			wj_dep_after_call = 0;
 		}
+		if (G_UNLIKELY (wj_cd_on) && wj_cd_pass == 0 && !terminated && !wj_cd_polled && g_hash_table_lookup (wj_cd_blocks, bb)) {
+			/* MONO_WASM_JIT_CHA_DEP: a planned flip point ends this block; U goes on where the fallthrough goes */
+			extern gint64 mono_wasm_jit_cha_dep_n [16];
+			WJ_CD_CHECK (WJ_CD_RESUME (bb));
+			mono_atomic_inc_i64 (&mono_wasm_jit_cha_dep_n [bb->last_ins && MONO_IS_CALL (bb->last_ins) ? 6 : 7]);
+		}
 #endif
 		if (!terminated) {
 			wasm_origin_push (&body, (bb == cfg->bb_exit || !bb->next_bb) ? WJO_RETURN : WJO_BB_FALL);
@@ -12989,10 +13477,107 @@ wj_ug_done:
 	if (G_UNLIKELY (wj_sp_unset)) { fail = "sp out local unset"; goto done; }
 
 #ifdef HOST_BROWSER
+	if (G_UNLIKELY (wj_cd_on) && wj_cd_pass == 0) {
+		/* MONO_WASM_JIT_CHA_DEP: U is done. G, a second function of this module with U's type and locals, is the same IR
+		 * with the guard words real, in the dispatch form (each resume block is entered from its prologue), its edges
+		 * unrecorded (B4 would weigh each call site twice), and without LCSE (lcse is NULL from here: a value it carried
+		 * into a block G enters from its prologue was never loaded in G). Its prologue recomputes U's frame locals from
+		 * the same frame-base parameter, zeroes and copies nothing (the frame is U's, still live), reloads the spill
+		 * (before anything can call: it lies where callees put their frames) and dispatches. */
+		extern int mono_wasm_jit_origin, mono_wasm_jit_ic_remat;
+		int _k, L, nloc = nwparams + (int) (groups [0].count + groups [1].count + groups [2].count + groups [3].count);
+		wj_cd_u = body;
+		wasm_buf_init (&body);
+		wasm_buf_init_relocs (&body);
+		if (G_UNLIKELY (mono_wasm_jit_origin)) {
+			wasm_origins_init (&body);
+			wj_origin_methods (&body, cfg);
+			wasm_origin_set (&body, WJO_PROLOGUE, 0, -1, 0xFFFF);
+		}
+		for (_k = 0; _k < wj_cd_nzl; ++_k) {
+			MonoInst *_di = wj_cd_zl [_k], *_dn = _di->next, *_dp = _di->prev;
+			*_di = wj_cd_zsave [_k];
+			_di->next = _dn; _di->prev = _dp;
+		}
+		wj_cd_nzl = 0;
+		wj_cd_pass = 1;
+		wj_cd_edge = wj_edge_on;
+		wj_edge_on = FALSE;
+		wj_cd_skind = structured_cfg_kind;
+		structured_cfg_kind = WJ_CFG_DISPATCH;
+		disp_id = NULL;
+		disp_n = 0;
+		wasm_origin_push (&body, WJO_FRAME);
+		if (framebytes > 0) {
+			wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) sp_param_idx);
+			wasm_op_local (&body, WASM_OP_LOCAL_TEE, (guint32) spentry_idx);
+			wasm_i32_const (&body, framebytes);
+			wasm_op (&body, WASM_OP_I32_SUB);
+			wasm_i32_const (&body, -16);
+			wasm_op (&body, WASM_OP_I32_AND);
+			wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) refbase_idx);
+			if (naddrbytes > 0) {
+				wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx);
+				wasm_i32_const (&body, refbytes_al);
+				wasm_op (&body, WASM_OP_I32_ADD);
+				wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) addrbase_idx);
+			}
+		}
+		wasm_origin_push (&body, WJO_IC_PROLOGUE);
+		if (has_vcall && !mono_wasm_jit_ic_remat) {   /* as U's prologue */
+			wasm_op (&body, WASM_OP_GLOBAL_GET); wasm_uleb (&body, 3);
+			wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) vpic_ptr_idx);
+			wasm_op (&body, WASM_OP_GLOBAL_GET); wasm_uleb (&body, 4);
+			wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 0);
+			wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) vpic_capval_idx);
+			wasm_op (&body, WASM_OP_GLOBAL_GET); wasm_uleb (&body, 5);
+			wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) dpic_ptr_idx);
+			wasm_op (&body, WASM_OP_GLOBAL_GET); wasm_uleb (&body, 6);
+			wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 0);
+			wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) dpic_capval_idx);
+		}
+		if (actw_idx >= 0) {
+			wasm_op (&body, WASM_OP_GLOBAL_GET); wasm_uleb (&body, 9);
+			wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) actw_idx);
+		}
+		wasm_origin_push (&body, WJO_FRAME);
+		wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) (framebytes > 0 ? refbase_idx : sp_param_idx));
+		wasm_i32_const (&body, wj_cd_bytes);
+		wasm_op (&body, WASM_OP_I32_SUB);
+		wasm_op_local (&body, WASM_OP_LOCAL_TEE, (guint32) rtmp_idx);
+		wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 0);
+		wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) dispatch_idx);
+		for (L = nwparams; L < nloc; ++L) {
+			if (wj_cd_off [L] < 0)
+				continue;
+			wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) rtmp_idx);
+			switch (wj_cd_local_type (L, nwparams, groups)) {
+			case WASM_I64: wasm_op (&body, WASM_OP_I64_LOAD); wasm_memarg (&body, 3, (guint32) wj_cd_off [L]); break;
+			case WASM_F32: wasm_op (&body, WASM_OP_F32_LOAD); wasm_memarg (&body, 2, (guint32) wj_cd_off [L]); break;
+			case WASM_F64: wasm_op (&body, WASM_OP_F64_LOAD); wasm_memarg (&body, 3, (guint32) wj_cd_off [L]); break;
+			default: wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, (guint32) wj_cd_off [L]); break;
+			}
+			wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) L);
+		}
+		goto wj_cd_again;
+	}
+	if (G_UNLIKELY (wj_cd_on) && wj_cd_pass == 1) {
+		extern gint64 mono_wasm_jit_cha_dep_n [16];
+		wj_cd_g = body;
+		body = wj_cd_u;
+		memset (&wj_cd_u, 0, sizeof (wj_cd_u));
+		wj_cd_pass = 2;
+		wj_edge_on = wj_cd_edge;
+		structured_cfg_kind = wj_cd_skind;
+		wj_cd_glen = wj_cd_g.len;
+		mono_atomic_add_i64 (&mono_wasm_jit_cha_dep_n [11], wj_cd_g.len);
+	}
 	if (G_UNLIKELY (wj_oc != NULL))
 		wj_oc_finish (cfg, wj_oc, body.len, mname);
 #endif
 #undef GOTO
+#undef WJ_CD_CHECK
+#undef WJ_CD_RESUME
 #undef WJ_HAS_THROW
 #undef WJ_THROW_BR
 #undef WJ_OC_THROWBR
@@ -13119,6 +13704,9 @@ wj_ug_done:
 #endif
 			am [0].f_body = &body;
 			am [0].e_body = &ethunk;
+#ifdef HOST_BROWSER
+			am [0].g_body = wj_cd_g.len ? &wj_cd_g : NULL;   /* MONO_WASM_JIT_CHA_DEP */
+#endif
 			am [0].param_types = param_types;
 			am [0].nparams = (guint32) nwparams;
 			am [0].ret_type = ret_vt;
@@ -13207,6 +13795,13 @@ wj_ug_done:
 				wj_stored_body->nglobals = nmglobals;
 				wj_stored_body->t1down = cfg->wasm_jit_t1_down;
 				wj_stored_body->body_imethod = cfg->wasm_jit_caller_imethod;
+#ifdef HOST_BROWSER
+				if (wj_cd_g.len) {   /* MONO_WASM_JIT_CHA_DEP: G is re-framed with U */
+					wj_stored_body->g_body = wj_cd_g;
+					memset (&wj_cd_g, 0, sizeof (wj_cd_g));
+					wasm_buf_shrink (&wj_stored_body->g_body);
+				}
+#endif
 				if (wj_sw_tab) {
 					wj_stored_body->sw_inl = (WjSwInl *) g_memdup (wj_sw_tab, (guint) (sizeof (WjSwInl) * (gsize) (wj_sw_n + 1)));
 					wj_stored_body->sw_ninl = wj_sw_n;
@@ -13225,6 +13820,7 @@ wj_ug_done:
 	   * census's counters (MONO_WASM_JIT_SITE_COUNT): a census must not downgrade what an uncounted run promotes */
 	  guint32 cap_len = out.len - MIN (out.len, wasm_last_origin_section_len);
 	  cap_len -= MIN (cap_len, wj_site_bytes);
+	  cap_len -= MIN (cap_len, wj_cd_glen);   /* MONO_WASM_JIT_CHA_DEP: G compiles lazily, if ever (its body bytes, not its entry) */
 #ifdef HOST_BROWSER
 	  if (G_UNLIKELY (wj_oc != NULL) && !fail)
 		wj_oc_method (wj_oc, cap_len, mono_wasm_jit_t2_max_body, cfg->wasm_jit_tier >= 2 && mono_wasm_jit_t2_max_body > 0 &&
@@ -13362,9 +13958,10 @@ wj_ug_done:
 			/* R516: what a V8 frame in this module is -- method, and the InterpMethod its IL came from -- for the
 			 * stack walk, keyed by the payload every instantiation of these bytes is handed. */
 			{ const void *swi = wj_sw_tab;
+			  const guint8 has_g = wj_cd_glen > 0;
 			  mono_wasm_stackwalk_module_note (payload, 1, &cfg->method, (gpointer const *) &cfg->wasm_jit_caller_imethod,
 			                                   (const WasmSites *const *) wj_sw_sites, &swi, &wj_sw_n,
-			                                   (const guint8 *) cached, (int) out.len); }
+			                                   has_g ? &has_g : NULL, (const guint8 *) cached, (int) out.len); }
 			/* Validate by instantiating once on THIS thread (also populates this thread's table).
 			 * If the module is invalid (a codegen bug for some opcode shape), bail to the interpreter
 			 * here rather than letting another thread trap on a placeholder slot at invoke time. */
@@ -13538,6 +14135,22 @@ done:
 	}
 	if (wj_cha_rcls)
 		g_hash_table_destroy (wj_cha_rcls);
+#ifdef HOST_BROWSER
+	{   /* MONO_WASM_JIT_CHA_DEP: a compile that failed in U leaves the IR as it found it; and either pass's buffer */
+		int _k;
+		for (_k = 0; _k < wj_cd_nzl; ++_k) {
+			MonoInst *_di = wj_cd_zl [_k], *_dn = _di->next, *_dp = _di->prev;
+			*_di = wj_cd_zsave [_k];
+			_di->next = _dn; _di->prev = _dp;
+		}
+		if (wj_cd_blocks)
+			g_hash_table_destroy (wj_cd_blocks);
+		if (wj_cd_u.data)
+			wasm_buf_free (&wj_cd_u);
+		if (wj_cd_g.data)
+			wasm_buf_free (&wj_cd_g);
+	}
+#endif
 	wj_sp_out_local = wj_sp_saved_local;
 	wj_sp_sync_on = wj_sp_saved_sync;
 	wj_sp_unset = wj_sp_saved_unset;
@@ -13550,6 +14163,7 @@ done:
 	g_free (wj_sw_tab);
 	g_free (wj_sw_ranges);
 	wasm_sites_free (wj_sw_sites [0]);
+	wasm_sites_free (wj_sw_sites [1]);
 #ifdef HOST_BROWSER
 	if (wj_oc)
 		g_free (wj_oc->log.v);

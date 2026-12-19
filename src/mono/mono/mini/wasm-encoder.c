@@ -462,6 +462,13 @@ wasm_body_serialize (const WasmBuf *src, const WasmRelocFix *fix, guint32 ti_bas
 			wasm_op (out, WASM_OP_CALL);
 			wasm_uleb (out, fix [k].idx);
 			break;
+		case WASM_RELOC_AUX:
+			/* MONO_WASM_JIT_CHA_DEP: a guard-free body handing its activation to its guarded twin, framed with it */
+			g_assert (fix [k].form == WASM_FORM_LOCAL);
+			wasm_site_note (out, base, r, key);
+			wasm_op (out, WASM_OP_RETURN_CALL);
+			wasm_uleb (out, fix [k].idx);
+			break;
 		default:
 			if (fix [k].form == WASM_FORM_LOCAL_GUARDED) {
 				/* plan2x S1. The arguments are already on the stack; the callee's functype (ti) is the `if`'s
@@ -980,6 +987,30 @@ wasm_module_assemble (const WasmAsmMember *members, guint32 nmembers, guint32 ne
 	wasm_module_assemble_ex (members, nmembers, nexport, import_table, import_eh_tag, eh_type_idx, fimports, nfimports, 0, out);
 }
 
+/* The k-th body with locals and side tables (hints, origins) in function-index order: the N methods, then the guarded
+ * twins (MONO_WASM_JIT_CHA_DEP). Sets its member and its function index above the imports; NULL past the last. */
+static const WasmBuf *
+asm_method_body (const WasmAsmMember *members, guint32 nmembers, guint32 k, guint32 *member, guint32 *fidx)
+{
+	guint32 i, r = nmembers;
+	if (k < nmembers) {
+		*member = k;
+		*fidx = k;
+		return members [k].f_body;
+	}
+	for (i = 0; i < nmembers; ++i) {
+		if (!members [i].g_body)
+			continue;
+		if (r == k) {
+			*member = i;
+			*fidx = nmembers * 2 + (k - nmembers);
+			return members [i].g_body;
+		}
+		r++;
+	}
+	return NULL;
+}
+
 void
 wasm_module_assemble_ex (const WasmAsmMember *members, guint32 nmembers, guint32 nexport,
                          gboolean import_table, gboolean import_eh_tag, guint32 eh_type_idx,
@@ -990,7 +1021,7 @@ wasm_module_assemble_ex (const WasmAsmMember *members, guint32 nmembers, guint32
 	static const guint8 header [8] = { 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 };
 	static const WasmLocalGroup no_locals [1] = { { WASM_I32, 0 } };
 	WasmBuf sec;
-	guint32 i, j, base;
+	guint32 i, j, base, ng = 0;
 
 	g_assert (nmembers > 0);
 	g_assert (nexport > 0 && nexport <= nmembers);
@@ -1017,13 +1048,19 @@ wasm_module_assemble_ex (const WasmAsmMember *members, guint32 nmembers, guint32
 
 	emit_import_section (out, import_table, import_eh_tag, eh_type_idx, fimports, nfimports);
 
-	/* Function section (3): all N methods, then all N thunks. */
+	/* Function section (3): all N methods, then all N thunks, then the guarded twins (MONO_WASM_JIT_CHA_DEP). */
+	for (i = 0; i < nmembers; ++i)
+		if (members [i].g_body)
+			ng++;
 	wasm_buf_init (&sec);
-	wasm_uleb (&sec, nmembers * 2);
+	wasm_uleb (&sec, nmembers * 2 + ng);
 	for (i = 0, base = 0; i < nmembers; base += members [i].ntypes, ++i)
 		wasm_uleb (&sec, base);          /* method type = the member block's first entry */
 	for (i = 0, base = 0; i < nmembers; base += members [i].ntypes, ++i)
 		wasm_uleb (&sec, base + 1);      /* entry-thunk type = its second */
+	for (i = 0, base = 0; i < nmembers; base += members [i].ntypes, ++i)
+		if (members [i].g_body)
+			wasm_uleb (&sec, base);      /* a twin has its method's type */
 	emit_section (out, 3, &sec);
 	wasm_buf_free (&sec);
 
@@ -1102,19 +1139,22 @@ wasm_module_assemble_ex (const WasmAsmMember *members, guint32 nmembers, guint32
 	/* R339: branch hints (custom section "metadata.code.branch_hint"), before the code section. Offsets are relative
 	 * to the start of each function's LOCAL DECLARATIONS (V8: pc_offset - locals_offset_), so add that length. */
 	{
-		guint32 nf = 0;
-		for (i = 0; i < nmembers; ++i)
-			if (members [i].f_body->hints && members [i].f_body->hints->n)
+		guint32 nf = 0, k, mi, fi;
+		const WasmBuf *fb;
+		for (k = 0; (fb = asm_method_body (members, nmembers, k, &mi, &fi)); ++k)
+			if (fb->hints && fb->hints->n)
 				nf++;
 		if (nf) {
 			WasmBuf hsec;
 			wasm_buf_init (&hsec);
 			wasm_name (&hsec, "metadata.code.branch_hint");
 			wasm_uleb (&hsec, nf);
-			for (i = 0; i < nmembers; ++i) {
-				const WasmHints *h = members [i].f_body->hints;
+			/* V8 drops the whole section unless functions come in increasing index order: methods, then twins */
+			for (k = 0; (fb = asm_method_body (members, nmembers, k, &mi, &fi)); ++k) {
+				const WasmHints *h = fb->hints;
 				WasmBuf ld;
 				guint32 j, g, ngroups = 0;
+				i = mi;
 				if (!h || !h->n)
 					continue;
 				wasm_buf_init (&ld);
@@ -1128,7 +1168,7 @@ wasm_module_assemble_ex (const WasmAsmMember *members, guint32 nmembers, guint32
 					wasm_uleb (&ld, members [i].locals [g].count);
 					wasm_u8 (&ld, (guint8) members [i].locals [g].type);
 				}
-				wasm_uleb (&hsec, nfimports + i);   /* methods precede the thunks */
+				wasm_uleb (&hsec, nfimports + fi);   /* methods precede the thunks; twins follow them */
 				wasm_uleb (&hsec, h->n);
 				for (j = 0; j < h->n; ++j) {
 					wasm_uleb (&hsec, ld.len + h->off [j]);
@@ -1144,11 +1184,14 @@ wasm_module_assemble_ex (const WasmAsmMember *members, guint32 nmembers, guint32
 
 	/* Code section (10): same order as the function section. */
 	wasm_buf_init (&sec);
-	wasm_uleb (&sec, nmembers * 2);
+	wasm_uleb (&sec, nmembers * 2 + ng);
 	for (i = 0; i < nmembers; ++i)
 		emit_code_entry (&sec, members [i].locals, members [i].nlocal_groups, members [i].f_body);
 	for (i = 0; i < nmembers; ++i)
 		emit_code_entry (&sec, no_locals, 1, members [i].e_body);
+	for (i = 0; i < nmembers; ++i)
+		if (members [i].g_body)
+			emit_code_entry (&sec, members [i].locals, members [i].nlocal_groups, members [i].g_body);
 	emit_section (out, 10, &sec);
 	wasm_buf_free (&sec);
 
@@ -1157,9 +1200,10 @@ wasm_module_assemble_ex (const WasmAsmMember *members, guint32 nmembers, guint32
 	 * written too so a reader can rebase either way. Layout (LEB): version 1, nfuncs, then per function:
 	 * func_index, locals_len, nmeth, (nmeth - 1) inlinee names, n, n x (off, tag, meth, sleb il, ilop). */
 	{
-		guint32 nf = 0;
-		for (i = 0; i < nmembers; ++i)
-			if (members [i].f_body->origins && members [i].f_body->origins->n)
+		guint32 nf = 0, q, mi, fi;
+		const WasmBuf *fb;
+		for (q = 0; (fb = asm_method_body (members, nmembers, q, &mi, &fi)); ++q)
+			if (fb->origins && fb->origins->n)
 				nf++;
 		if (nf) {
 			WasmBuf osec;
@@ -1167,10 +1211,11 @@ wasm_module_assemble_ex (const WasmAsmMember *members, guint32 nmembers, guint32
 			wasm_name (&osec, "wj.origin");
 			wasm_uleb (&osec, 1);
 			wasm_uleb (&osec, nf);
-			for (i = 0; i < nmembers; ++i) {
-				const WasmOrigins *o = members [i].f_body->origins;
+			for (q = 0; (fb = asm_method_body (members, nmembers, q, &mi, &fi)); ++q) {
+				const WasmOrigins *o = fb->origins;
 				WasmBuf ld;
 				guint32 g, ngroups = 0, k;
+				i = mi;
 				if (!o || !o->n)
 					continue;
 				wasm_buf_init (&ld);
@@ -1184,7 +1229,7 @@ wasm_module_assemble_ex (const WasmAsmMember *members, guint32 nmembers, guint32
 					wasm_uleb (&ld, members [i].locals [g].count);
 					wasm_u8 (&ld, (guint8) members [i].locals [g].type);
 				}
-				wasm_uleb (&osec, nfimports + i);   /* methods precede the thunks */
+				wasm_uleb (&osec, nfimports + fi);   /* methods precede the thunks; twins follow them */
 				wasm_uleb (&osec, ld.len);
 				wasm_uleb (&osec, o->nmeth ? o->nmeth : 1);
 				for (k = 1; k < o->nmeth; ++k)
@@ -1474,6 +1519,14 @@ wasm_module_append_name_section (WasmBuf *out, const char *module_name, const ch
 void
 wasm_module_append_name_section_multi (WasmBuf *out, const char *module_name, const char *const *names, guint32 n, guint32 nfimports)
 {
+	wasm_module_append_name_section_twins (out, module_name, names, n, nfimports, NULL);
+}
+
+/* ... and the guarded twins (MONO_WASM_JIT_CHA_DEP) after the thunks, "<name> [G]": has_g[i] says member i has one */
+void
+wasm_module_append_name_section_twins (WasmBuf *out, const char *module_name, const char *const *names, guint32 n, guint32 nfimports,
+                                       const guint8 *has_g)
+{
 	WasmBuf sec, sub;
 	guint32 i;
 
@@ -1491,9 +1544,14 @@ wasm_module_append_name_section_multi (WasmBuf *out, const char *module_name, co
 	wasm_bytes (&sec, sub.data, sub.len);
 	wasm_buf_free (&sub);
 
-	/* subsection 1: function names, methods then entry thunks */
+	/* subsection 1: function names, methods then entry thunks, then twins */
 	wasm_buf_init (&sub);
-	wasm_uleb (&sub, n * 2);
+	{
+		guint32 ng = 0;
+		for (i = 0; has_g && i < n; ++i)
+			ng += has_g [i] ? 1 : 0;
+		wasm_uleb (&sub, n * 2 + ng);
+	}
 	/* nfimports offset: names index the FUNCTION index space, where imports occupy 0..nfimports-1. Without
 	 * this every batched name would be attached to the wrong function once a batch declares imports, which
 	 * silently mislabels profiles rather than failing. */
@@ -1506,6 +1564,17 @@ wasm_module_append_name_section_multi (WasmBuf *out, const char *module_name, co
 		g_snprintf (eb, sizeof (eb), "%s [entry]", (names && names [i]) ? names [i] : "method");
 		wasm_uleb (&sub, nfimports + n + i);
 		wasm_name (&sub, eb);
+	}
+	{
+		guint32 r = 0;
+		for (i = 0; has_g && i < n; ++i) {
+			char gb [512];
+			if (!has_g [i])
+				continue;
+			g_snprintf (gb, sizeof (gb), "%s [G]", (names && names [i]) ? names [i] : "method");
+			wasm_uleb (&sub, nfimports + 2 * n + r++);
+			wasm_name (&sub, gb);
+		}
 	}
 	wasm_u8 (&sec, 0x01);
 	wasm_uleb (&sec, sub.len);

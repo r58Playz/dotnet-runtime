@@ -5575,6 +5575,9 @@ typedef struct _WjBody {
 	WjSwInl       *sw_inl;        /* R516: its inlinees (owned; [1..sw_ninl]), for the stack walk's module records */
 	int            sw_ninl;
 	guint32        nglobals;      /* module-defined globals its body uses (WASM_RELOC_GLOBAL 0..nglobals-1); re-framed with it */
+	WasmBuf        g_body;        /* MONO_WASM_JIT_CHA_DEP: the guarded twin G (same functype and locals), owned; empty = none.
+	                               * Framed into every module this body is (WasmAsmMember.g_body), reached only by f_body's
+	                               * WASM_RELOC_AUX holes */
 } WjBody;
 
 static int
@@ -5589,9 +5592,11 @@ wj_body_bytes (struct _WjBody *b)
 {
 	if (!b)
 		return 0;
-	gsize n = sizeof (WjBody) + b->f_body.cap + b->e_body.cap + sizeof (WasmFuncType) * (gsize) b->nextra + sizeof (WjEdge) * (gsize) b->nedges;
+	gsize n = sizeof (WjBody) + b->f_body.cap + b->e_body.cap + b->g_body.cap + sizeof (WasmFuncType) * (gsize) b->nextra + sizeof (WjEdge) * (gsize) b->nedges;
 	if (b->f_body.relocs)
 		n += sizeof (WasmReloc) * (gsize) b->f_body.relocs->cap;
+	if (b->g_body.relocs)
+		n += sizeof (WasmReloc) * (gsize) b->g_body.relocs->cap;
 	if (b->e_body.relocs)
 		n += sizeof (WasmReloc) * (gsize) b->e_body.relocs->cap;
 	return (int) MIN (n, (gsize) G_MAXINT32);
@@ -5668,6 +5673,7 @@ wj_body_free (WjBody *b)
 		return;
 	wasm_buf_free (&b->f_body);
 	wasm_buf_free (&b->e_body);
+	wasm_buf_free (&b->g_body);
 	g_free (b->extra_types);
 	g_free (b->name);
 	g_free (b->edges);
@@ -5739,6 +5745,7 @@ typedef struct {
 	const WjSwInl        *sw_inl;         /* R516: WjBody.sw_inl / sw_ninl */
 	int                   sw_ninl;
 	guint32               nglobals;       /* WjBody.nglobals */
+	WasmBuf              *g_body;         /* WjBody.g_body when it holds a twin, else NULL */
 } WjAsmMember;
 
 typedef struct {
@@ -6094,6 +6101,7 @@ wj_member_from_body (WjAsmMember *m, WjBody *b, int f_slot)
 	m->sw_inl        = b->sw_inl;
 	m->sw_ninl       = b->sw_ninl;
 	m->nglobals      = b->nglobals;
+	m->g_body        = b->g_body.len ? &b->g_body : NULL;
 }
 
 /* wj_shadow_candidate, WjShadowCand and wj_collect_shadows lived here -- the eligibility test, the
@@ -6184,6 +6192,17 @@ wj_asm_resolve_body (const WasmBuf *b, WasmRelocFix *fix, guint32 ti_base, int s
 				gb += mem [j].nglobals;
 			g_assert (self_index >= 0 && r->table_index < mem [self_index].nglobals);
 			fix [k].idx = gb + r->table_index;
+			continue;
+		}
+		case WASM_RELOC_AUX: {
+			/* MONO_WASM_JIT_CHA_DEP: the body's own twin, framed with it: after all 2n methods and thunks, in member
+			 * order among the members that have one. A member index space like LOCAL's, so pass 2 adds the imports. */
+			int j, rank = 0;
+			g_assert (self_index >= 0 && mem [self_index].g_body);
+			for (j = 0; j < self_index; ++j)
+				rank += mem [j].g_body ? 1 : 0;
+			fix [k].form = WASM_FORM_LOCAL;
+			fix [k].idx = (guint32) (2 * n + rank);
 			continue;
 		}
 		case WASM_RELOC_SELF:
@@ -6368,8 +6387,9 @@ wj_assemble (const WjAsmMember *mem, int n, int nexport, const WjAsmPolicy *pol,
 	memset (&st, 0, sizeof (st));
 	himp = g_new0 (WasmFuncImport, WJ_MAX_HELPER_IMPORTS);
 	ti_base = g_new0 (guint32, n);
-	fixes = g_new0 (WasmRelocFix *, 2 * n);
-	bodies = g_new0 (WasmBuf, 2 * n);
+	/* [2i] member i's method, [2i + 1] its thunk, [2n + i] its twin (MONO_WASM_JIT_CHA_DEP; empty without one) */
+	fixes = g_new0 (WasmRelocFix *, 3 * n);
+	bodies = g_new0 (WasmBuf, 3 * n);
 	types = g_new0 (WasmFuncType *, n);
 	am = g_new0 (WasmAsmMember, n);
 
@@ -6413,6 +6433,14 @@ wj_assemble (const WjAsmMember *mem, int n, int nexport, const WjAsmPolicy *pol,
 		                     out_deps ? &out_deps [i] : NULL);
 		wj_asm_resolve_body (mem [i].e_body, fixes [2 * i + 1], ti_base [i], i, mem, n, types [i], pol, himp, &nhimp, &st,
 		                     out_deps ? &out_deps [i] : NULL);
+		if (mem [i].g_body) {
+			/* resolved as its member: same type block, globals, and dependency set (admission installs what G calls
+			 * before U may go live, since U reaches G with no check) */
+			const WasmRelocs *gr = mem [i].g_body->relocs;
+			fixes [2 * n + i] = g_new0 (WasmRelocFix, gr && gr->n ? gr->n : 1);
+			wj_asm_resolve_body (mem [i].g_body, fixes [2 * n + i], ti_base [i], i, mem, n, types [i], pol, himp, &nhimp, &st,
+			                     out_deps ? &out_deps [i] : NULL);
+		}
 	}
 	wj_asm_mi_mem = NULL;   /* the next list may reuse this address */
 
@@ -6428,6 +6456,18 @@ wj_assemble (const WjAsmMember *mem, int n, int nexport, const WjAsmPolicy *pol,
 		wasm_buf_init (&bodies [i]);
 		wasm_body_serialize (src, fixes [i], ti_base [i / 2], &bodies [i]);
 	}
+	for (i = 0; i < n; ++i) {
+		const WasmRelocs *rl;
+		guint32 k;
+		wasm_buf_init (&bodies [2 * n + i]);
+		if (!mem [i].g_body)
+			continue;
+		rl = mem [i].g_body->relocs;
+		for (k = 0; rl && k < rl->n; ++k)
+			if (fixes [2 * n + i][k].form == WASM_FORM_LOCAL || fixes [2 * n + i][k].form == WASM_FORM_LOCAL_GUARDED)
+				fixes [2 * n + i][k].idx += (guint32) nhimp;
+		wasm_body_serialize (mem [i].g_body, fixes [2 * n + i], ti_base [i], &bodies [2 * n + i]);
+	}
 
 	for (i = 0; i < n; ++i) {
 		am [i].locals = mem [i].groups;
@@ -6437,6 +6477,7 @@ wj_assemble (const WjAsmMember *mem, int n, int nexport, const WjAsmPolicy *pol,
 		am [i].types = types [i];
 		am [i].ntypes = 2 + mem [i].nextra;
 		am [i].nglobals = mem [i].nglobals;
+		am [i].g_body = mem [i].g_body ? &bodies [2 * n + i] : NULL;
 	}
 	wasm_module_assemble_ex (am, (guint32) n, (guint32) nexport, import_table || pol->image, import_eh_tag, eh_type_idx,
 	                         himp, (guint32) nhimp, pol->image ? (guint32) nexport : 0, out);
@@ -6452,6 +6493,13 @@ wj_assemble (const WjAsmMember *mem, int n, int nexport, const WjAsmPolicy *pol,
 	if (pol->names) {
 		char **names = g_new0 (char *, n);
 		char modname [256];
+		guint8 *has_g = NULL;
+		for (i = 0; i < n; ++i)
+			if (mem [i].g_body) {
+				if (!has_g)
+					has_g = g_new0 (guint8, n);
+				has_g [i] = 1;
+			}
 		/* USE THE CACHED NAME. Calling mono_method_get_full_name here is what faults (R199): it walks
 		 * the signature and lazily resolves parameter types, on a worker, inside the compile section,
 		 * for members other threads compiled. The name was resolved by whoever compiled each member --
@@ -6463,7 +6511,11 @@ wj_assemble (const WjAsmMember *mem, int n, int nexport, const WjAsmPolicy *pol,
 			if (G_UNLIKELY (!names [i] && mono_wasm_jit_stats))
 				mono_wasm_jit_count (WJC_ASM_NONAME);
 		}
-		if (nexport == 1 && n == 1)
+		if (has_g)
+			/* MONO_WASM_JIT_CHA_DEP: "<name> [G]" for each twin. A lone method keeps its own name as the module's. */
+			wasm_module_append_name_section_twins (out, n == 1 ? (names [0] ? names [0] : "wasmjit") : "wasmjit-batch",
+			                                       (const char *const *) names, (guint32) n, (guint32) nhimp, has_g);
+		else if (nexport == 1 && n == 1)
 			wasm_module_append_name_section (out, names [0] ? names [0] : "wasmjit",
 			                                 names [0] ? names [0] : "method", (guint32) nhimp);
 		else {
@@ -6473,15 +6525,19 @@ wj_assemble (const WjAsmMember *mem, int n, int nexport, const WjAsmPolicy *pol,
 		}
 		/* names[] entries are BORROWED from each member's WjBody; only the vector is ours. */
 		g_free (names);
+		g_free (has_g);
 	}
 
-	/* R516: each member's call sites (its f body's), for the stack walk's module record; the caller owns them */
+	/* R516: each member's call sites (its f body's), for the stack walk's module record; the caller owns them. Room for
+	 * 2n: [n + i] is member i's twin's (MONO_WASM_JIT_CHA_DEP), NULL without one. */
 	if (out_sites)
 		for (i = 0; i < n; ++i) {
 			out_sites [i] = bodies [2 * i].sites;
 			bodies [2 * i].sites = NULL;
+			out_sites [n + i] = bodies [2 * n + i].sites;
+			bodies [2 * n + i].sites = NULL;
 		}
-	for (i = 0; i < 2 * n; ++i) {
+	for (i = 0; i < 3 * n; ++i) {
 		wasm_buf_free (&bodies [i]);
 		g_free (fixes [i]);
 	}

@@ -1001,7 +1001,7 @@ wj_rebatch_core (const int *desc_ids, int n, const int *copy_ids, int ncopy, gin
 	   * is what could not be done -- R161 showed every deferral was an import-edge cycle, and R162
 	   * measured what that cost. call_indirect reads the table when it runs, so any order works. */ }
 	wasm_buf_init (&out);
-	sw_sites = g_new0 (WasmSites *, n + nc);
+	sw_sites = g_new0 (WasmSites *, 2 * (n + nc));   /* [n + nc + i]: member i's guarded twin's (wj_assemble) */
 	if (!wj_assemble (members, n + nc, n, &pol, &out, NULL, wj_batch_deps, sw_sites) || out.len == 0) {
 		wasm_buf_free (&out);
 		goto done;
@@ -1052,18 +1052,23 @@ wj_rebatch_core (const int *desc_ids, int n, const int *copy_ids, int ncopy, gin
 		gpointer *swi = g_new (gpointer, n + nc);
 		const void **swl = g_new (const void *, n + nc);
 		int *swn = g_new (int, n + nc);
+		guint8 *swg = g_new0 (guint8, n + nc);
+		gboolean anyg = FALSE;
 		for (i = 0; i < n + nc; ++i) {
 			swm [i] = members [i].method;
 			swi [i] = members [i].body_imethod;
 			swl [i] = members [i].sw_inl;
 			swn [i] = members [i].sw_ninl;
+			swg [i] = members [i].g_body != NULL;
+			anyg |= swg [i];
 		}
 		mono_wasm_stackwalk_module_note (payload, n + nc, swm, swi, (const WasmSites *const *) sw_sites, swl, swn,
-		                                 (const guint8 *) cached, (int) out.len);
+		                                 anyg ? swg : NULL, (const guint8 *) cached, (int) out.len);
 		g_free (swm);
 		g_free (swi);
 		g_free (swl);
 		g_free (swn);
+		g_free (swg);
 	}
 	if (!mono_wasm_jit_instantiate_batch_local (e_slots, f_slots, n, cached, (int) out.len, eb, (int) sizeof (eb), &ms, payload)) {
 		/* The old generation is still in this worker's slots -- instantiate_batch_local installs nothing
@@ -1139,7 +1144,7 @@ done:
 		for (i = 0; i < nc; ++i)
 			wj_b4_copy_bytes += members [n + i].f_body ? members [n + i].f_body->len : 0;
 	}
-	wj_sw_sites_free (sw_sites, n + nc);
+	wj_sw_sites_free (sw_sites, 2 * (n + nc));
 	g_free (members); g_free (e_slots); g_free (f_slots);
 	wj_reg_read_leave ();
 	return ok;

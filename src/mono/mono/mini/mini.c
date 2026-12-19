@@ -3652,6 +3652,14 @@ mini_method_compile (MonoMethod *method, guint32 opts, JitFlags flags, int parts
 				if (osr_il >= 0)
 					cfg->wasm_osr_entry = osr_il + 1;
 			}
+			/* MONO_WASM_JIT_CHA_DEP (mini-wasm.c): the dependency word, read before method-to-ir asks for any guard word, so a
+			 * flip that sees one of this compile's guards retires this word or a later one (class-setup-vtable.c); after
+			 * the OSR request above, which it reads */
+			{
+				extern gint32 *mono_wasm_jit_cha_dep_word_for_compile (MonoCompile *cfg);
+				if (cfg->wasm_jit_tier >= 2)
+					cfg->wasm_cha_dep_word = mono_wasm_jit_cha_dep_word_for_compile (cfg);
+			}
 #endif
 			/* Opt-in: emit llvmonly indirect-dispatch IR (ftndesc) for virtual/interp calls.
 			 * Required for virtual dispatch on wasm (the normal vtable-slot dispatch calls a

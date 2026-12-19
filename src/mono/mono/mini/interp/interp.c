@@ -3676,6 +3676,17 @@ mono_wasm_jit_cha_retired_reemit (gpointer imethod)
 	}
 }
 
+/* MONO_WASM_JIT_CHA_DEP (mini-wasm.c): called once per body (CHA_RETIRED's one-shot word) from U's first exit to G, i.e.
+ * the dependency word U baked was retired by a late flip. The same REQUIRED request: the re-emission bakes the fresh word. */
+void mono_wasm_jit_cha_dep_reemit (gpointer imethod);
+void
+mono_wasm_jit_cha_dep_reemit (gpointer imethod)
+{
+	extern gint64 mono_wasm_jit_cha_dep_n [16];
+	mono_atomic_inc_i64 (&mono_wasm_jit_cha_dep_n [14]);
+	mono_wasm_jit_cha_retired_reemit (imethod);
+}
+
 /*
  * PLAN H5/H6: a behaviour-altering swap (MONO_BODY_HOOK) of a method whose JIT generation `desc_id` is live. Route
  * its f-slot to a stub that runs the hook in the interpreter, on every worker; queue the new body's compile; then wait

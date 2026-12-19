@@ -229,33 +229,52 @@ wjsw_locals_len (const guint8 *b, int len, int p)
 
 /* Called where a JIT module's payload id is minted (mini-wasm-emitter.inc, mini-wasm-batching.inc), with the members
  * in assembly order -- their f bodies are the module's first `n` defined functions. `sites` / `inl_tabs` / `ninl`
- * (each may be NULL, as may any entry) are the members' call sites and inlinees; both are copied. */
+ * (each may be NULL, as may any entry) are the members' call sites and inlinees; both are copied. `has_g` (may be NULL)
+ * marks the members framed with a guarded twin (MONO_WASM_JIT_CHA_DEP), defined after the 2n methods and thunks in
+ * member order; then `sites` has 2n entries, [n + i] the twin's. A twin frame is its member's method. */
 void
 mono_wasm_stackwalk_module_note (guint32 payload, int n, MonoMethod *const *methods, gpointer const *body_imethods,
                                  const struct _WasmSites *const *sites, const void *const *inl_tabs, const int *ninl,
-                                 const guint8 *bytes, int len)
+                                 const guint8 *has_g, const guint8 *bytes, int len)
 {
 	guint32 c = payload >> WJSW_REC_CHUNK_BITS, *offs;
 	WjswModRec *rec, **chunk;
-	int i, k;
+	int i, k, ng = 0, nf;
 	if (!payload || n <= 0 || c >= WJSW_REC_CHUNKS)
 		return;
-	offs = g_new (guint32, n);
-	k = wjsw_code_offsets (bytes, len, offs, n);
-	if (k != n) {
+	for (i = 0; has_g && i < n; ++i)
+		ng += has_g [i] ? 1 : 0;
+	nf = ng ? 2 * n + ng : n;
+	offs = g_new (guint32, nf);
+	k = wjsw_code_offsets (bytes, len, offs, nf);
+	if (k != nf) {
 		WJSW_COUNT (WJSW_C_MODS_BAD);
 		g_free (offs);
 		return;
 	}
-	rec = (WjswModRec *) g_malloc0 (sizeof (WjswModRec) + sizeof (WjswMember) * (gsize) n);
-	rec->n = n;
-	for (i = 0; i < n; ++i) {
-		WjswMember *mem = &rec->m [i];
-		const WasmSites *st = sites ? sites [i] : NULL;
-		const MonoWasmSwInl *tab = inl_tabs ? (const MonoWasmSwInl *) inl_tabs [i] : NULL;
-		int ll = wjsw_locals_len (bytes, len, (int) offs [i]);
-		mem->code_off = offs [i];
-		mem->body_start = ll >= 0 ? offs [i] + (guint32) ll : 0;
+	rec = (WjswModRec *) g_malloc0 (sizeof (WjswModRec) + sizeof (WjswMember) * (gsize) (n + ng));
+	rec->n = n + ng;
+	/* rec->m [] in code order, which wjsw_member_at's search needs: the methods, then the twins after every thunk */
+	for (int q = 0, r = 0, gi = -1; q < n + ng; ++q) {
+		WjswMember *mem = &rec->m [q];
+		const WasmSites *st;
+		const MonoWasmSwInl *tab;
+		int ll, off_ix;
+		if (q < n) {
+			i = q;
+			off_ix = q;
+			st = sites ? sites [i] : NULL;
+		} else {
+			for (gi++; !has_g [gi]; ++gi)
+				;
+			i = gi;
+			off_ix = 2 * n + r++;
+			st = sites ? sites [n + i] : NULL;
+		}
+		tab = inl_tabs ? (const MonoWasmSwInl *) inl_tabs [i] : NULL;
+		ll = wjsw_locals_len (bytes, len, (int) offs [off_ix]);
+		mem->code_off = offs [off_ix];
+		mem->body_start = ll >= 0 ? offs [off_ix] + (guint32) ll : 0;
 		mem->method = methods [i];
 		mem->body_imethod = body_imethods ? body_imethods [i] : NULL;
 		if (st && st->n && ll >= 0) {

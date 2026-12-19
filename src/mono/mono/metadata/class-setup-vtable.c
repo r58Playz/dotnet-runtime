@@ -1166,6 +1166,54 @@ cha_shared_rotate (MonoMethod *m)
 	return sh;
 }
 
+/* MONO_WASM_JIT_CHA_DEP (mini-wasm.c): the dependency word every guard-free body checks, one for the process. A compile
+ * reads it when its cfg is set up (mini.c), before its first guard sets `guarded` (mono_class_cha_word_for_guard); a flip
+ * that sees `guarded` retires the current word, which is the compile's or a later one (a retired word stays set), and
+ * publishes a fresh one for later compiles. NULL until a compile first asks, and nothing retires a word no body baked. */
+static volatile gint32 *volatile cha_dep_cur;
+static gint32 cha_dep_nretired;
+
+gint32 *
+mono_class_cha_dep_word (void)
+{
+	volatile gint32 *w = cha_dep_cur;
+	if (G_UNLIKELY (!w)) {
+		pthread_mutex_lock (&cha_shard_mx);
+		if (!cha_dep_cur) {
+			gint32 *nw = g_new0 (gint32, 1);   /* never freed: bodies bake it */
+			mono_memory_barrier ();
+			cha_dep_cur = nw;
+		}
+		w = cha_dep_cur;
+		pthread_mutex_unlock (&cha_shard_mx);
+	}
+	mono_memory_barrier ();   /* the word before any guard's `guarded`: pairs with cha_note_overrides */
+	return (gint32 *) w;
+}
+
+gint32
+mono_class_cha_dep_retired (void)
+{
+	return cha_dep_nretired;
+}
+
+/* set the current dependency word and publish a fresh one; called after a guarded method's own word was set and its
+ * `guarded` read (cha_note_overrides), or when the table fills */
+static void
+cha_dep_retire (void)
+{
+	pthread_mutex_lock (&cha_shard_mx);
+	if (cha_dep_cur) {
+		volatile gint32 *old = cha_dep_cur;
+		gint32 *nw = g_new0 (gint32, 1);   /* never freed: bodies bake it */
+		mono_atomic_store_i32 ((gint32 *) old, 1);
+		mono_memory_barrier ();
+		cha_dep_cur = nw;
+		cha_dep_nretired++;
+	}
+	pthread_mutex_unlock (&cha_shard_mx);
+}
+
 static MonoChaRec *
 cha_get (MonoMethod *m)
 {
@@ -1317,6 +1365,7 @@ cha_note_overrides (MonoClass *klass, MonoMethod **vtable)
 					mono_atomic_store_i32 ((gint32 *) r->wordp, 1);
 			for (b = 0; b < cha_shared; ++b)
 				mono_atomic_store_i32 ((gint32 *) cha_shard_cur [b], 1);
+			cha_dep_retire ();
 			cha_on = 0;
 			return;
 		}
@@ -1332,6 +1381,7 @@ cha_note_overrides (MonoClass *klass, MonoMethod **vtable)
 			if (r->guarded) {
 				gint32 n = mono_atomic_inc_i32 (&cha_nlate);
 				int sh = cha_shared_rotate (pm);
+				cha_dep_retire ();   /* MONO_WASM_JIT_CHA_DEP: every guard-free body exits at its next check */
 				late = TRUE;
 				gboolean in_compile = mono_class_cha_compiling_probe && mono_class_cha_compiling_probe ();
 				if (in_compile)

@@ -51,6 +51,7 @@ typedef enum {
 	WASM_OP_RETURN        = 0x0f,
 	WASM_OP_CALL          = 0x10,
 	WASM_OP_CALL_INDIRECT = 0x11,
+	WASM_OP_RETURN_CALL   = 0x12,   /* tail call to a function index (tail-call proposal) */
 	WASM_OP_DROP          = 0x1a,
 	WASM_OP_SELECT        = 0x1b,
 
@@ -430,6 +431,8 @@ typedef enum {
 	WASM_RELOC_IMG_GATE,  /* plan abstract-hatching-stearns G: `i32.const <0|1>`, 1 only in the image module (the fix's idx) */
 	WASM_RELOC_IMG_INDIRECT, /* ... `call_indirect <type> <0|1>` with the index on the stack: table 1 (the image's own, its
 	                       * members' functions) in the image module, table 0 elsewhere, where IMG_GATE makes it dead code */
+	WASM_RELOC_AUX,       /* MONO_WASM_JIT_CHA_DEP: `return_call` of the owning member's guarded twin (WasmAsmMember.g_body),
+	                       * which is always module-local: written as that member's G function index (the fix's idx) */
 } WasmRelocKind;
 
 /* The s.* globals every module imports (emit_import_section's gnames): module-defined globals are numbered after them. */
@@ -586,6 +589,9 @@ typedef struct {
 /* Name section for a batched module: methods at func nfimports..nfimports+n-1, thunks after them. */
 void
 wasm_module_append_name_section_multi (WasmBuf *out, const char *module_name, const char *const *names, guint32 n, guint32 nfimports);
+void
+wasm_module_append_name_section_twins (WasmBuf *out, const char *module_name, const char *const *names, guint32 n, guint32 nfimports,
+                                       const guint8 *has_g);
 
 /*
  * One member of a module framed by wasm_module_assemble.
@@ -611,6 +617,8 @@ typedef struct {
 	guint32               ntypes;
 	guint32               nglobals;   /* module-defined i32 globals the member's bodies use (mutable, initial 0); numbered
 	                                   * in member order after the imported ones (WASM_RELOC_GLOBAL) */
+	const WasmBuf        *g_body;     /* MONO_WASM_JIT_CHA_DEP: the member's guarded twin G, or NULL. Same functype (types[0])
+	                                   * and locals as f_body; private, after every thunk (see wasm_module_assemble) */
 } WasmAsmMember;
 
 /*
@@ -619,7 +627,8 @@ typedef struct {
  * Layout:
  *   types:   member blocks back to back, so member i occupies [ti_base_i .. ti_base_i + ntypes_i - 1].
  *   funcs:   the imports first (function imports take indices 0..nfimports-1 whatever the section order),
- *            then the N methods, then the N entry thunks -- so member i's method is nfimports + i.
+ *            then the N methods, then the N entry thunks -- so member i's method is nfimports + i -- then one
+ *            guarded twin for each member with a g_body, in member order (nfimports + 2N + its rank among them).
  *   exports: the FIRST `nexport` members only -- "f"/"e" at nexport == 1, "f<i>"/"e<i>" above it,
  *            matching the two instantiate paths. Members at index >= nexport are SHADOWS: private
  *            duplicates of a callee's body, present so a caller can reach them with `call <funcidx>`
