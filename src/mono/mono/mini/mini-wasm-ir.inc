@@ -2221,7 +2221,7 @@ wj_fill_run (MonoCompile *cfg)
 		if (ins != cmp) {
 			if (G_UNLIKELY (trace))
 				for (ins = h->code; ins; ins = ins->next)
-					printf ("[wasm-jit fill]   H: %s d=%d s=%d,%d\n", mono_inst_name (ins->opcode), ins->dreg, ins->sreg1, ins->sreg2);
+					printf ("[wasm-jit fill]   H: %s d=%d s=%d,%d\n", wj_opname (ins->opcode), ins->dreg, ins->sreg1, ins->sreg2);
 			WJ_FILL_TR ("header body");
 			continue;
 		}

@@ -2017,8 +2017,9 @@ wj_eh_inst_begin (MonoCompile *cfg, MonoMethod *method, MonoMethodHeader *header
 		mono_wasm_jit_count (WJC_EHINL_REFUSED_CAP);
 		return FALSE;
 	}
+	extern gboolean mono_wasm_jit_eh_inline_listed (MonoMethod *method);
 	if (cfg->gshared || cfg->method->wrapper_type != MONO_WRAPPER_NONE || method->wrapper_type != MONO_WRAPPER_NONE ||
-	    (cfg->wasm_eh_root_nclauses == 0 && !(mono_wasm_jit_eh_inline & 4))) {
+	    (cfg->wasm_eh_root_nclauses == 0 && !(mono_wasm_jit_eh_inline & 4)) || !mono_wasm_jit_eh_inline_listed (method)) {
 		mono_wasm_jit_count (WJC_EHINL_REFUSED_OTHER);
 		return FALSE;
 	}

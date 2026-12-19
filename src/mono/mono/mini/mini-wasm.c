@@ -1133,7 +1133,8 @@ gint32 mono_wasm_jit_cha_depchk_nolive;
 int mono_wasm_jit_cha_flip_wait = 0;
 gint32 mono_wasm_jit_cha_flipw_n [3];   /* waits, skipped (not RUNNING, log full, draining), timed out */
 gint64 mono_wasm_jit_cha_flipw_us [2];   /* total, max */
-/* MONO_WASM_JIT_CHA_DEP (plan WP4c, design A; findings 2026-12-18 evening): a tier-2 body without EH clauses, on an eager
+/* MONO_WASM_JIT_CHA_DEP (plan WP4c, design A; findings 2026-12-18 evening): a tier-2 body without EH clauses (but see
+ * CHA_DEP_EH), on an eager
  * frame and not an OSR body, whose CHA guards read real words, is emitted as two functions of one module. U, the hot one,
  * reads each guard word as 0 (V8 folds the check and the miss path away) and instead checks the process's dependency word
  * (mono_class_cha_dep_word) wherever an activation could have missed a flip with a dropped guard ahead of it: at entry,
@@ -1150,12 +1151,32 @@ gint64 mono_wasm_jit_cha_flipw_us [2];   /* total, max */
  * every activation runs in G (and asks for no re-emission, which would bake the same word); 3, the negative control: 1 without the flip's wait (bench/chaflip must fail). CHA_TRUST,
  * CHA_DEPCHK and CHA_DEOPT instrument the same guards and turn it off. 0 = off. */
 int mono_wasm_jit_cha_dep = 0;
+/* MONO_WASM_JIT_CHA_DEP_EH: CHA_DEP also splits a body whose clauses are all typed catches, with the standard R353 record
+ * (not EH_SLIM or EH_NOREC). A guard whose word load, or any reader of it, lies in a block reachable from a handler entry
+ * keeps its real word in U, so a handler and whatever follows it run guarded and need no check (a set of blocks closed
+ * under successors, wj_cd_plan_split). Each exit also spills the handler entries' live-in locals: the liveness has no
+ * exception edges, and G's handlers read them. G opens its own try_table after its reloads; the record U linked stays
+ * linked and G's exits pop it. Counted under `[wasm-jit chadep]` refused EH when off or when a clause is not a catch.
+ * 2 = 1, and each EH body split is printed (`[wasm-jit chadep] EH body split`); MONO_WASM_JIT_CHA_DEP_EH_ONLY narrows it.
+ * 0 = off. */
+int mono_wasm_jit_cha_dep_eh = 0;
+/* MONO_WASM_JIT_CHA_DEP_PURE: CHA_DEP's flip points (wj_cd_is_flip) leave out the GC points that cannot reach a drain point:
+ * i2l / u2l, barriers, switches, the inline TLAB bumps and the tier-2 entry poll that ENTRY_POLL=0 empties. Build 6's
+ * census (mctick P, 2026-12-18, b6/mech-dep1) executed 5.05 G checks after non-call GC points against 3.86 G after
+ * calls, 2.19 G of them after i2l, a barrier or an allocation; CHA_DEPCHK=38, the bound design A was held to, checked
+ * after calls only. 0 = build 6's flip points. */
+int mono_wasm_jit_cha_dep_pure = 1;
+gint32 mono_wasm_jit_cha_dep_ehtab;   /* CHA_DEP_EH: G landing-pad tables made (U's sparse dispatch had rewritten its own) */
 /* CHA_DEP: [0] bodies split; refused [1] EH clauses, [2] lazy frame, [3] no liveness, [4] other (the reason is printed for
  * the first few); [5] checks at entry, [6] after a call, [7] after another GC point, [8] in a poll; [9] blocks split,
  * [10] live-in locals stored (sum over the checks), [11] G's bytes, [12] bodies whose guards no path reaches (kept), [13]
  * unused, [14] re-emissions asked, [15] spill slots (sum over the bodies) */
 gint64 mono_wasm_jit_cha_dep_n [16];
 gint32 mono_wasm_jit_cha_dep_exits;   /* exits U took, counted by emitted code under MONO_WASM_JIT_STATS only (racy: a rate) */
+/* MONO_WASM_JIT_CHA_DEP under MONO_WASM_JIT_STATS: U's checks as executed, by kind (0 entry, 1 after a call, 2 after
+ * another GC point, 3 in a poll), and kind 2's by the opcode that ends its block (racy: rates) */
+gint64 mono_wasm_jit_cha_dep_exec [4];
+gint64 mono_wasm_jit_cha_dep_exec_op [OP_LAST];
 gint32 mono_wasm_jit_cha_dep_set_word __attribute__ ((aligned (64))) = 1;   /* mode 2's word, always set */
 const char mono_wasm_jit_cha_elide_tag [] = "wj-cha-elide";
 /* MONO_WASM_JIT_CHA_CENSUS: AN INSTRUMENT, a bit mask; each bit emits an i64 increment before every CHA guard, and
@@ -2059,6 +2080,8 @@ mono_wasm_jit_auto_init (void)
 #endif
 	WJ_T2_KNOB (mono_wasm_jit_cha_flip_wait, "MONO_WASM_JIT_CHA_FLIP_WAIT", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_cha_dep, "MONO_WASM_JIT_CHA_DEP", 0, 3)
+	WJ_T2_KNOB (mono_wasm_jit_cha_dep_eh, "MONO_WASM_JIT_CHA_DEP_EH", 0, 2)
+	WJ_T2_KNOB (mono_wasm_jit_cha_dep_pure, "MONO_WASM_JIT_CHA_DEP_PURE", 0, 1)
 #ifdef HOST_BROWSER
 	if (mono_wasm_jit_cha_flip_wait)
 		mono_class_cha_flip_hook = wj_cha_flip_wait;
@@ -3566,21 +3589,68 @@ wj_method_listed (const char *list, MonoMethod *method)
  * its clauses, its frame (record space included) and its landing pad, but never links its R353 record: no push in the
  * prologue, no pop at an exit, no IL-offset store a block. Mono's exception passes then do not stop at the frame, so an
  * exception through it is handled out of order. Against EH_DROP it splits what an EH root pays into the record (this)
- * and the rest (the dispatcher CFG, no lazy or cold frames, no no-GC credit). Unset = off. */
+ * and the rest (the dispatcher CFG, no lazy or cold frames, no no-GC credit). The entry `*inl` also lists every root
+ * whose clauses all came from EH-inlined callees (MONO_WASM_JIT_EH_INLINE bit 4): with EH_INLINE_ONLY naming EH_DROP's
+ * methods, that prices a record-free EH design WITH inlining against EH_DROP, its ceiling. Unset = off. */
 static char *wj_eh_norec_list;
 static volatile int wj_eh_norec_init;
+static gboolean wj_eh_norec_inl;
 gint32 mono_wasm_jit_eh_norec_n;   /* bodies emitted without their record */
 
 static gboolean
-wj_eh_norec_listed (MonoMethod *method)
+wj_eh_norec_listed (MonoCompile *cfg)
 {
 	if (!wj_eh_norec_init) {
 		const char *e = g_getenv ("MONO_WASM_JIT_EH_NOREC");
 		wj_eh_norec_list = (e && *e) ? g_strdup (e) : NULL;
+		wj_eh_norec_inl = wj_eh_norec_list && strstr (wj_eh_norec_list, "*inl") != NULL;
 		mono_memory_barrier ();
 		wj_eh_norec_init = 1;
 	}
-	return wj_eh_norec_list && wj_method_listed (wj_eh_norec_list, method);
+	if (!wj_eh_norec_list)
+		return FALSE;
+	if (wj_eh_norec_inl && cfg->wasm_eh_root_nclauses == 0 && cfg->wasm_eh_ninst > 1)
+		return TRUE;
+	return wj_method_listed (wj_eh_norec_list, cfg->method);
+}
+
+/* MONO_WASM_JIT_EH_INLINE_ONLY (an instrument for plan WP6): EH_DROP's list form. When set, MONO_WASM_JIT_EH_INLINE
+ * imports the clauses of the listed callees only (method-to-ir.c wj_eh_inst_begin; WJC_EHINL_REFUSED_OTHER counts the
+ * rest). Unset = every callee the bits admit. */
+static char *wj_eh_inline_only;
+static volatile int wj_eh_inline_only_init;
+
+gboolean
+mono_wasm_jit_eh_inline_listed (MonoMethod *method)
+{
+	if (!wj_eh_inline_only_init) {
+		const char *e = g_getenv ("MONO_WASM_JIT_EH_INLINE_ONLY");
+		wj_eh_inline_only = (e && *e) ? g_strdup (e) : NULL;
+		mono_memory_barrier ();
+		wj_eh_inline_only_init = 1;
+	}
+	return !wj_eh_inline_only || wj_method_listed (wj_eh_inline_only, method);
+}
+
+/* MONO_WASM_JIT_CHA_DEP_EH_ONLY (an instrument, for bisecting CHA_DEP_EH): EH_DROP's list form. When set, CHA_DEP_EH splits
+ * only the listed EH bodies; a list that starts with '!' splits every one but those. Unset = every catch-only body. */
+static char *wj_cd_eh_only;
+static volatile int wj_cd_eh_only_init;
+
+gboolean
+mono_wasm_jit_cha_dep_eh_listed (MonoMethod *method)
+{
+	if (!wj_cd_eh_only_init) {
+		const char *e = g_getenv ("MONO_WASM_JIT_CHA_DEP_EH_ONLY");
+		wj_cd_eh_only = (e && *e) ? g_strdup (e) : NULL;
+		mono_memory_barrier ();
+		wj_cd_eh_only_init = 1;
+	}
+	if (!wj_cd_eh_only)
+		return TRUE;
+	if (*wj_cd_eh_only == '!')
+		return !wj_method_listed (wj_cd_eh_only + 1, method);
+	return wj_method_listed (wj_cd_eh_only, method);
 }
 
 MonoMethodHeader *

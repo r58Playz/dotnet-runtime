@@ -422,6 +422,8 @@ extern gint32 mono_interp_relink_replaced, mono_interp_relink_late;
 extern gint32 mono_interp_relink_untouched, mono_interp_relink_rejected;
 extern gint32 mono_interp_relink_bail_cleared, mono_interp_relink_refreshed;
 
+static const char *wj_opname (int op);   /* mini-wasm-ir.inc; [wasm-jit chadep] names opcodes */
+
 EMSCRIPTEN_KEEPALIVE void
 mono_wasm_jit_dump_stats (void)
 {
@@ -1574,21 +1576,46 @@ mono_wasm_jit_dump_stats (void)
 		(long long) mono_wasm_jit_cha_retired_n [0], (long long) mono_wasm_jit_cha_retired_n [1], (long long) mono_wasm_jit_cha_retired_n [2],
 		(long long) mono_wasm_jit_cha_retired_n [3], mono_wasm_jit_cha_retired_hits, mono_class_cha_late_flips_compiling (),
 		mono_class_cha_late_flips (), mono_wasm_jit_cha_retired); }
-	{ extern int mono_wasm_jit_cha_dep; extern gint64 mono_wasm_jit_cha_dep_n [16]; extern gint32 mono_wasm_jit_cha_dep_exits;
+	{ extern int mono_wasm_jit_cha_dep, mono_wasm_jit_cha_dep_eh, mono_wasm_jit_cha_dep_pure; extern gint32 mono_wasm_jit_cha_dep_ehtab; extern gint64 mono_wasm_jit_cha_dep_n [16]; extern gint32 mono_wasm_jit_cha_dep_exits;
 	  extern gint32 mono_wasm_jit_cha_flipw_n [3];
 	  /* MONO_WASM_JIT_CHA_DEP (mini-wasm.c, the counters' key there) */
 	  if (mono_wasm_jit_cha_dep)
 		printf ("[wasm-jit chadep] bodies split=%lld refused: EH=%lld lazy frame=%lld no liveness=%lld other=%lld | sites unreachable (guards kept)=%lld | "
 			"checks at entry=%lld after a call=%lld after another GC point=%lld in a poll=%lld | blocks split=%lld locals stored=%lld "
-			"spill slots=%lld G bytes=%lld | exits=%d (stats only) re-emissions asked=%lld | words retired=%d | flips waited=%d did not wait=%d "
-			"timed out=%d (cha_dep=%d)\n",
+			"spill slots=%lld G bytes=%lld | exits=%u (stats only, mod 2^32) re-emissions asked=%lld | words retired=%d | flips waited=%d did not wait=%d "
+			"timed out=%d (cha_dep=%d eh=%d pure=%d) G EH tables=%d\n",
 			(long long) mono_wasm_jit_cha_dep_n [0], (long long) mono_wasm_jit_cha_dep_n [1], (long long) mono_wasm_jit_cha_dep_n [2],
 			(long long) mono_wasm_jit_cha_dep_n [3], (long long) mono_wasm_jit_cha_dep_n [4], (long long) mono_wasm_jit_cha_dep_n [12],
 			(long long) mono_wasm_jit_cha_dep_n [5], (long long) mono_wasm_jit_cha_dep_n [6], (long long) mono_wasm_jit_cha_dep_n [7],
 			(long long) mono_wasm_jit_cha_dep_n [8], (long long) mono_wasm_jit_cha_dep_n [9], (long long) mono_wasm_jit_cha_dep_n [10],
-			(long long) mono_wasm_jit_cha_dep_n [15], (long long) mono_wasm_jit_cha_dep_n [11], mono_wasm_jit_cha_dep_exits,
+			(long long) mono_wasm_jit_cha_dep_n [15], (long long) mono_wasm_jit_cha_dep_n [11], (unsigned) mono_wasm_jit_cha_dep_exits,
 			(long long) mono_wasm_jit_cha_dep_n [14], mono_class_cha_dep_retired (), mono_wasm_jit_cha_flipw_n [0],
-			mono_wasm_jit_cha_flipw_n [1], mono_wasm_jit_cha_flipw_n [2], mono_wasm_jit_cha_dep); }
+			mono_wasm_jit_cha_flipw_n [1], mono_wasm_jit_cha_flipw_n [2], mono_wasm_jit_cha_dep, mono_wasm_jit_cha_dep_eh, mono_wasm_jit_cha_dep_pure,
+			mono_wasm_jit_cha_dep_ehtab);
+	  if (mono_wasm_jit_cha_dep && mono_wasm_jit_stats) {
+		extern gint64 mono_wasm_jit_cha_dep_exec [4], mono_wasm_jit_cha_dep_exec_op [OP_LAST];
+		int top [8], nt = 0, op, k;
+		const gint64 *x = mono_wasm_jit_cha_dep_exec_op;
+		for (op = 0; op < OP_LAST; ++op) {   /* the 8 opcodes ending the most executed kind-2 checks, descending */
+			if (!x [op])
+				continue;
+			if (nt < 8)
+				top [nt++] = op;
+			else if (x [op] > x [top [7]])
+				top [7] = op;
+			else
+				continue;
+			for (k = nt - 1; k > 0 && x [top [k - 1]] < x [top [k]]; --k) {
+				int t = top [k]; top [k] = top [k - 1]; top [k - 1] = t;
+			}
+		}
+		printf ("[wasm-jit chadep] executed checks (stats only): entry=%lld after a call=%lld after another GC point=%lld in a poll=%lld | the last by opcode:",
+			(long long) mono_wasm_jit_cha_dep_exec [0], (long long) mono_wasm_jit_cha_dep_exec [1],
+			(long long) mono_wasm_jit_cha_dep_exec [2], (long long) mono_wasm_jit_cha_dep_exec [3]);
+		for (k = 0; k < nt; ++k)
+			printf (" %s=%lld", wj_opname (top [k]), (long long) mono_wasm_jit_cha_dep_exec_op [top [k]]);
+		printf ("\n");
+	  } }
 	{ extern int mono_wasm_jit_s2;
 	  printf ("[wasm-jit s2] sites=%lld entries=%lld full=%lld | unknown=%lld cold=%lld warm=%lld hot=%lld raised=%lld noprof=%lld budget_out=%lld inlined=%lld | ctx match=%lld miss=%lld (s2=%d)\n",
 		WJC_(WJC_S2_SITES), WJC_(WJC_S2_ENTRIES), WJC_(WJC_S2_FULL), WJC_(WJC_S2_UNKNOWN), WJC_(WJC_S2_COLD),
