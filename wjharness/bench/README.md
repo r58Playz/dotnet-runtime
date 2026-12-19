@@ -20,6 +20,7 @@ bench/
   osr/                MONO_WASM_JIT_OSR's positive control: osrtest.jar (Java loops + a C# library), see "osr"
   vsb/                a store-buffer litmus for Java volatile under IKVM + the JIT (MONO_WASM_JIT_VOLATILE_LOAD), see "vsb"
   mathx/              an edge-value check for IKVM_MATH_INTRINSICS (floor / ceil and the bit counts), see "mathx"
+  chaflip/            a late-flip litmus for CHA: a class that overrides a hot inlined call loads mid-run, see "chaflip"
   dnperf/             dotnet/performance's MicroBenchmarks in a browser page: chrome-engine.mjs (a BenchmarkDotNet
                       wasm engine), benchmark-main.mjs (BDN's main.mjs template + hooks), mt-shim/ (see "dnperf")
 ```
@@ -240,6 +241,18 @@ hash, so it must equal HotSpot's: -9079374641702988230 at the defaults (200,000 
 and `-Xint` agree, 2026-12-17). A batch whose hash differs from the first is printed and zeroes the checksum, so a tier
 change that alters a result fails the run. Run it with `wj j2d/run ours <dir> --jar mathx.jar --no-perf --no-attr
 --window-batches 1,20`, once with `--knob IKVM_MATH_INTRINSICS=0` (the calls) for the same checksum.
+
+## chaflip
+
+`wj bench/chaflip/build [--rounds N] [--install]` writes `$WJ_STATE/arms/chaflip/chaflip.jar` (8 rounds by default).
+Each round spins a hot static method that calls a virtual method no loaded class overrides, on an object read from a
+volatile field, and checks each answer against the object's own `kind`; after `chaflip.flipms` (6000 ms) a second
+thread loads the overriding class by name and publishes an instance of it, so CHA flips while the spinner runs. A round
+passes with 0 wrong dispatches and both classes seen; the checksum is N when every round passes, else 0. Run it with
+`wj j2d/run ours <dir> --jar chaflip.jar --no-perf --no-attr --window-batches 1,8`. On 2026-12-18 (f8e4effc7b0, n=1 a
+side) HotSpot 25 and our defaults read 8 of 8, and `--knob MONO_WASM_JIT_CHA_TRUST=1` (no guards: the positive
+control) 0 of 8, every call after the flip wrong (~240 M a round). A guard-free design must pass it and must fail it
+with its flip protocol disabled.
 
 ## vsb
 

@@ -1,0 +1,1 @@
+class ChaFlipBox%R% extends ChaFlip.Shape%R% { public ChaFlipBox%R%() { super(2); } @Override int area() { return 2; } }

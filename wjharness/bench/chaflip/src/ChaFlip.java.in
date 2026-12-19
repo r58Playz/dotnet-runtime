@@ -1,0 +1,51 @@
+// A late-flip litmus for CHA (the wasm JIT's class-hierarchy guards, and plan WP4c's guard-free design). Each round r
+// has a base class Shape%R% whose virtual area() no loaded class overrides, and a hot method step%R%() that reads a
+// volatile field, calls area() on what it read and checks the answer against the object's own `kind`. A tier-2
+// compile of step%R% inlines Shape%R%.area under a CHA guard (in the guard-free design, with no guard and a dependency
+// check). A second thread waits until step%R% is hot (chaflip.flipms), then loads ChaFlipBox%R%, which overrides area(), by
+// name: its vtable setup flips Shape%R%.area's CHA word while step%R% runs, and the thread publishes a ChaFlipBox%R% through
+// the field. A call that runs Shape%R%.area on a ChaFlipBox%R% is a wrong dispatch. A round passes with 0 wrong and both
+// classes seen. Checksum = rounds when every round passes, else 0: it must equal HotSpot's (`java -jar chaflip.jar`),
+// and MONO_WASM_JIT_CHA_TRUST=1 (an unsound instrument that drops the guards) must fail it, which is what shows the
+// litmus reaches a guard-free site. ChaFlipBox%R% is named only in a string, so nothing loads it early; every round has
+// its own pair of classes, because a CHA word flips once. Prints [bench] lines in IkvmBenchmarkStarter's format
+// (wj j2d/run --jar chaflip.jar drives it). Properties: chaflip.flipms (default 6000), chaflip.tailms (1500).
+public class ChaFlip {
+    static volatile boolean stop;
+    static int arg(String p, int d) { return Integer.getInteger(p, d); }
+
+//@ROUNDS@
+    interface Round { long[] spin(); void flip() throws Exception; }
+
+    public static void main(String[] args) throws Exception {
+        final int flipMs = arg("chaflip.flipms", 6000), tailMs = arg("chaflip.tailms", 1500);
+        Round[] rounds = {
+//@TABLE@
+        };
+        System.out.println("[bench] fixed-work: chaflip, " + rounds.length + " rounds, flip after " + flipMs + " ms");
+        System.out.println("[bench] warmup 0 steps in 0 ms (0 ms/step)");
+        int passed = 0;
+        for (int r = 0; r < rounds.length; r++) {
+            final Round rd = rounds[r];
+            stop = false;
+            Thread t = new Thread(() -> {
+                try { Thread.sleep(flipMs); rd.flip(); Thread.sleep(tailMs); }
+                catch (Exception e) { e.printStackTrace(); }
+                finally { stop = true; }
+            }, "chaflip-" + r);
+            long t0 = System.nanoTime();
+            t.start();
+            long[] c = rd.spin();
+            t.join();
+            double ms = (System.nanoTime() - t0) / 1e6;
+            boolean ok = c[0] == 0 && c[1] > 0 && c[2] > 0;
+            if (ok) passed++;
+            System.out.println("[chaflip] round " + r + ": calls " + (c[1] + c[2] + c[0]) + ", base seen " + c[2] + ", override seen "
+                + c[1] + ", wrong dispatches " + c[0] + (ok ? "" : c[0] != 0 ? "  WRONG" : "  (the flip did not race the spinner)"));
+            System.out.println("[bench] batch " + (r + 1) + "/" + rounds.length + ": " + ms + " ms (" + ms + " ms/step)");
+        }
+        System.out.println("[chaflip] rounds passed " + passed + " of " + rounds.length);
+        System.out.println("[bench] mean 0 ms/step over 0 steps; best batch 0 ms/step");
+        System.out.println("[bench] checksum " + (passed == rounds.length ? rounds.length : 0));
+    }
+}

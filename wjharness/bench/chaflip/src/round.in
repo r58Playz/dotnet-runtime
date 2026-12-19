@@ -1,0 +1,12 @@
+    static class Shape%R% { final int kind; Shape%R%() { kind = 1; } Shape%R%(int k) { kind = k; } int area() { return 1; } }
+    static volatile Shape%R% cur%R% = new Shape%R%();
+    // 0: a Shape%R% answered 1; 2: a Box%R% answered 2; 1: wrong (the answer is not the object's kind)
+    static int step%R%() { Shape%R% s = cur%R%; int a = s.area(); return a != s.kind ? 1 : a == 2 ? 2 : 0; }
+    static long[] spin%R%() {
+        long wrong = 0, sub = 0, base = 0;
+        while (!stop) { int x = step%R%(); if (x == 1) wrong++; else if (x == 2) sub++; else base++; }
+        return new long[] { wrong, sub, base };
+    }
+    static void flip%R%() throws Exception {
+        cur%R% = (Shape%R%) Class.forName("ChaFlipBox%R%").getDeclaredConstructor().newInstance();
+    }
