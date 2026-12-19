@@ -50,7 +50,7 @@
 // emits thousands of lines during a boot, so the running minimum converges within the first second and
 // then only ever tightens.
 import { spawn, execSync, spawnSync } from "child_process";
-import { mkdirSync, rmSync, existsSync, openSync, readSync, writeSync, closeSync, statSync, writeFileSync, appendFileSync, readFileSync, readdirSync } from "fs";
+import { mkdirSync, rmSync, existsSync, openSync, readSync, writeSync, closeSync, statSync, writeFileSync, appendFileSync, readFileSync, readdirSync, renameSync } from "fs";
 import { join, resolve } from "path";
 import { connect, attachPage, blockedHostArgs } from "./browser.mjs";
 import { readPartitionStats } from "./partition-alloc.mjs";
@@ -1140,7 +1140,14 @@ export function seedProfile (dest, { seed } = {}) {
   /* a registry name (lib/seeds.mjs), a directory, or a resolved definition; default MC_SEED, else 262n (DEFAULT_SEED) */
   seed = resolveSeed(seed).dir;
   if (!existsSync(seed)) throw new Error(`no seed profile at ${seed} — a fresh profile would re-download Minecraft mid-boot`);
-  rmSync(dest, { recursive: true, force: true });
+  /* A profile already at dest is a failed run's (reapProfile drops a clean run's) or a killed driver's: evidence, so it
+   * moves aside instead of being deleted (worldwait reused one path per index, and a chain's next play erased the
+   * 2026-12-18 262u wedge's profile). `wj reap` lists the `.prev-*` copies like any other. */
+  if (existsSync(dest)) {
+    const aside = `${dest}.prev-${new Date().toISOString().replace(/[:.]/g, "")}`;
+    renameSync(dest, aside);
+    console.log(`[seedProfile] kept the profile already at ${dest} as ${aside}`);
+  }
   mkdirSync(resolve(dest, ".."), { recursive: true });
   spawnSync("cp", cloneCopyArgs(seed, dest), { stdio: "inherit" });
   if (!existsSync(join(dest, "Default"))) throw new Error(`seed copy to ${dest} produced no Default/`);

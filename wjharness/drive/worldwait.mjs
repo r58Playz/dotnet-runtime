@@ -31,7 +31,7 @@ import { preflight } from "../lib/preflight.mjs";
 import { readFileSync, readdirSync, writeFileSync, mkdirSync, renameSync, openSync, readSync, closeSync } from "fs";
 import { readPartitionStats } from "../lib/mcdrive.mjs";
 import { join } from "path";
-import { defaultOut, RUNS as RUNS_DIR } from "../lib/paths.mjs";
+import { defaultOut } from "../lib/paths.mjs";
 
 const args = process.argv.slice(2);
 /* --seed NAME|DIR (lib/seeds.mjs), else MC_SEED, else 262n (DEFAULT_SEED) */
@@ -341,7 +341,7 @@ const results = [];
 preflight({ force: args.includes("--force") });
 
 for (let i = 1; i <= RUNS; i++) {
-  const profile = seedProfile(join(RUNS_DIR(), ".profiles", `worldwait-profile-${i}`), { seed: SEED });
+  const profile = seedProfile(join(OUT, `profile-${i}`), { seed: SEED });   // with the run's log, as the other drivers do
   const logPath = join(OUT, `run-${i}.log`);
   /* `uamem` is a plain page param, not a `wj.`/`ro.` knob, so it is appended rather than passed through
    * buildUrl's prefix machinery. Odd runs get the OLD behaviour (measurement on) so the control and the
