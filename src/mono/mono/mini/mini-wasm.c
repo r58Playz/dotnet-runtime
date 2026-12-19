@@ -1151,8 +1151,12 @@ gint64 mono_wasm_jit_cha_flipw_us [2];   /* total, max */
  * exit asks for the body's required re-emission (mono_wasm_jit_cha_dep_reemit, interp.c, on CHA_RETIRED's one-shot word),
  * which bakes the fresh word. `[wasm-jit chadep]` counts. 1 = on; 2, the positive control: U's word is always set, so
  * every activation runs in G (and asks for no re-emission, which would bake the same word); 3, the negative control: 1 without the flip's wait (bench/chaflip must fail). CHA_TRUST,
- * CHA_DEPCHK and CHA_DEOPT instrument the same guards and turn it off. 0 = off. */
-int mono_wasm_jit_cha_dep = 0;
+ * CHA_DEPCHK and CHA_DEOPT instrument the same guards and turn it off. 0 = off.
+ * 1 since 2026-12-19 (db2e5540bd0's build, runs/2026-12-19-b9, j2d/cells n=3 a side, M cycles against the defaults):
+ * mctick P with huge pages off -2.0% (base spread 1.2%), mctick E +0.3% (instructions -2.3%), mcgen P -0.4%, mcgen E -1.8%
+ * (spread 0.9%); the session before (b8, one process word) read -1.2 / -3.6 / +0.6 / +0.4%. jbox2d -0.6%. 262n Q60 n=3 a
+ * side: -2.7% cycles, 0 skipped ticks, late flips reaching 0-2 bodies. */
+int mono_wasm_jit_cha_dep = 1;
 /* MONO_WASM_JIT_CHA_DEP_EH: CHA_DEP also splits a body whose clauses are all typed catches, with the standard R353 record
  * (not EH_SLIM or EH_NOREC). A guard whose word load, or any reader of it, lies in a block reachable from a handler entry
  * keeps its real word in U, so a handler and whatever follows it run guarded and need no check (a set of blocks closed
@@ -2190,6 +2194,10 @@ mono_wasm_jit_auto_init (void)
 #ifdef HOST_BROWSER
 	if (mono_wasm_jit_cha_dep == 1 || mono_wasm_jit_cha_dep == 2)
 		mono_class_cha_flip_hook = wj_cha_flip_wait;   /* mode 3 does not wait: the negative control */
+	if (mono_wasm_jit_cha_dep)
+		printf ("[wasm-jit chadep] mode %d: tier-2 bodies drop their CHA guards and check a per-compile dependency word%s\n",
+			mono_wasm_jit_cha_dep, mono_wasm_jit_cha_dep == 2 ? " (always set: the positive control)" :
+			mono_wasm_jit_cha_dep == 3 ? " (no flip wait: the negative control)" : "");
 #endif
 	WJ_T2_KNOB (mono_wasm_jit_idhash, "MONO_WASM_JIT_IDHASH", 0, 3)
 	WJ_T2_KNOB (mono_wasm_jit_pred_verify, "MONO_WASM_JIT_PRED_VERIFY", 0, 2)
