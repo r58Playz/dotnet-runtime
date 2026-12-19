@@ -1386,7 +1386,7 @@ mono_wasm_jit_dump_stats (void)
 					printf ("[wasm-jit chadep] bodies=%d after-call checks=%d entry checks=%d elided-site marks=%d handlers unchecked=%d executed=%lld (cha_depchk=%d: 1 a word per body, 2 one shared word, 4 planned, 8 counted, 16 dense words, 32 exits store live locals; cha_trust=%d: an instrument, bodies whose guards CHA_TRUST=1 or 3 dropped)\n",
 						mono_wasm_jit_cha_depchk_bodies, mono_wasm_jit_cha_depchk_sites, mono_wasm_jit_cha_depchk_entries, mono_wasm_jit_cha_depchk_marks,
 						mono_wasm_jit_cha_depchk_handler, (long long) mono_wasm_jit_cha_depchk_exec, mono_wasm_jit_cha_depchk, mono_wasm_jit_cha_trust); }
-				{ extern int mono_wasm_jit_cha_flip_wait; extern gint32 mono_wasm_jit_cha_flipw_n [3]; extern gint64 mono_wasm_jit_cha_flipw_us [2];
+				{ extern int mono_wasm_jit_cha_flip_wait; extern gint32 mono_wasm_jit_cha_flipw_n [4]; extern gint64 mono_wasm_jit_cha_flipw_us [2];
 				  if (mono_wasm_jit_cha_flip_wait)
 					printf ("[wasm-jit chaflip] late flips waited for every thread=%d (total %lld us, max %lld us), skipped=%d, timed out at 10 s=%d (cha_flip_wait=1: an instrument; timed out must read 0)\n",
 						mono_wasm_jit_cha_flipw_n [0], (long long) mono_wasm_jit_cha_flipw_us [0], (long long) mono_wasm_jit_cha_flipw_us [1],
@@ -1577,20 +1577,20 @@ mono_wasm_jit_dump_stats (void)
 		(long long) mono_wasm_jit_cha_retired_n [3], mono_wasm_jit_cha_retired_hits, mono_class_cha_late_flips_compiling (),
 		mono_class_cha_late_flips (), mono_wasm_jit_cha_retired); }
 	{ extern int mono_wasm_jit_cha_dep, mono_wasm_jit_cha_dep_eh, mono_wasm_jit_cha_dep_pure; extern gint32 mono_wasm_jit_cha_dep_ehtab; extern gint64 mono_wasm_jit_cha_dep_n [16]; extern gint32 mono_wasm_jit_cha_dep_exits;
-	  extern gint32 mono_wasm_jit_cha_flipw_n [3];
+	  extern gint32 mono_wasm_jit_cha_flipw_n [4];
 	  /* MONO_WASM_JIT_CHA_DEP (mini-wasm.c, the counters' key there) */
 	  if (mono_wasm_jit_cha_dep)
 		printf ("[wasm-jit chadep] bodies split=%lld refused: EH=%lld lazy frame=%lld no liveness=%lld other=%lld | sites unreachable (guards kept)=%lld | "
 			"checks at entry=%lld after a call=%lld after another GC point=%lld in a poll=%lld | blocks split=%lld locals stored=%lld "
-			"spill slots=%lld G bytes=%lld | exits=%u (stats only, mod 2^32) re-emissions asked=%lld | words retired=%d | flips waited=%d did not wait=%d "
-			"timed out=%d (cha_dep=%d eh=%d pure=%d) G EH tables=%d\n",
+			"spill slots=%lld G bytes=%lld | exits=%u (stats only, mod 2^32) re-emissions asked=%lld | words set=%d links=%d | flips waited=%d "
+			"did not wait=%d timed out=%d no dependent body=%d (cha_dep=%d eh=%d pure=%d) G EH tables=%d\n",
 			(long long) mono_wasm_jit_cha_dep_n [0], (long long) mono_wasm_jit_cha_dep_n [1], (long long) mono_wasm_jit_cha_dep_n [2],
 			(long long) mono_wasm_jit_cha_dep_n [3], (long long) mono_wasm_jit_cha_dep_n [4], (long long) mono_wasm_jit_cha_dep_n [12],
 			(long long) mono_wasm_jit_cha_dep_n [5], (long long) mono_wasm_jit_cha_dep_n [6], (long long) mono_wasm_jit_cha_dep_n [7],
 			(long long) mono_wasm_jit_cha_dep_n [8], (long long) mono_wasm_jit_cha_dep_n [9], (long long) mono_wasm_jit_cha_dep_n [10],
 			(long long) mono_wasm_jit_cha_dep_n [15], (long long) mono_wasm_jit_cha_dep_n [11], (unsigned) mono_wasm_jit_cha_dep_exits,
-			(long long) mono_wasm_jit_cha_dep_n [14], mono_class_cha_dep_retired (), mono_wasm_jit_cha_flipw_n [0],
-			mono_wasm_jit_cha_flipw_n [1], mono_wasm_jit_cha_flipw_n [2], mono_wasm_jit_cha_dep, mono_wasm_jit_cha_dep_eh, mono_wasm_jit_cha_dep_pure,
+			(long long) mono_wasm_jit_cha_dep_n [14], mono_class_cha_dep_retired (), mono_class_cha_dep_links (), mono_wasm_jit_cha_flipw_n [0],
+			mono_wasm_jit_cha_flipw_n [1], mono_wasm_jit_cha_flipw_n [2], mono_wasm_jit_cha_flipw_n [3], mono_wasm_jit_cha_dep, mono_wasm_jit_cha_dep_eh, mono_wasm_jit_cha_dep_pure,
 			mono_wasm_jit_cha_dep_ehtab);
 	  if (mono_wasm_jit_cha_dep && mono_wasm_jit_stats) {
 		extern gint64 mono_wasm_jit_cha_dep_exec [4], mono_wasm_jit_cha_dep_exec_op [OP_LAST];

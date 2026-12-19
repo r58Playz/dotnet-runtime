@@ -1131,21 +1131,23 @@ gint32 mono_wasm_jit_cha_depchk_nolive;
  * today's guards stay, so nothing depends on the wait. It gives up at 10 s, counted, so a lock-order deadlock shows as a
  * timeout in `[wasm-jit chaflip]` (with the stragglers named after 1 s) instead of a hung run. 0 = off. */
 int mono_wasm_jit_cha_flip_wait = 0;
-gint32 mono_wasm_jit_cha_flipw_n [3];   /* waits, skipped (not RUNNING, log full, draining), timed out */
+gint32 mono_wasm_jit_cha_flipw_n [4];   /* waits, skipped (not RUNNING, log full, draining), timed out, not needed (CHA_DEP) */
 gint64 mono_wasm_jit_cha_flipw_us [2];   /* total, max */
 /* MONO_WASM_JIT_CHA_DEP (plan WP4c, design A; findings 2026-12-18 evening): a tier-2 body without EH clauses (but see
  * CHA_DEP_EH), on an eager
  * frame and not an OSR body, whose CHA guards read real words, is emitted as two functions of one module. U, the hot one,
- * reads each guard word as 0 (V8 folds the check and the miss path away) and instead checks the process's dependency word
- * (mono_class_cha_dep_word) wherever an activation could have missed a flip with a dropped guard ahead of it: at entry,
+ * reads each guard word as 0 (V8 folds the check and the miss path away) and instead checks its compile's dependency word
+ * (mono_class_cha_dep_word_new) wherever an activation could have missed a flip with a dropped guard ahead of it: at entry,
  * and after each flip point (an effective GC point that is not a raise; a planned loop poll checks in its slow path, after
  * the helper) from which a dropped guard is reachable before the next one (wj_cd_plan_split, mini-wasm-emitter.inc). The
  * IR is split after each such point, so a set word resumes at a block start: U stores that block's live-in locals just
  * below its frame and `return_call`s G, the guarded body in the dispatch form, a second function of the module with U's
- * type and locals (V8 compiles it on first call), which reloads them and runs the activation to its end on U's frame. A
- * late flip retires the word (class-setup-vtable.c) and then, under the loader lock and before the overriding class's
- * vtable is published, waits until every thread has drained an empty publication (wj_cha_flip_wait), so no thread runs a
- * dropped guard past a flip without passing a check first. A U whose word was retired exits at each check, and its first
+ * type and locals (V8 compiles it on first call), which reloads them and runs the activation to its end on U's frame. Each
+ * dropped guard registers the word under its method's CHA record (method-to-ir.c, mono_class_cha_dep_register); a late
+ * flip sets the words registered under the overridden method (class-setup-vtable.c) and, if it set any, then waits, under
+ * the loader lock and before the overriding class's vtable is published, until every thread has drained an empty
+ * publication (wj_cha_flip_wait), so no thread runs a dropped guard past a flip without passing a check first. A U whose
+ * word was set exits at each check, and its first
  * exit asks for the body's required re-emission (mono_wasm_jit_cha_dep_reemit, interp.c, on CHA_RETIRED's one-shot word),
  * which bakes the fresh word. `[wasm-jit chadep]` counts. 1 = on; 2, the positive control: U's word is always set, so
  * every activation runs in G (and asks for no re-emission, which would bake the same word); 3, the negative control: 1 without the flip's wait (bench/chaflip must fail). CHA_TRUST,
@@ -1813,7 +1815,7 @@ int mono_wasm_jit_vcall_aot_ways = 1; /* MONO_WASM_JIT_VCALL_AOT_WAYS: N-way inl
 /* MONO_WASM_JIT_CHA_FLIP_WAIT (the knob's comment): class setup's hook, under the loader lock, before the vtable is
  * published. Runs only on a thread in RUNNING state; anything else is counted as skipped. */
 static void
-wj_cha_flip_wait (MonoClass *klass)
+wj_cha_flip_wait (MonoClass *klass, int ndeps)
 {
 	extern gint32 mono_wasm_jit_rendezvous_barrier (void);
 	extern int mono_wasm_jit_hook_wait_kind (gint32 epoch, int timeout_ms, int flip);
@@ -1822,6 +1824,12 @@ wj_cha_flip_wait (MonoClass *klass)
 	gint64 t0, us, mx;
 	gint32 ep, n;
 	int to;
+	if (mono_wasm_jit_cha_dep && !mono_wasm_jit_cha_flip_wait && ndeps == 0) {
+		if (mono_atomic_inc_i32 (&mono_wasm_jit_cha_flipw_n [3]) <= 16)   /* no guard-free body depends on what flipped */
+			printf ("[wasm-jit chaflip] %s%s%s: no dependent body, no wait\n", m_class_get_name_space (klass),
+				*m_class_get_name_space (klass) ? "." : "", m_class_get_name (klass));
+		return;
+	}
 	if (!self || mono_thread_info_current_state (self) != STATE_RUNNING) {
 		if (mono_atomic_inc_i32 (&mono_wasm_jit_cha_flipw_n [1]) <= 16 && mono_wasm_jit_cha_dep)
 			printf ("[wasm-jit chadep] UNSOUND: a late flip for %s did not wait (its thread is not RUNNING)\n", m_class_get_name (klass));
@@ -1845,8 +1853,8 @@ wj_cha_flip_wait (MonoClass *klass)
 		mx = mono_atomic_load_i64 (&mono_wasm_jit_cha_flipw_us [1]);
 	while (us > mx && mono_atomic_cas_i64 (&mono_wasm_jit_cha_flipw_us [1], us, mx) != mx);
 	if (n <= 64)
-		printf ("[wasm-jit chaflip] #%d (%lld ms): waited %lld us for every thread to adopt epoch %d, %s%s%s's vtable not yet published%s%s\n",
-			n, (long long) mono_msec_ticks (), (long long) us, ep, m_class_get_name_space (klass),
+		printf ("[wasm-jit chaflip] #%d (%lld ms): %d dependent bodies; waited %lld us for every thread to adopt epoch %d, %s%s%s's vtable not yet published%s%s\n",
+			n, (long long) mono_msec_ticks (), ndeps, (long long) us, ep, m_class_get_name_space (klass),
 			*m_class_get_name_space (klass) ? "." : "", m_class_get_name (klass), to ? " | TIMED OUT at 10 s" : "",
 			mono_wasm_jit_compiling_here_get () ? " | in a JIT compile" : "");
 	if (to && mono_wasm_jit_cha_dep)
@@ -1862,7 +1870,7 @@ mono_wasm_jit_cha_dep_word_for_compile (MonoCompile *cfg)
 		return NULL;
 	if (mono_wasm_jit_cha_dep == 2)
 		return &mono_wasm_jit_cha_dep_set_word;
-	return mono_class_cha_dep_word ();
+	return mono_class_cha_dep_word_new ();
 }
 #endif
 

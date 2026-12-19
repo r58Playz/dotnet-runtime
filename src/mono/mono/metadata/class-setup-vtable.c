@@ -1019,6 +1019,7 @@ typedef struct _MonoChaRec {
 	volatile gint32 guarded;  /* a JIT guard took this word (mono_class_cha_word_for_guard): its flip is a late invalidation */
 	volatile gint32 rta;      /* MONO_WASM_JIT_CHA_RTA (a census): a class with a runtime vtable dispatches this slot elsewhere */
 	MonoClass *by;            /* the first class whose vtable setup set the word */
+	struct _MonoChaDep *deps; /* MONO_WASM_JIT_CHA_DEP: the dependency words of compiles that dropped a guard on m (cha_mx) */
 } MonoChaRec;
 
 #define CHA_BUCKETS 16384
@@ -1166,52 +1167,67 @@ cha_shared_rotate (MonoMethod *m)
 	return sh;
 }
 
-/* MONO_WASM_JIT_CHA_DEP (mini-wasm.c): the dependency word every guard-free body checks, one for the process. A compile
- * reads it when its cfg is set up (mini.c), before its first guard sets `guarded` (mono_class_cha_word_for_guard); a flip
- * that sees `guarded` retires the current word, which is the compile's or a later one (a retired word stays set), and
- * publishes a fresh one for later compiles. NULL until a compile first asks, and nothing retires a word no body baked. */
-static volatile gint32 *volatile cha_dep_cur;
-static gint32 cha_dep_nretired;
+/* MONO_WASM_JIT_CHA_DEP (mini-wasm.c): each tier-2 compile checks a dependency word of its own
+ * (mono_class_cha_dep_word_new, at its cfg's setup, mini.c), and each guard it drops registers that word under the
+ * guarded method's record (mono_class_cha_dep_register). A flip of a method sets the words registered under it and
+ * forgets them (cha_dep_fire): only the bodies that dropped a guard on that method leave their guard-free code. One word
+ * for the process sent every split body to G and to re-emission at any late flip, and each re-emission re-framed its
+ * consolidated group: a 106 s server stall on 262n (findings 2026-12-19). Words and links live in arenas, never freed:
+ * bodies bake the words. */
+typedef struct _MonoChaDep {
+	volatile gint32 *w;
+	struct _MonoChaDep *next;
+} MonoChaDep;
+static gint32 cha_dep_nset, cha_dep_nlinks;
 
 gint32 *
-mono_class_cha_dep_word (void)
+mono_class_cha_dep_word_new (void)
 {
-	volatile gint32 *w = cha_dep_cur;
-	if (G_UNLIKELY (!w)) {
-		pthread_mutex_lock (&cha_shard_mx);
-		if (!cha_dep_cur) {
-			gint32 *nw = g_new0 (gint32, 1);   /* never freed: bodies bake it */
-			mono_memory_barrier ();
-			cha_dep_cur = nw;
-		}
-		w = cha_dep_cur;
-		pthread_mutex_unlock (&cha_shard_mx);
+	static gint32 *arena;
+	static int used = CHA_CHUNK;
+	gint32 *w;
+	pthread_mutex_lock (&cha_mx);
+	if (used == CHA_CHUNK) {
+		arena = g_new0 (gint32, CHA_CHUNK);
+		used = 0;
 	}
-	mono_memory_barrier ();   /* the word before any guard's `guarded`: pairs with cha_note_overrides */
-	return (gint32 *) w;
+	w = &arena [used++];
+	pthread_mutex_unlock (&cha_mx);
+	return w;
 }
 
+/* dependency words set by flips, and links registered */
 gint32
 mono_class_cha_dep_retired (void)
 {
-	return cha_dep_nretired;
+	return cha_dep_nset;
 }
 
-/* set the current dependency word and publish a fresh one; called after a guarded method's own word was set and its
- * `guarded` read (cha_note_overrides), or when the table fills */
-static void
-cha_dep_retire (void)
+gint32
+mono_class_cha_dep_links (void)
 {
-	pthread_mutex_lock (&cha_shard_mx);
-	if (cha_dep_cur) {
-		volatile gint32 *old = cha_dep_cur;
-		gint32 *nw = g_new0 (gint32, 1);   /* never freed: bodies bake it */
-		mono_atomic_store_i32 ((gint32 *) old, 1);
+	return cha_dep_nlinks;
+}
+
+/* set every dependency word registered under R and forget them; the number of words this set */
+static int
+cha_dep_fire (MonoChaRec *r)
+{
+	MonoChaDep *d;
+	int n = 0;
+	pthread_mutex_lock (&cha_mx);
+	for (d = r->deps; d; d = d->next)
+		if (!*d->w) {
+			mono_atomic_store_i32 ((gint32 *) d->w, 1);
+			++n;
+		}
+	r->deps = NULL;
+	pthread_mutex_unlock (&cha_mx);
+	if (n) {
 		mono_memory_barrier ();
-		cha_dep_cur = nw;
-		cha_dep_nretired++;
+		mono_atomic_add_i32 (&cha_dep_nset, n);
 	}
-	pthread_mutex_unlock (&cha_shard_mx);
+	return n;
 }
 
 static MonoChaRec *
@@ -1267,6 +1283,42 @@ cha_get (MonoMethod *m)
 	return r;
 }
 
+/* MONO_WASM_JIT_CHA_DEP: a compile whose dependency word is W drops a guard on M (whose word it took through
+ * mono_class_cha_word_for_guard and read as 0). Registered under M's record; if M was overridden since (or the table is
+ * full), W is set here instead, before the compile's body can run. The link, then a full barrier, then M's word: a flip
+ * stores M's word, then (a barrier, `guarded`, cha_mx) walks the links, so one of the two sees the other. */
+void
+mono_class_cha_dep_register (MonoMethod *m, gint32 *w)
+{
+	static MonoChaDep *chunk;
+	static int used = CHA_CHUNK;
+	MonoChaRec *r;
+	if (!w || *w)
+		return;
+	r = m && mono_class_cha_enabled () ? cha_get (m) : NULL;
+	if (!r) {
+		mono_atomic_store_i32 (w, 1);
+		return;
+	}
+	pthread_mutex_lock (&cha_mx);
+	if (!r->deps || r->deps->w != w) {
+		MonoChaDep *d;
+		if (used == CHA_CHUNK) {
+			chunk = g_new0 (MonoChaDep, CHA_CHUNK);
+			used = 0;
+		}
+		d = &chunk [used++];
+		d->w = w;
+		d->next = r->deps;
+		r->deps = d;
+		cha_dep_nlinks++;
+	}
+	mono_memory_barrier ();
+	if (*r->wordp)
+		mono_atomic_store_i32 (w, 1);
+	pthread_mutex_unlock (&cha_mx);
+}
+
 /* The method's word (created at 0 if absent), or NULL when recording is off or the table is full. */
 gint32 *
 mono_class_cha_word (MonoMethod *m)
@@ -1320,10 +1372,11 @@ mono_class_cha_late_flips (void)
  * probe at startup (mono_wasm_jit_auto_init); the late-flip line says which flips it saw. */
 int (*mono_class_cha_compiling_probe) (void);
 static volatile gint32 cha_nlate_compiling;
-/* MONO_WASM_JIT_CHA_FLIP_WAIT (an instrument, mini-wasm.c): called once for a class whose vtable setup flipped a guarded
- * word, under the loader lock and before the vtable is published -- where a guard-free design's flip would wait for every
- * thread to pass a check. NULL unless the JIT installs it. */
-void (*mono_class_cha_flip_hook) (MonoClass *klass);
+/* MONO_WASM_JIT_CHA_FLIP_WAIT (an instrument) and MONO_WASM_JIT_CHA_DEP (mini-wasm.c): called once for a class whose
+ * vtable setup flipped a guarded word, under the loader lock and before the vtable is published, with the number of
+ * dependency words that setup set -- where a guard-free body's flip waits for every thread to pass a check. NULL unless
+ * the JIT installs it. */
+void (*mono_class_cha_flip_hook) (MonoClass *klass, int ndeps);
 
 gint32
 mono_class_cha_late_flips_compiling (void)
@@ -1349,6 +1402,7 @@ cha_note_overrides (MonoClass *klass, MonoMethod **vtable)
 	MonoClass *parent = klass->parent;
 	int i;
 	gboolean late = FALSE;
+	int ndeps = 0;   /* MONO_WASM_JIT_CHA_DEP: dependency words this setup set */
 	if (!parent || !parent->vtable || !mono_class_cha_enabled ())
 		return;
 	for (i = 0; i < parent->vtable_size; ++i) {
@@ -1365,8 +1419,12 @@ cha_note_overrides (MonoClass *klass, MonoMethod **vtable)
 					mono_atomic_store_i32 ((gint32 *) r->wordp, 1);
 			for (b = 0; b < cha_shared; ++b)
 				mono_atomic_store_i32 ((gint32 *) cha_shard_cur [b], 1);
-			cha_dep_retire ();
+			for (b = 0; b < CHA_BUCKETS; ++b)
+				for (r = cha_tab [b]; r; r = r->next)
+					ndeps += cha_dep_fire (r);
 			cha_on = 0;
+			if (mono_class_cha_flip_hook)
+				mono_class_cha_flip_hook (klass, ndeps);
 			return;
 		}
 		if (!*r->wordp) {
@@ -1381,7 +1439,7 @@ cha_note_overrides (MonoClass *klass, MonoMethod **vtable)
 			if (r->guarded) {
 				gint32 n = mono_atomic_inc_i32 (&cha_nlate);
 				int sh = cha_shared_rotate (pm);
-				cha_dep_retire ();   /* MONO_WASM_JIT_CHA_DEP: every guard-free body exits at its next check */
+				ndeps += cha_dep_fire (r);   /* MONO_WASM_JIT_CHA_DEP: the bodies that dropped a guard on pm */
 				late = TRUE;
 				gboolean in_compile = mono_class_cha_compiling_probe && mono_class_cha_compiling_probe ();
 				if (in_compile)
@@ -1405,7 +1463,7 @@ cha_note_overrides (MonoClass *klass, MonoMethod **vtable)
 		}
 	}
 	if (late && mono_class_cha_flip_hook)
-		mono_class_cha_flip_hook (klass);
+		mono_class_cha_flip_hook (klass, ndeps);
 }
 
 /* MONO_WASM_JIT_CHA_RTA: AN INSTRUMENT (a census), read once; 0 = off. A CHA word is set when a class whose vtable OVERRIDES

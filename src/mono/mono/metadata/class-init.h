@@ -79,12 +79,16 @@ mono_class_cha_word_for_guard (MonoMethod *m);
 gint32
 mono_class_cha_late_flips (void);
 gint32 *
-mono_class_cha_dep_word (void);
+mono_class_cha_dep_word_new (void);
+void
+mono_class_cha_dep_register (MonoMethod *m, gint32 *w);
 gint32
 mono_class_cha_dep_retired (void);
+gint32
+mono_class_cha_dep_links (void);
 
 extern int (*mono_class_cha_compiling_probe) (void);
-extern void (*mono_class_cha_flip_hook) (MonoClass *klass);
+extern void (*mono_class_cha_flip_hook) (MonoClass *klass, int ndeps);
 
 gint32
 mono_class_cha_late_flips_compiling (void);

@@ -11194,8 +11194,11 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						if (G_UNLIKELY (mono_wasm_jit_cha_trust == 4))
 							cfg->wasm_cha_zero = g_slist_prepend_mempool (cfg->mempool, cfg->wasm_cha_zero, cfg->cbb->last_ins);
 						/* MONO_WASM_JIT_CHA_DEP (mini-wasm.c): a guard on a real word, which the guard-free body U reads as 0 */
-						if (G_UNLIKELY (cfg->wasm_cha_dep_word != NULL) && !gi_trap && !gi_never)
+						if (G_UNLIKELY (cfg->wasm_cha_dep_word != NULL) && !gi_trap && !gi_never) {
 							cfg->wasm_cha_dzero = g_slist_prepend_mempool (cfg->mempool, cfg->wasm_cha_dzero, gi_wload);
+							/* the guard's word is gi_target's (or its shard's): a flip of gi_target sets this compile's word */
+							mono_class_cha_dep_register (gi_target, cfg->wasm_cha_dep_word);
+						}
 						if (G_UNLIKELY (mono_wasm_jit_cha_census))
 							cfg->wasm_cha_guards = g_slist_prepend_mempool (cfg->mempool, cfg->wasm_cha_guards, cfg->cbb->last_ins);
 						if (G_UNLIKELY (mono_wasm_jit_cha_census & 2)) {
