@@ -1,0 +1,20 @@
+    // --shape poll: the spinning code's only flip point is its loop's safepoint poll. burst%R% is called again and again (so
+    // it reaches tier 2 without OSR), reads a plain instance field (no class-init check, no volatile access) and calls
+    // area() on what it read; HotSpot may hoist the read out of one burst, so each burst re-reads it at entry.
+    static class Shape%R% { final int kind; Shape%R%() { kind = 1; } Shape%R%(int k) { kind = k; } int area() { return 1; } }
+    static final class Holder%R% { Shape%R% cur = new Shape%R%(); }
+    static final Holder%R% h%R% = new Holder%R%();
+    static void burst%R%(Holder%R% h, long[] c) {
+        for (int i = 0; i < 65536; i++) {
+            Shape%R% s = h.cur; int a = s.area();
+            if (a != s.kind) c[0]++; else if (a == 2) c[1]++; else c[2]++;
+        }
+    }
+    static long[] spin%R%() {
+        Holder%R% h = h%R%; long[] c = new long[3];
+        while (!stop) burst%R%(h, c);
+        return new long[] { c[0], c[1], c[2] };
+    }
+    static void flip%R%() throws Exception {
+        h%R%.cur = (Shape%R%) Class.forName("ChaFlipBox%R%").getDeclaredConstructor().newInstance();
+    }
