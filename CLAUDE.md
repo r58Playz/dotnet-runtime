@@ -503,6 +503,10 @@ E = `taskset 8-11` (one Gracemont cluster, the N100 proxy; not cgroup-fenced). m
   was replaced). Ratios are against that session's HotSpot: 0.3059 (0.2945-0.3131) P, 0.4844 (0.4831-0.4852) E. The
   2026-12-18 re-take before it (`CHA_RETIRED`, `IKVM_MATH_INTRINSICS`; `runs/2026-12-18-xrt2`) read 0.4396 / 0.6743
   here, 5.65 / 10.19 on mctick and 56.7 / 92.0 on mcgen. The other rows are 2026-12-12's.
+* **Ours against TeaVM FULL in one session** (2026-12-19 evening, `runs/2026-12-19-xrt4`, the same build, HotSpot, TeaVM
+  FULL and ours interleaved, n=3 / n=2): ours / TeaVM is 1.06x P / 1.00x E on jbox2d, 1.13x / 1.04x on mctick and
+  0.80x / 0.78x on mcgen (TeaVM's E mcgen n=1). Ours / HotSpot read 1.42x / 1.35x, 3.39x / 3.28x and 2.57x / 2.24x
+  there; ours' mctick ran 3-4% slower than in the afternoon's rows (not established why), so those stay the reference.
 * **Lazy linking no longer costs jbox2d anything**: the ikvmc'd jar under the same JIT is within 2% of ours on both
   core sets. M95 g32 (2026-12-03) first read it gone: RETYPE_RET and the knob promotions took R527's erased-signature
   residue (`object modopt(__<Unloadable>)` in baked signatures, a cast after every use). That, not a new lever, is most
@@ -677,8 +681,8 @@ E = `taskset 8-11`, not fenced. ms/chunk, mean (range):
   (21.59-23.51) on 2026-12-18 and 24.24 (21.68-26.81) on 2026-12-19; E 43.9, 43.96 and 40.10. A ratio from one session's
   pair is not a trend. Pooled over the three (n=6), HotSpot is 24.36 P and 42.65 E, and ours 2.31x and 2.14x. The 12-19
   rows are described under jbox2d's table.
-- **Ours is 0.81x TeaVM FULL on P and 0.77x on E** (2026-12-19 rows against 2026-12-12's TeaVM), so worldgen's target
-  is HotSpot (user, 2026-11-30).
+- **Ours is 0.80x TeaVM FULL on P and 0.78x on E** (one session, 2026-12-19 evening, under jbox2d's table), so
+  worldgen's target is HotSpot (user, 2026-11-30).
 - Ours' warm-up must outlast consolidation's settle (+159-171 s P, +242 s E here): read window.json's `consol`.
 - Batch 17 reads 1.6x the window median in every run of ours and in no other arm's, a deterministic ~1.5% of ours'
   window.
