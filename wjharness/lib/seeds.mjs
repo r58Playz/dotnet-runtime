@@ -39,8 +39,9 @@ export const MCSR_DIR = SEEDS_DIR();
  *   SDLNativesLoader finds no SDL3 and runs without controllers. Without mods (262n, 2026-11-06) Minecraft's own
  *   narrator also fails, caught: text2speech's NarratorLinux loads flite through JNA, whose Native cannot initialise in a
  *   browser ("Could not initialize class com.sun.jna.Native" from NativeLibrary.<clinit>; native logs "Error while
- *   loading the narrator" the same way). */
-const BENIGN_262 = /Could not initialize class oshi\.|at oshi\.|Could not initialize class LocalGE|no SDL3 in java\.library\.path|Could not initialize class com\.sun\.jna\.Native|at com\.sun\.jna\.|text2speech/;
+ *   loading the narrator" the same way). Since ikvmcraft b7dc04b bundles JNA (2026-12-20), Native initialises and the
+ *   load fails one step later: "Unable to load library 'flite'", "libflite.so: not in the wasm static library registry". */
+const BENIGN_262 = /Could not initialize class oshi\.|at oshi\.|Could not initialize class LocalGE|no SDL3 in java\.library\.path|Could not initialize class com\.sun\.jna\.Native|at com\.sun\.jna\.|text2speech|Unable to load library 'flite'|libflite\.so/;
 const keys = (s, waits = {}) => s.split(/\s+/).filter(Boolean).map((k) => [k, k, waits[k] ?? (k === "Enter" ? 2500 : 900)]);
 
 /* Read off screenshots after every key (vcmp R509 for 1.16.5 and 26.2; autoworld.sh for MCSR). Keyboard only:
