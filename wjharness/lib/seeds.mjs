@@ -143,6 +143,19 @@ export const SEEDS = {
     quitTabs: null,
     benignRx: BENIGN_262,
   },
+  /* 26.4.1 (2026-12-20): ikvmcraft b7dc04b's launcher default (26.4.1 + Fabric 0.20.1). The profile is seed-262n's (the
+   * same save, peaceful, RD 12) with 26.4.1 + Fabric 0.20.1 installed by the app on a first run (MC_SEED_PROFILE=<seed-262n>
+   * with --seed 264n) and promoted from that run's profile. Title marker: either generation's, checked on that run. */
+  "264n": {
+    dir: "seed-264n", version: "26.4.1", fabric: "0.20.1",
+    what: "26.4.1 + Fabric 0.20.1, NO mods, 262n's save (peaceful, RD 12) (2026-12-20): the launcher's default since ikvmcraft b7dc04b",
+    titleRx: /Game took [\d.]+ seconds to start|Overlay is removed!|Created: \d+x\d+x\d+ minecraft:textures\/atlas\/shulker_boxes\.png-atlas/,
+    joinRx: /joined the game/,
+    genRx: /Preparing start region for dimension|Preparing spawn area: \d+%/,
+    menu: keys("Tab Enter Tab Tab Enter", { Enter: 3500 }),
+    quitTabs: null,
+    benignRx: BENIGN_262,
+  },
 };
 
 /**

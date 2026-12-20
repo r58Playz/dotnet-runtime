@@ -20,6 +20,9 @@ for a in "$@"; do case "$a" in --java) JAVA=1 ;; --install) INSTALL=1 ;; *) echo
 cd "$SRC"
 # IKVM's global.json pins a 10.0.x SDK; a dotnet first in PATH that has none (a user-local .NET 11 install) fails every
 # step with rc 155 "A compatible .NET SDK was not found". Fall back to a distro install that resolves it.
+# IKVM_DOTNET (machine.env) names one explicitly. From 2026-12-18 to 12-20 the distro had only an 11.0 SDK, the fallback
+# below found none, and `--install` staged nothing.
+if [ -n "${IKVM_DOTNET:-}" ]; then export PATH="$IKVM_DOTNET:$PATH" DOTNET_ROOT="$IKVM_DOTNET"; fi
 if ! dotnet --version > /dev/null 2>&1; then
   for d in /usr/share/dotnet /usr/lib/dotnet /usr/lib64/dotnet; do
     if [ -x "$d/dotnet" ] && "$d/dotnet" --version > /dev/null 2>&1; then export PATH="$d:$PATH"; echo "ikvm-runtime: SDK from $d ($(dotnet --version))"; break; fi

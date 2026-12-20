@@ -222,6 +222,13 @@ const EVENTS = {
   L: [
     `${C}/cycles,period=2000003/u`,
   ],
+  // LB: which code executes (2026-12-20, findings note "which of ours' code runs"; read with fe/lbrexec): cycles with the
+  // whole user branch stack (-j any,u below), so every sample carries the 32 last taken branches and with them the
+  // straight-line ranges that ran between them; with a jitdump. ~2.3 k samples a second on a P-core, under this box's
+  // perf_event_max_sample_rate (4000); perf.data is ~1 GB for a 40,000-tick mctick run of ours.
+  LB: [
+    `${C}/cycles,period=2000003/u`,
+  ],
   // MA..MD, MP, MX: where the P-cores' load misses stall and why (2026-12-19, findings note "memory stalls against TeaVM, by
   // level and cause"), counted (/u), periods <= ~1 sample/ms on TeaVM's mctick. Five GP events schedule only when the
   // event codes allow it: mem_load_retired.*, mem_load_l3_*_retired.*, l2_rqsts.rfo_miss, ld_blocks.store_forward and
@@ -694,13 +701,13 @@ if (HS && MC) {
     "--disable-sync", "--disable-background-networking", "--disable-client-side-phishing-detection",
     "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
     "--ignore-gpu-blocklist", "--use-gl=angle", `--use-angle=${angleBackend()}`,
-    `--js-flags=--stack-trace-limit=64,--no-logfile-per-isolate,--logfile=+${XCPROF || XC_JIT ? ",--perf-basic-prof" : ""}${XCPROF_JIT || XC_JIT ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}${opt("js-flags-extra") ? "," + opt("js-flags-extra") : ""}${PERF && JITDUMP && (SET === "A" || SET === "C" || SET === "CM" || SET === "D" || SET === "F" || SET === "U" || SET === "L" || SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EB" || SET === "EW" || SET === "W" || SET === "LL" || SET === "M3") ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}`,  // jitdump only where a by-function reader needs it (A, C's call-site census, D's stalls by function, EB's mispredicts by function: fe/cycfn --event; EW and W, whose STLB-miss forms fe/emiss decodes from it, were missing until 2026-12-15); the logfile pair stops --perf-prof's implied --log writing isolate-*.log into the cwd (lib/mcdrive.mjs launchGame)
+    `--js-flags=--stack-trace-limit=64,--no-logfile-per-isolate,--logfile=+${XCPROF || XC_JIT ? ",--perf-basic-prof" : ""}${XCPROF_JIT || XC_JIT ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}${opt("js-flags-extra") ? "," + opt("js-flags-extra") : ""}${PERF && JITDUMP && (SET === "A" || SET === "C" || SET === "CM" || SET === "D" || SET === "F" || SET === "U" || SET === "L" || SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EB" || SET === "EW" || SET === "W" || SET === "LL" || SET === "M3" || SET === "LB") ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}`,  // jitdump only where a by-function reader needs it (A, C's call-site census, D's stalls by function, EB's mispredicts by function: fe/cycfn --event; EW and W, whose STLB-miss forms fe/emiss decodes from it, were missing until 2026-12-15); the logfile pair stops --perf-prof's implied --log writing isolate-*.log into the cwd (lib/mcdrive.mjs launchGame)
     "about:blank"];
   delete env.WAYLAND_DISPLAY; delete env.XDG_SESSION_TYPE;
   env.__J2D_PROFILE = prof;
 }
 
-const perfArgs = PERF ? ["record", "-q", "-k", "1", ...(SET === "L" ? ["-j", "any_call,u"] : []), ...(SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EW" || SET === "W" || SET === "LL" || SET === "M3" ? ["-d"] : []), ...(SET === "LL" ? ["-W"] : []), ...PERF_EXTRA, "-e", EVENTS.join(","), "-o", join(outdir, "perf.data"), "--", ...cmd] : cmd;
+const perfArgs = PERF ? ["record", "-q", "-k", "1", ...(SET === "L" ? ["-j", "any_call,u"] : SET === "LB" ? ["-j", "any,u"] : []), ...(SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EW" || SET === "W" || SET === "LL" || SET === "M3" ? ["-d"] : []), ...(SET === "LL" ? ["-W"] : []), ...PERF_EXTRA, "-e", EVENTS.join(","), "-o", join(outdir, "perf.data"), "--", ...cmd] : cmd;
 const exe = PERF ? "perf" : perfArgs.shift();
 writeFileSync(join(outdir, "cmd.txt"), [exe, ...perfArgs].join(" ") + "\n");
 // detached: perf and the workload get their own process group, so the teardown signals exactly them. cwd outdir: the

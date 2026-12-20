@@ -33,6 +33,7 @@ const KEYS = [
   ["IKVMCRAFT", "the ikvmcraft app checkout the harness drives", undefined],
   ["IKVM_SRC", "the IKVM fork checkout (ikvm-wasm-build/tools/ikvm/ikvm)", undefined],
   ["IKVM_BUILD", "the ikvm-wasm-build checkout (its .nuget cache builds IKVM.Runtime)", undefined],
+  ["IKVM_DOTNET", "a .NET install root holding an SDK that the IKVM fork's global.json accepts (10.0.x), for build/ikvm-runtime.sh when the dotnet on PATH has none", undefined],
   ["MESA_WINK", "the mesa-wink checkout (GL stack)", undefined],
   ["TEAVM_DIR", "a TeaVM checkout holding commit 9be5eca57, which bench/teavm-cli builds the pinned TeaVM from", undefined],
   ["CHROMIUM_SRC", "a chromium checkout (src/, v8 at src/v8), for checking V8 claims", undefined],
