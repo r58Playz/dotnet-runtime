@@ -22,6 +22,18 @@ NAMES = {   # perf evlist names -> short keys
     'br_inst_retired.indirect': 'indirect_br', 'icache_data.stalls': 'icache_stall_cycles',
     'itlb_misses.walk_completed': 'itlb_walks', 'br_misp_retired.all_branches': 'br_misp',
     'memory_activity.stalls_l1d_miss': 'l1d_miss_stall_cycles',
+    # sets MA..MD and LL (P-core memory: stalls by serving level, misses in flight, load sources, L2 and prefetch,
+    # stores and blocks; PEBS load latency)
+    'memory_activity.stalls_l2_miss': 'l2_miss_stall_cycles', 'memory_activity.stalls_l3_miss': 'l3_miss_stall_cycles',
+    'l1d_pend_miss.pending': 'l1d_pending', 'l1d_pend_miss.pending_cycles': 'l1d_pending_cycles',
+    'l1d_pend_miss.fb_full': 'fb_full_cycles', 'mem_load_retired.fb_hit': 'fb_hit', 'mem_load_retired.l2_hit': 'l2_hit',
+    'mem_load_retired.l3_hit': 'l3_hit', 'mem_load_l3_hit_retired.xsnp_fwd': 'xsnp_fwd', 'mem_load_l3_hit_retired.xsnp_no_fwd': 'xsnp_no_fwd',
+    'mem_load_l3_miss_retired.local_dram': 'local_dram',
+    'l2_rqsts.demand_data_rd_miss': 'l2_dd_miss', 'l2_rqsts.all_demand_data_rd': 'l2_dd_all',
+    'l2_rqsts.code_rd_miss': 'l2_code_miss', 'l2_rqsts.all_code_rd': 'l2_code_all', 'offcore_requests.demand_data_rd': 'offcore_data_rd',
+    'l2_lines_out.useless_hwpf': 'useless_hwpf', 'l2_lines_in.all': 'l2_lines_in', 'ld_blocks.store_forward': 'st_fwd_block',
+    'resource_stalls.sb': 'sb_full_cycles', 'exe_activity.bound_on_stores': 'store_bound_cycles',
+    'l2_rqsts.rfo_miss': 'rfo_l2_miss', 'mem-loads-aux': 'ldlat_aux', 'mem-loads': 'ldlat_loads',
     # set E (Gracemont, j2d/run --events E): the same keys where the question is the same
     'mem_load_uops_retired.l1_miss': 'l1_miss', 'mem_load_uops_retired.l2_miss': 'l2_miss',
     'mem_uops_retired.all_loads': 'loads', 'mem_uops_retired.all_stores': 'stores',

@@ -81,7 +81,7 @@ def run_threads(rundir, top, jit=False):
     tot = sum(per[t][cyc_ai] for t in per)
     bench = max(per, key=lambda t: per[t][cyc_ai])
     print(f"== {rundir} ({w['arm']}, {steps} steps, {t1 - t0:.1f} s): {len(per)} threads with samples; bench tid {bench}")
-    shown = [k for k in ('cycles', 'instructions', 'l1_miss', 'l2_miss', 'loads', 'load_stall_cycles') if k in keys]
+    shown = [k for k in ('cycles', 'instructions', 'l1_miss', 'l2_miss', 'l3_miss', 'local_dram', 'loads', 'load_stall_cycles', 'l2_lines_in', 'rfo_l2_miss') if k in keys]
     print(f"  {'tid':>8} {'name':<16} {'cyc%':>5}  " + '  '.join(f"{k:>12}" for k in shown) + "  where (cycles samples)")
     order = sorted(per, key=lambda t: -per[t][cyc_ai])
     rest = collections.Counter()

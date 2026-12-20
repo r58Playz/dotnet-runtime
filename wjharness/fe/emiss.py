@@ -50,7 +50,7 @@ except ImportError:
 
 MD = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
 MD.detail = True
-EVKEYS = (('l1_miss', 'L1D miss'), ('l2_miss', 'L2 miss'), ('all_loads', 'loads'), ('stlb_miss', 'STLB miss'))
+EVKEYS = (('l1_miss', 'L1D miss'), ('l2_miss', 'L2 miss'), ('l3_miss', 'L3 miss'), ('all_loads', 'loads'), ('stlb_miss', 'STLB miss'))
 
 
 class Dumps:
@@ -212,7 +212,7 @@ def analyse(rundir, top, focus='L1D miss', consumers=False):
     AM = AddrMap(gl) if os.path.exists(gl) else None
     if AM is not None and AM.n == 0:
         AM = None
-    owners = collections.Counter()
+    owners = collections.Counter(); evk_per = {}
     at = perfread.attrs(os.path.join(rundir, 'perf.data'))
     evk = {}
     for i, x in enumerate(at):
@@ -221,7 +221,7 @@ def analyse(rundir, top, focus='L1D miss', consumers=False):
                 evk[i] = (nm, x['period'])
     tot = {nm: collections.Counter() for _, nm in EVKEYS}
     fn = {nm: collections.Counter() for _, nm in EVKEYS}
-    lines = collections.Counter(); insns = collections.Counter(); in_lm = collections.Counter(); nsamp = collections.Counter()
+    lines = collections.Counter(); alines = collections.Counter(); insns = collections.Counter(); in_lm = collections.Counter(); nsamp = collections.Counter()
     pages = collections.defaultdict(collections.Counter)   # the focus event by region, then 4 KB page
     ckind = collections.Counter(); ctext = collections.Counter(); cfn = collections.defaultdict(collections.Counter)
     for ai, ip, t, stid, _ch, _lbr, (ad, _ds) in perfread.samples(os.path.join(rundir, 'perf.data'), t0=t0, t1=t1,
@@ -229,6 +229,7 @@ def analyse(rundir, top, focus='L1D miss', consumers=False):
         if stid != tid or ai not in evk:
             continue
         nm, per = evk[ai]
+        evk_per[nm] = per
         nsamp[nm] += 1
         region = R.name(ad) if ad else 'noaddr'
         j, r = D.at(ip, int(t))
@@ -250,11 +251,13 @@ def analyse(rundir, top, focus='L1D miss', consumers=False):
                 owners[(f, AM.owner(ad - R.base))] += v
             if f == 'const':
                 lines[ad >> 6] += v
+            if ad:
+                alines[ad >> 6] += 1
             if consumers and f == 'hdr' and r >= 0:
                 kind, ctxt = D.consumer(j, r, ip)
                 kk = kind if not kind.startswith('deref') else ('deref+0 (klass)' if kind == 'deref+0x0' else kind)
                 ckind[kk] += v; ctext[(kk, re.sub(r'0x[0-9a-f]{5,}', 'IMM', ctxt))] += v; cfn[kk][name] += v
-    return dict(rundir=rundir, arm=w.get('arm'), steps=steps, tot=tot, fn=fn, lines=lines, insns=insns, in_lm=in_lm, pages=pages,
+    return dict(rundir=rundir, arm=w.get('arm'), steps=steps, tot=tot, fn=fn, lines=lines, alines=alines, per=evk_per.get(focus), insns=insns, in_lm=in_lm, pages=pages,
                 nsamp=nsamp, lm=(R.base, R.lm_hi), sp_init=R.sp_init, owners=owners, focus=focus,
                 am=AM.n if AM else 0, ckind=ckind, ctext=ctext, cfn=cfn)
 
@@ -293,6 +296,18 @@ def show(a, top):
                     if q not in cov and acc >= q * t:
                         cov[q] = i + 1
             print(f"    {rg:14s} {t/1e3:8.1f}k on {len(c):6d} pages: {cov.get(0.5)} / {cov.get(0.9)}")
+    al = a.get('alines') or {}
+    if al:
+        # samples per distinct 64 B line. At period P, a line this event fetches every step is sampled ~steps / P times
+        # in the window; a line it fetches once, with probability 1 / P. Many lines with one sample: cold data touched
+        # rarely; lines with many: data the code reuses every step and the cache does not keep.
+        hist = collections.Counter()
+        for n in al.values():
+            hist['1' if n == 1 else '2-3' if n < 4 else '4-15' if n < 16 else '16+'] += n
+        ns = sum(al.values())
+        exp = a['steps'] / a['per'] if a.get('per') else 0
+        print(f"  {nm} samples by how often their 64 B line was sampled ({ns} samples on {len(al)} lines; a line fetched "
+              f"every step would be sampled ~{exp:.0f} times): " + "  ".join(f"{k}x {hist[k]/ns:.0%}" for k in ('1', '2-3', '4-15', '16+')))
     print(f"  {nm} top functions:")
     for f, v in a['fn'][nm].most_common(top):
         print(f"    {v/1e3:8.1f}k {v/s:5.1%}  {f[:110]}")

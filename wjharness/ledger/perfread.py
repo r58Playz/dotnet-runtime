@@ -38,15 +38,18 @@ def attrs(path):
         out.append(dict(type=typ, config=config, period=period, stype=stype, bstype=bstype,
                         freq=bool(flags & (1 << 10)), precise=(flags >> 15) & 3, ids=ids))
     r = subprocess.run(['perf', 'evlist', '-i', path], capture_output=True, text=True)
-    names = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+    names = [l.strip() for l in r.stdout.splitlines() if l.strip() and not l.startswith('#')]   # a group adds a '# Tip' line
     for i, x in enumerate(out):
         x['name'] = names[i] if len(names) == len(out) else f'attr{i}'
     return out
 
 
-def samples(path, tid=None, t0=None, t1=None, want_chain=True, want_lbr=True, want_addr=False, want_cpu=False):
+def samples(path, tid=None, t0=None, t1=None, want_chain=True, want_lbr=True, want_addr=False, want_cpu=False,
+            want_weight=False):
     """want_addr=True appends (addr, data_src): the PERF_SAMPLE_ADDR data address and PERF_SAMPLE_DATA_SRC word (perf
-    record -d samples both; 0 when the attr does not)."""
+    record -d samples both; 0 when the attr does not). want_weight=True (with want_addr) appends the PERF_SAMPLE_WEIGHT
+    word as a third member: (addr, data_src, weight); with PERF_SAMPLE_WEIGHT_STRUCT its low 32 bits are the load
+    latency in cycles and bits 32-47 the instruction latency (perf record -W on a load-latency event; 0 without -W)."""
     at = attrs(path)
     id2a = {}
     for i, x in enumerate(at):
@@ -116,9 +119,11 @@ def samples(path, tid=None, t0=None, t1=None, want_chain=True, want_lbr=True, wa
                         lbr.append((fr, to, (fl >> 4) & 0xffff, (fl >> 20) & 0xf))
                 p += 24 * nr
             if want_addr:
-                if st & (S_WEIGHT | S_WEIGHT_STRUCT): p += 8   # REGS_USER/STACK_USER are refused above, so WEIGHT is next
+                wt = 0
+                if st & (S_WEIGHT | S_WEIGHT_STRUCT):   # REGS_USER/STACK_USER are refused above, so WEIGHT is next
+                    wt = unp('<Q', mm, p)[0]; p += 8
                 dsrc = unp('<Q', mm, p)[0] if st & S_DATA_SRC else 0
-                yield ai, ip, t, stid, chain, lbr, (addr, dsrc)
+                yield ai, ip, t, stid, chain, lbr, ((addr, dsrc, wt) if want_weight else (addr, dsrc))
             elif want_cpu:   # opt-in 7-tuple: the sample's CPU (-1 when the attr does not record it)
                 yield ai, ip, t, stid, chain, lbr, cpu
             else:

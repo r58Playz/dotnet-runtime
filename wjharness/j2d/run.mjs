@@ -154,7 +154,8 @@ const batchWall = {};
 
 /* EVENTS. Five general-purpose counters plus the two fixed ones is what this P-core schedules without
  * multiplexing (measured 2026-10-03: a sixth GP event drops every event to 50-88% coverage, which would make
- * samples x period undercount). THROTTLING is per TICK: CONFIG_HZ=1000 and max_sample_rate 3000 give each event at
+ * samples x period undercount), and only if at most four of them are restricted to counters 0-3 (2026-12-19: the
+ * first MA / MB / MC read 71-86% coverage; check a new set with `perf stat -e <set> <program>` and read the % column). THROTTLING is per TICK: CONFIG_HZ=1000 and max_sample_rate 3000 give each event at
  * most 3 samples per millisecond, and these arms retire ~12 G instr/s (IPC ~3) and ~4 G loads/s, so periods sized
  * for a per-SECOND budget (2,000,003 / 5,000,011 for instructions) still throttled hundreds of times inside a 2 s
  * window and undercounted instructions by up to 2x. Every event here is held to <= ~1 sample/ms on the fastest
@@ -220,6 +221,107 @@ const EVENTS = {
   // (-j any_call,u below), read by bench/mctick/lbredges.py into the edge profile split-teavm.py co-locates by.
   L: [
     `${C}/cycles,period=2000003/u`,
+  ],
+  // MA..MD, MP, MX: where the P-cores' load misses stall and why (2026-12-19, findings note "memory stalls against TeaVM, by
+  // level and cause"), counted (/u), periods <= ~1 sample/ms on TeaVM's mctick. Five GP events schedule only when the
+  // event codes allow it: mem_load_retired.*, mem_load_l3_*_retired.*, l2_rqsts.rfo_miss, ld_blocks.store_forward and
+  // l1d_pend_miss.pending_cycles beside memory_activity.stalls_l2/l3 force multiplexing (perf stat on a pointer chase
+  // showed 57-86% coverage; sampled counts then undercount). Each set below was checked at 100% coverage.
+  // MA: cycles stalled with a demand miss outstanding at L1D / L2 / L3 (the level that serves it), misses in flight summed
+  // over cycles, and cycles the store buffer was full.
+  MA: [
+    `${C}/instructions,period=20000003/u`,
+    `${C}/cycles,period=8000009/u`,
+    `${C}/memory_activity.stalls_l1d_miss,period=4000037/u`,
+    `${C}/memory_activity.stalls_l2_miss,period=2000003/u`,
+    `${C}/memory_activity.stalls_l3_miss,period=2000003/u`,
+    `${C}/l1d_pend_miss.pending,period=20000003/u`,   // 8000009 throttled on TeaVM (2026-12-19)
+    `${C}/resource_stalls.sb,period=2000003/u`,
+  ],
+  // MP: memory-level parallelism (l1d_pend_miss.pending / pending_cycles = misses in flight while any is), cycles the L1D
+  // fill buffers were full, cycles stalled on stores.
+  MP: [
+    `${C}/instructions,period=20000003/u`,
+    `${C}/cycles,period=8000009/u`,
+    `${C}/l1d_pend_miss.pending_cycles,period=4000037/u`,
+    `${C}/l1d_pend_miss.pending,period=20000003/u`,   // 8000009 throttled on TeaVM (2026-12-19)
+    `${C}/l1d_pend_miss.fb_full,period=200003/u`,
+    `${C}/memory_activity.stalls_l1d_miss,period=4000037/u`,
+    `${C}/exe_activity.bound_on_stores,period=2000003/u`,
+  ],
+  // MB: where retired loads were served: a line already in flight (fill buffer), L2, L3, beyond L3 (four: these share
+  // counters 0-3).
+  MB: [
+    `${C}/instructions,period=20000003/u`,
+    `${C}/cycles,period=8000009/u`,
+    `${C}/mem_load_retired.fb_hit,period=200003/u`,
+    `${C}/mem_load_retired.l2_hit,period=100003/u`,
+    `${C}/mem_load_retired.l3_hit,period=20011/u`,
+    `${C}/mem_load_retired.l3_miss,period=8009/u`,
+  ],
+  // MX: L3 hits by snoop outcome (forwarded from another core's cache / snooped clean) and loads served by local DRAM,
+  // beside every L1D miss.
+  MX: [
+    `${C}/instructions,period=20000003/u`,
+    `${C}/cycles,period=8000009/u`,
+    `${C}/mem_load_l3_hit_retired.xsnp_fwd,period=2003/u`,
+    `${C}/mem_load_l3_hit_retired.xsnp_no_fwd,period=2003/u`,
+    `${C}/mem_load_l3_miss_retired.local_dram,period=8009/u`,
+    `${C}/mem_load_retired.l1_miss,period=100003/u`,
+  ],
+  // MC: L2 traffic and the prefetchers: demand data reads that miss L2 against all of them, lines the hardware
+  // prefetcher brought in that left L2 unused, every line filled into L2, memory-ordering machine clears.
+  MC: [
+    `${C}/instructions,period=20000003/u`,
+    `${C}/cycles,period=8000009/u`,
+    `${C}/l2_rqsts.demand_data_rd_miss,period=20011/u`,
+    `${C}/l2_rqsts.all_demand_data_rd,period=100003/u`,
+    `${C}/l2_lines_out.useless_hwpf,period=20011/u`,
+    `${C}/l2_lines_in.all,period=100003/u`,
+    `${C}/machine_clears.memory_ordering,period=2003/u`,
+  ],
+  // MD: the L1-bound causes that are not misses, and stores: loads blocked by store forwarding, cycles the store buffer
+  // was full, cycles stalled on stores, RFOs that missed L2, memory-ordering machine clears.
+  MD: [
+    `${C}/instructions,period=20000003/u`,
+    `${C}/cycles,period=8000009/u`,
+    `${C}/ld_blocks.store_forward,period=20011/u`,
+    `${C}/resource_stalls.sb,period=2000003/u`,
+    `${C}/exe_activity.bound_on_stores,period=2000003/u`,
+    `${C}/l2_rqsts.rfo_miss,period=20011/u`,
+    `${C}/machine_clears.memory_ordering,period=2003/u`,
+  ],
+  // MI: code's share of the L2 / L3 traffic (2026-12-20, the memory round: is ours' larger code a competitor for the L3
+  // its data misses?): code reads that missed L2 against all of them, cycles the fetch stalled on an L1i miss, and data
+  // demand reads that left the L2. No P-core event says which code reads DRAM served (ocr.demand_code_rd.* is cpu_atom
+  // only here). Four GP events: a fifth, or itlb_misses.walk_active, multiplexes.
+  MI: [
+    `${C}/instructions,period=20000003/u`,
+    `${C}/cycles,period=8000009/u`,
+    `${C}/l2_rqsts.code_rd_miss,period=20011/u`,
+    `${C}/l2_rqsts.all_code_rd,period=100003/u`,
+    `${C}/icache_data.stalls,period=2000003/u`,
+    `${C}/offcore_requests.demand_data_rd,period=100003/u`,
+  ],
+  // M3: which loads DRAM serves (fe/emiss.py --event l3_miss): PEBS with data addresses (-d), jitdump and maps, as W.
+  // Precise and counted, unlike LL's load-latency facility, which tags one load at a time and so samples a subset whose
+  // size depends on the load rate (2026-12-20: ~1,000 samples a window, 28 of them DRAM-served). Three events restricted
+  // to counters 0-3, checked unmultiplexed. Periods give ~4 / 3 / 1.7 k samples a second on ours' mctick, under this
+  // box's perf_event_max_sample_rate (4000): the counted sets' throttles were bursts above it.
+  M3: [
+    `${C}/instructions,period=20000003/u`,
+    `${C}/cycles,period=8000009/u`,
+    `${C}/mem_load_retired.l3_miss,period=1009/upp`,
+    `${C}/mem_load_retired.l2_miss,period=4001/upp`,
+    `${C}/mem_load_retired.l1_miss,period=40009/upp`,
+  ],
+  // LL: loads slower than 30 cycles, PEBS load latency (fe/ldlat.py): each sample carries the data address (-d), its
+  // latency in cycles and data source (-W: L1 / fill buffer / L2 / L3 / DRAM, snoop, TLB) and the load's IP, with a
+  // jitdump. The ldlat event opens only behind mem-loads-aux as group leader (2026-12-19; R417's attempt had no leader).
+  LL: [
+    `${C}/instructions,period=20000003/u`,
+    `${C}/cycles,period=8000009/u`,
+    `{${C}/mem-loads-aux,period=1000000007/u,${C}/mem-loads,ldlat=30,period=20011/upp}`,
   ],
   // F: where the front end misses (2026-12-13, findings note "a cheaper cross-module call"): retired instructions whose
   // fetch missed the L1i, PEBS, each at its own IP. With the jitdump, an IP in no record but inside wasm code is a
@@ -423,7 +525,7 @@ function onLine(text) {
     if (Number(m[1]) === STOP_AFTER && STOP_AFTER < Number(m[2])) { done = true; stoppedEarly = true; }
     if (DUMPS && (Number(m[1]) === WA || Number(m[1]) === WB)) dumpQueue.push(Number(m[1]));
     if (HEAPMAP && Number(m[1]) === WA) heapQueue.push(Number(m[1]));
-    if ((SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EW" || SET === "W") && (Number(m[1]) === WA || Number(m[1]) === WB)) snapMaps(Number(m[1]) === WA ? "benchStart" : "benchEnd");
+    if ((SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EW" || SET === "W" || SET === "LL" || SET === "M3") && (Number(m[1]) === WA || Number(m[1]) === WB)) snapMaps(Number(m[1]) === WA ? "benchStart" : "benchEnd");
     if (PERF && process.platform === "linux" && (Number(m[1]) === WA || Number(m[1]) === WB)) snapThp(Number(m[1]) === WA ? "benchStart" : "benchEnd");
   }
   m = text.match(/\[bench\] mean ([\d.]+) ms\/(step|tick|chunk)/); if (m) mean = Number(m[1]);
@@ -592,13 +694,13 @@ if (HS && MC) {
     "--disable-sync", "--disable-background-networking", "--disable-client-side-phishing-detection",
     "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
     "--ignore-gpu-blocklist", "--use-gl=angle", `--use-angle=${angleBackend()}`,
-    `--js-flags=--stack-trace-limit=64,--no-logfile-per-isolate,--logfile=+${XCPROF || XC_JIT ? ",--perf-basic-prof" : ""}${XCPROF_JIT || XC_JIT ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}${opt("js-flags-extra") ? "," + opt("js-flags-extra") : ""}${PERF && JITDUMP && (SET === "A" || SET === "C" || SET === "CM" || SET === "D" || SET === "F" || SET === "U" || SET === "L" || SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EB" || SET === "EW" || SET === "W") ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}`,  // jitdump only where a by-function reader needs it (A, C's call-site census, D's stalls by function, EB's mispredicts by function: fe/cycfn --event; EW and W, whose STLB-miss forms fe/emiss decodes from it, were missing until 2026-12-15); the logfile pair stops --perf-prof's implied --log writing isolate-*.log into the cwd (lib/mcdrive.mjs launchGame)
+    `--js-flags=--stack-trace-limit=64,--no-logfile-per-isolate,--logfile=+${XCPROF || XC_JIT ? ",--perf-basic-prof" : ""}${XCPROF_JIT || XC_JIT ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}${opt("js-flags-extra") ? "," + opt("js-flags-extra") : ""}${PERF && JITDUMP && (SET === "A" || SET === "C" || SET === "CM" || SET === "D" || SET === "F" || SET === "U" || SET === "L" || SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EB" || SET === "EW" || SET === "W" || SET === "LL" || SET === "M3") ? `,--perf-prof,--perf-prof-path=${outdir}` : ""}`,  // jitdump only where a by-function reader needs it (A, C's call-site census, D's stalls by function, EB's mispredicts by function: fe/cycfn --event; EW and W, whose STLB-miss forms fe/emiss decodes from it, were missing until 2026-12-15); the logfile pair stops --perf-prof's implied --log writing isolate-*.log into the cwd (lib/mcdrive.mjs launchGame)
     "about:blank"];
   delete env.WAYLAND_DISPLAY; delete env.XDG_SESSION_TYPE;
   env.__J2D_PROFILE = prof;
 }
 
-const perfArgs = PERF ? ["record", "-q", "-k", "1", ...(SET === "L" ? ["-j", "any_call,u"] : []), ...(SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EW" || SET === "W" ? ["-d"] : []), ...PERF_EXTRA, "-e", EVENTS.join(","), "-o", join(outdir, "perf.data"), "--", ...cmd] : cmd;
+const perfArgs = PERF ? ["record", "-q", "-k", "1", ...(SET === "L" ? ["-j", "any_call,u"] : []), ...(SET === "EM" || SET === "EL" || SET === "ES" || SET === "EI" || SET === "EW" || SET === "W" || SET === "LL" || SET === "M3" ? ["-d"] : []), ...(SET === "LL" ? ["-W"] : []), ...PERF_EXTRA, "-e", EVENTS.join(","), "-o", join(outdir, "perf.data"), "--", ...cmd] : cmd;
 const exe = PERF ? "perf" : perfArgs.shift();
 writeFileSync(join(outdir, "cmd.txt"), [exe, ...perfArgs].join(" ") + "\n");
 // detached: perf and the workload get their own process group, so the teardown signals exactly them. cwd outdir: the

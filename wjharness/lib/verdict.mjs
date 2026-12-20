@@ -342,6 +342,10 @@ export function classifyLine (line) {
    * these two records, matched with their TAB: the space-separated WASM_JIT_* records (ADMIT_FAIL, VSLOW_FAIL,
    * WILD_STORE, ...) report real faults and stay classified. */
   if (/WASM_JIT_(?:SITE|CAPTURE_BEGIN)\t/.test(line)) return null;
+  /* NOR IS A VTABLE OR CHA WORD BEING MAPPED. MONO_WASM_JIT_ADDRMAP=1 prints one `WJ_AM vt <addr> alloc ... <class>` or
+   * `WJ_AM cha <addr> <class>::<method>` record per runtime vtable and CHA word, so every mapping run scored
+   * `linkage-error:NoClassDefFoundError` from the vtables of java.lang's error classes (2026-12-20, runs/2026-12-19-mem LL). */
+  if (/\bWJ_AM (?:vt|cha) /.test(line)) return null;
   for (const r of RULES) {
     if (!r.rx.test(line)) continue;
     if (r.not && r.not.test(line)) continue;
@@ -495,6 +499,7 @@ const CASES = [
   ["net.fabricmc.loader.impl.FormattedException: java.lang.BootstrapMethodError: call site initialization exception", "indy-bootstrap", "bootstrap"],
   ["Caused by: java.lang.NoSuchMethodError: java.lang.invoke.MethodHandleImpl.fillArray(Ljava/lang/Integer;[Ljava/lang/Object;)Ljava/lang/Object;", "linkage-error", "NoSuchMethodError:java.lang.invoke.MethodHandleImpl.fillArray"],
   ["java.lang.IllegalAccessError: tried to access class foo.Bar", "linkage-error", "IllegalAccessError:tried"],
+  ["WJ_AM vt 0x73d2690 alloc 0x73d25c8+360 data 0+0 inst 100 java.lang.NoClassDefFoundError", null, null],
   ["Caused by: java.lang.ClassCastException: bootstrap method failed to produce a CallSite", "indy-bootstrap", "no CallSite"],
   ["cli.System.TimeoutException: connect took too long", "net-timeout", "network"],
   ["GLFW error 65544: Failed to create window", "void-env", "GLFW error 65544"],
