@@ -149,7 +149,11 @@ export const SEEDS = {
    * with --seed 264n) and promoted from that run's profile. Title marker: either generation's, checked on that run. */
   "264n": {
     dir: "seed-264n", version: "26.4.1", fabric: "0.20.1",
-    what: "26.4.1 + Fabric 0.20.1, NO mods, 262n's save (peaceful, RD 12) (2026-12-20): the launcher's default since ikvmcraft b7dc04b",
+    /* Its options.txt says preferredGraphicsBackend:"default", which 26.4.1 resolves to VULKAN (wink's Vulkan on WebGPU):
+     * 127 fps against 365 on OpenGL here (n=1 each, 2026-12-20). Add preferredGraphicsBackend:"opengl" to IKVM_GAME_OPTIONS for
+     * the GL path. 26.4.1's OptionsForceDefaultGraphicsApiFix resets the key to "default" whenever it upgrades an older
+     * options.txt, so a profile last written by 26.3 or earlier runs Vulkan whatever its file said. */
+    what: "26.4.1 + Fabric 0.20.1, NO mods, 262n's save (peaceful, RD 12), Vulkan unless told otherwise (2026-12-20): the launcher's default since ikvmcraft b7dc04b",
     titleRx: /Game took [\d.]+ seconds to start|Overlay is removed!|Created: \d+x\d+x\d+ minecraft:textures\/atlas\/shulker_boxes\.png-atlas/,
     joinRx: /joined the game/,
     genRx: /Preparing start region for dimension|Preparing spawn area: \d+%/,
