@@ -94,7 +94,23 @@ const isFail = (line) => {
   return c && c.sev !== ENV ? c : null;
 };
 
-const game = launchGame({ url, profile, logPath, headless: true });
+/* CPU-seconds the browser has used so far, every process and thread of it: what a boot costs a device that its power limit holds back
+ * (the N6000's boots all average 5.4-5.9 W under a 6 W limit, findings 2026-12-22), where a helper thread's work costs as much as the game's. */
+const cpuSeconds = () => {
+  let ticks = 0;
+  for (const d of readdirSync("/proc")) {
+    if (!/^\d+$/.test(d)) continue;
+    try {
+      if (!readFileSync(`/proc/${d}/cmdline`, "utf8").includes(profile)) continue;
+      const st = readFileSync(`/proc/${d}/stat`, "utf8"), f = st.slice(st.lastIndexOf(")") + 2).split(" ");
+      if (+d !== process.pid) ticks += +f[11] + +f[12];
+    } catch {}
+  }
+  return ticks / 100;
+};
+
+/* MC_JS_FLAGS: more V8 flags (--perf-basic-prof names the code; its map stays in /tmp for whoever asked) */
+const game = launchGame({ url, profile, logPath, headless: true, jsFlags: process.env.MC_JS_FLAGS || null });
 let verdict = null, detail = "", failClass = null, conn = null;
 try {
   conn = await cdpConnect();
@@ -103,6 +119,7 @@ try {
   const nav = Date.now();
   const launch = await driveLauncher(conn, sid, SEED, { log: (m) => console.log(m) });
   const t0 = launch.mode === "launcher" ? Date.now() : nav;
+  const cpu0 = cpuSeconds();
   console.log(`  ${((t0 - nav) / 1000).toFixed(1).padStart(6)}s  page+launcher (marker times below are from Play)`);
   let warned = false;
   let lastApp = Date.now(), lastAppLine = "";
@@ -128,6 +145,7 @@ try {
         if (!seen.has(m.name) && m.rx.test(line)) {
           seen.add(m.name);
           console.log(`  ${((Date.now() - t0) / 1000).toFixed(1).padStart(6)}s  ${m.name}`);
+          if (m.name === "firstFrame" || m.name === "titleReady") console.log(`  cpu ${m.name} ${(cpuSeconds() - cpu0).toFixed(1)} s, all threads, since Play`);
         }
       }
       if (!verdict && READY.test(line)) verdict = failClass ? "PASS-FAULTED" : "PASS";
