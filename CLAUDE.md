@@ -795,20 +795,30 @@ A class image is a .NET assembly `ikvmc` made of Java classes, one per library j
 takes the image's class where the bytes a loader defines are the ones it was compiled from (`ikvm.lang.ClassImagePolicy`,
 IKVM `src/IKVM.Runtime/ClassImages/`; ikvmcraft `loader/ClassImages.cs`). `IKVM_CLASS_IMAGES=0` translates everything.
 P-cores, from Play, 2026-12-21: 26.2 + Fabulously Optimized first frame 28.2 s against 66.8 without images (n=3); 262n 15.1 s
-against 31.5 with the libraries' alone (n=6 / n=3), its server tick -4.5% cycles against no images (n=3 a side, disjoint).
+against 31.5 with the libraries' alone (n=6 / n=3), its server tick -4.5% cycles against no images (n=3 a side, disjoint). With classes
+unread (below), 2026-12-22: FO 19.8 s against 29.2 compared, 262n 13.1 against 14.1 (n=3 a side). On the N6000: FO 84.6 s unread, 111.1 compared
+(n=2 each), 219 without images (n=1); 262n 60.1 unread, 63.5 compared (n=2 each).
+
+* **A start with exactly what a good one was made with takes its classes unread** (`IkvmClassImages.Load` / `KnotVouched`; the page keeps the key,
+  `[ClassImages] each class is compared (KEY)` or `classes are not read (KEY)`). An empty array to `defineClass` is the loader's word that the bytes would match. Such a
+  start does no mixing at all: Mixin refuses to prepare once a class it is for is loaded, so one class sent to it crashes the game ("was loaded too early"). Anything
+  new that decides what a class becomes must go into the key. `IKVM_CLASS_IMAGES_TRUST=0` compares; a harness run, on a fresh profile,
+  takes them unread with `IKVM_CLASS_IMAGES_TRUSTED=<KEY>`.
 
 * **Read `excluded=` in the last `[IKVM classimage]` line; a pass says nothing about it.** It is under 100 when the image is in use. A
   class that differs takes every class that refers to it along: one wrong name excluded 5,260, without an error.
 * **IKVM compares a class only when a Java loader defines it** (a few hundred of ~6,000). Compiled code that calls X reaches the image's
   X with no comparison, so what an image was made from is checked before it is used: IKVM's module ids, and for the game's the class
   path, the mods by name and size, the mixins that apply, and the library images it was compiled against.
-* **Build order**, after any change to IKVM: `wj ikvm-runtime --java --install`, deploy, a recorded session (`IKVM_CLASS_IMAGE_PRINT=1`),
+* **Build order**, after any change to IKVM or to what the app's transforms make of a class: `wj ikvm-runtime --java --install`, deploy, a recorded session (`IKVM_CLASS_IMAGE_PRINT=1`),
   `build-images.py --session <log>`, **a second recorded session, which uses those**, then `build-game-image.py`. A session recorded
   while the libraries' images are refused puts their classes into the game's image, and the game crashes; the builder refuses its log.
 * **The way back** (`frontend/src/dotnet/classimages.ts`): after a mismatch, or a crash as the game starts, the page starts it again
   without the image, and remembers it as refused (localStorage `ikvmcraft-class-images`; a crash or a dead page has to happen twice).
   So a run on a reused profile may not be using its image. `IKVM_CLASS_IMAGE_TEST_CHANGE=<class>` defines one class from other bytes,
   to provoke it: one a loader defines (`world.level.block.Block`; `util.Mth` is reached by compiled code alone, and nothing notices).
+* **A transform inserted with `JavaMoveType.Before` at a jump's target is dead code**: it lands in front of the label. Use `AfterLabels`, and look at the transformed class
+  (`~/fna-wasm/xrt-build/knotform/go.sh` does it for Fabric's loader without a deploy).
 * Saved tier-2 code (`mini-wasm-codeimage.inc`, `MONO_WASM_JIT_CODE_IMAGE_FILE`, `wjharness/ledger/codeimage.py`) is a separate
   mechanism, off by default: 1.0-1.8 s off the first frame of 262n on top of class images (2026-12-21).
 
