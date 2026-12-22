@@ -20,7 +20,7 @@ for r in $(seq 1 "$R"); do
     wj killdaemons >/dev/null 2>&1
     out="$O/$tag-$r.out"
     # shellcheck disable=SC2086
-    MC_TASKSET=${MC_TASKSET:-$WJ_BOOT_CPUS} timeout -k 30 900 wj bootcheck --out "$O" --seed "$SEED" --timeout 600 --tag "ab-$tag-$r" --keep-going $extra > "$out" 2>&1
+    MC_TASKSET=${MC_TASKSET:-$WJ_BOOT_CPUS} timeout -k 30 900 wj bootcheck --out "$O" --seed "$SEED" --timeout "${WJ_BOOT_TIMEOUT:-600}" --tag "ab-$tag-$r" --keep-going $extra > "$out" 2>&1
     ff=$(awk '$2=="firstFrame"{print $1}' "$out" | tr -d s); ti=$(awk '$2=="titleReady"{print $1}' "$out" | tr -d s)
     v=$(grep -o "PASS-FAULTED\|PASS\|FAIL\|TIMEOUT\|STALL" "$out" | tail -1)
     hm=$(grep -o "memory at title (MB): wasm [0-9]* heap [0-9]*" "$out" | awk '{print $NF}')

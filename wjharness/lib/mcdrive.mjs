@@ -1210,6 +1210,15 @@ export function buildUrl ({ base = serveUrl(), knobs = {}, runtimeOptions = {}, 
   /* MC_WISP=<url> -> ?wisp=<url> (src/net.ts wispUrl): send the game's TCP/TLS through another Wisp server
    * instead of the dev server's local one. In the URL, not the launcher, so it is recorded per run. */
   if (process.env.MC_WISP) u.searchParams.set("wisp", process.env.MC_WISP);
+  /* The page starts .NET as soon as Play is possible. Boot times here count from Play, and MC_PRE_PLAY_JS edits OPFS before
+   * the runtime starts, so a run waits for Play unless MC_EARLY=1 asks for what a player gets (2026-12-21). */
+  if (process.env.MC_EARLY !== "1" || process.env.MC_PRE_PLAY_JS) u.searchParams.set("early", "0");
+  /* MC_JPROPS=<name>=<value>[;<name>=<value>...] -> ?jprop.<name>=<value> (index.ts): Java system properties, e.g.
+   * io.netty.eventLoopThreads or Minecraft's max.bg.threads. They change what the game does, so they ride in the URL. */
+  for (const kv of (process.env.MC_JPROPS || "").split(";").filter(Boolean)) {
+    const [k, ...v] = kv.split("=");
+    u.searchParams.set(`jprop.${k}`, v.join("="));
+  }
   return u.toString();
 }
 
@@ -1523,6 +1532,8 @@ export async function driveLauncher (conn, sid, seed, { log = console.log, timeo
     const pr = await conn.send("Runtime.evaluate", { expression: process.env.MC_PRE_PLAY_JS, awaitPromise: true, returnByValue: true }, sid);
     log(`  launcher: pre-play JS -> ${JSON.stringify(pr?.result?.value ?? pr?.exceptionDetails?.text ?? null).slice(0, 400)}`);
   }
+  /* MC_PLAY_DELAY_MS: how long the player looks at the launcher first, for MC_EARLY=1 */
+  if (process.env.MC_PLAY_DELAY_MS) await sleep(+process.env.MC_PLAY_DELAY_MS);
   await ev(`[...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Play").click()`);
   log(`  launcher: ${r.version} + Fabric ${r.fabric}, Play pressed (seed ${s.name})`);
   return { mode: "launcher", ...r };

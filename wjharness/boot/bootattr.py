@@ -88,10 +88,15 @@ def marks_mono(d, phases):
     if offs[-1] - offs[0] > 0.05:
         print(f"!! log->monotonic offsets disagree by {1e3 * (offs[-1] - offs[0]):.0f} ms across {len(offs)} marks")
     mono = {k: v + off for k, v in lm.items()}
-    mono["navigate"] = drv["navigate"]
+    # a mark only the driver has (its title marker matches seeds whose log lacks MARKS' line) is already monotonic
+    for k, v in drv.items():
+        mono.setdefault(k, v)
     # MCSR's last atlas line has no counterpart on other seeds: segment 7 then runs to the title, segment 8 is empty
     if "atlasDone" not in mono and "titleReady" in mono:
         mono["atlasDone"] = mono["titleReady"]
+    # nor has MixinExtras' line on a seed without mods: segment 5 then runs from the mod list, segment 4 is empty
+    if "mixinExtras" not in mono and "mods" in mono:
+        mono["mixinExtras"] = mono["mods"]
     return mono
 
 

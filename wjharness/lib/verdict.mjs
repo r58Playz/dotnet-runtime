@@ -342,6 +342,9 @@ export function classifyLine (line) {
    * these two records, matched with their TAB: the space-separated WASM_JIT_* records (ADMIT_FAIL, VSLOW_FAIL,
    * WILD_STORE, ...) report real faults and stay classified. */
   if (/WASM_JIT_(?:SITE|CAPTURE_BEGIN)\t/.test(line)) return null;
+  /* Nor a recorded body or class: MONO_WASM_JIT_CODE_IMAGE's `WASM_JIT_CI\t` / `WASM_JIT_CIB\t` name the compiled method (the same constructors),
+   * IKVM_CLASS_IMAGE_PRINT's `IKVM_CLASS\t` the class (2026-12-21). */
+  if (/\b(?:WASM_JIT_CIB?|IKVM_CLASS)\t/.test(line)) return null;
   /* NOR IS A VTABLE OR CHA WORD BEING MAPPED. MONO_WASM_JIT_ADDRMAP=1 prints one `WJ_AM vt <addr> alloc ... <class>` or
    * `WJ_AM cha <addr> <class>::<method>` record per runtime vtable and CHA word, so every mapping run scored
    * `linkage-error:NoClassDefFoundError` from the vtables of java.lang's error classes (2026-12-20, runs/2026-12-19-mem LL). */
@@ -512,6 +515,8 @@ const CASES = [
   ["[MONO] GC_PIN_CLASS:      3  stack:3      static:0      other:0       java.lang.ClassCastException", null, null],
   ['[473752:473752:1105/151130.516966:INFO:CONSOLE:13] "WASM_JIT_SITE\t1\t187\t0\td\t4\t0x19f16cb0\t0x19671438\tvoid java.lang.LinkageError:.ctor (string)\t-\tjava.lang.Error:.ctor\t-\t-1", source: https://localhost:5021/src/dotnet/log.ts (13)', null, null],
   ['[466745:466745:1105/145950.719218:INFO:CONSOLE:13] "WASM_JIT_CAPTURE_BEGIN\t17906\tm1\t652\tvoid java.lang.IncompatibleClassChangeError:.ctor (string)", source: https://localhost:5021/src/dotnet/log.ts (13)', null, null],
+  ['[998076:998076:1221/182950.100000:INFO:CONSOLE:13] "WASM_JIT_CI\t1028\t0\t1\tvoid java.lang.IncompatibleClassChangeError:.ctor (string)\t0\t0\tf\tIAki", source: https://localhost:5021/src/dotnet/log.ts (13)', null, null],
+  ['[998076:998076:1221/182950.100000:INFO:CONSOLE:13] "IKVM_CLASS\t7\t0\t1\tnet.minecraft.Foo$java.lang.NoClassDefFoundError\tK\tfile:/client.jar\tyv66", source: https://localhost:5021/src/dotnet/log.ts (13)', null, null],
   ["[wasm-jit stats] registered=32057 bailed=12 invalid=0", null, null],
   ["Preparing spawn area: 83%", null, null],
   ["[bench] fps=14.3 frames=1820", null, null],
