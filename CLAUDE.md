@@ -796,9 +796,10 @@ Mesa's GL on the `gex_wgpu` Gallium driver over WebGPU. In the mesa-wink checkou
 (`?wj.WINK_GL_MAIN`, default 1; `=0`, GL on a worker, needed JSPI and is refused since the .NET 11 move): the render
 thread only records (Mesa's glthread), and wink executes on main. At Q60
 on 1.16.1 with Minecraft's limiter lifted that is ~170-185 fps, and the render thread (63% JIT-tier Java) is the limiter
-(R479). The 26.2 target runs vanilla's renderer (no Sodium). Its census line reads 2.0 waits a frame on main (one FenceSync
-and one ClientWaitSync, the round trips below), 0 read live, 0 GPU readbacks and 0.00 MiB of persistent mappings a
-submit (`runs/2026-11-06-262/ours/o2a`). Its frame rate and client-thread profile have not been measured.
+(R479). The 26.2 target runs vanilla's renderer (no Sodium). Its census line read 2.0 waits a frame on main on 2026-11-06
+(one FenceSync and one ClientWaitSync, since made asynchronous: below), 0 read live, 0 GPU readbacks and 0.00 MiB of
+persistent mappings a submit (`runs/2026-11-06-262/ours/o2a`). Its frame rate and client-thread profile have not been
+measured.
 
 * **A GL call that returns a value or reads client memory is a round trip through main's event loop**, unless glthread
   answers or copies it. The line every 240 swaps (`wink: the GL thread waited for the main thread N times a frame ...;
@@ -811,10 +812,10 @@ submit (`runs/2026-11-06-262/ours/o2a`). Its frame rate and client-thread profil
   its unflushed writes undefined, and `glFlushMappedBufferRange` already uploaded the rest); other mappings send a diff.
   26.2's Sodium maps a 32 MB staging buffer that way, and sending it whole was 16 fps against 108 (R509; unconditional
   since mesa-wink 51eb6bdb). Read `gex-wgpu: persistent mappings sent X MiB a submit`.
-* **26.2's per-frame `glFenceSync` + `glClientWaitSync` serialize the render thread and main** (unfixed). They come from
-  `GlCommandEncoder.submit` (pacing its staging memory) and their answers are constants here (the driver has no
-  fences), but each makes the render thread wait for main to execute what is queued: on 262n the two threads take turns,
-  ~3.2 ms of a 14 ms frame (2026-11-15, one capture; a bound of ~+27% fps, not an A/B).
+* **26.x's per-frame `glFenceSync` + `glClientWaitSync` no longer wait for main** (mesa-wink 5f8a8bc2554, 2026-11-17:
+  answered asynchronously on the remote context). They come from `GlCommandEncoder.submit` (pacing its staging memory);
+  before the fix each made the render thread wait for main to execute what was queued, ~3.2 ms of a 14 ms frame on 262n
+  (2026-11-15, one capture). The census reads 0.0-0.1 waits a frame on 26.4.1, desktop and N6000 (2026-12-21).
 * **Half of main's GL time is wink's own per-draw work, and 26.2's present is a row-by-row copy** (2026-11-15,
   `runs/2026-11-15-wink`, findings note): the driver keeps no dirty state (39% of main in the draw path), the present
   blit's y flip is one `copyTextureToTexture` per row of window height (428 of the FO pack's 675 WebGPU calls a frame),
