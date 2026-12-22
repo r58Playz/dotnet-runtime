@@ -5658,7 +5658,8 @@ mono_metadata_type_hash (MonoType *t1)
 				h ^= 0x5bd1e995u;
 			return h ^ (m_type_is_byref (t1) ? 0x40u : 0u);
 		}
-		return ((hash << 5) - hash) ^ m_class_get_name_hash (klass);
+		/* The token here too: an ikvmc'd assembly (a class image) has as many nested helpers of one name as it has classes that need one. */
+		return ((hash << 5) - hash) ^ m_class_get_name_hash (klass) ^ (m_class_get_type_token (klass) * 2654435761u);
 	}
 	case MONO_TYPE_PTR:
 		return ((hash << 5) - hash) ^ mono_metadata_type_hash (m_type_data_get_type_unchecked (t1));

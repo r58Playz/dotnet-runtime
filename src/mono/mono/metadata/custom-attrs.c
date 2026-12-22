@@ -1945,33 +1945,35 @@ mono_custom_attrs_from_index_checked (MonoImage *image, guint32 idx, gboolean ig
 	i = mono_metadata_custom_attrs_from_index (image, idx);
 	if (!i)
 		return NULL;
-	i --;
-	// initial size chosen arbitrarily, but default is 16 which is rather small
-	attr_array = g_array_sized_new (TRUE, TRUE, sizeof (guint32), 128);
-	while (!mono_metadata_table_bounds_check (image, MONO_TABLE_CUSTOMATTRIBUTE, i + 1)) {
-		if (mono_metadata_decode_row_col (ca, i, MONO_CUSTOM_ATTR_PARENT) != idx) {
-			if (G_LIKELY (!image->has_updates)) {
-				break;
-			} else {
-				// if there are updates, the new custom attributes are not sorted,
-				// so we have to go until the end.
-				++i;
-				continue;
-			}
+	guint32 const first = i - 1;
+	if (G_LIKELY (!image->has_updates)) {
+		// the table is sorted by parent: they are together
+		attr_array = NULL;
+		len = 0;
+		while (!mono_metadata_table_bounds_check (image, MONO_TABLE_CUSTOMATTRIBUTE, first + len + 1)
+			&& mono_metadata_decode_row_col (ca, first + len, MONO_CUSTOM_ATTR_PARENT) == idx)
+			++len;
+	} else {
+		// initial size chosen arbitrarily, but default is 16 which is rather small
+		attr_array = g_array_sized_new (TRUE, TRUE, sizeof (guint32), 128);
+		// if there are updates, the new custom attributes are not sorted,
+		// so we have to go until the end.
+		for (i = first; !mono_metadata_table_bounds_check (image, MONO_TABLE_CUSTOMATTRIBUTE, i + 1); ++i) {
+			if (mono_metadata_decode_row_col (ca, i, MONO_CUSTOM_ATTR_PARENT) == idx)
+				attr_array = g_array_append_val (attr_array, i);
 		}
-		attr_array = g_array_append_val (attr_array, i);
-		++i;
+		len = attr_array->len;
 	}
-	len = attr_array->len;
 	if (!len) {
-		g_array_free (attr_array, TRUE);
+		if (attr_array)
+			g_array_free (attr_array, TRUE);
 		return NULL;
 	}
 	ainfo = (MonoCustomAttrInfo *)g_malloc0 (MONO_SIZEOF_CUSTOM_ATTR_INFO + sizeof (MonoCustomAttrEntry) * len);
 	ainfo->num_attrs = len;
 	ainfo->image = image;
 	for (i = 0; i < len; ++i) {
-		mono_metadata_decode_row (ca, g_array_index (attr_array, guint32, i), cols, MONO_CUSTOM_ATTR_SIZE);
+		mono_metadata_decode_row (ca, attr_array ? g_array_index (attr_array, guint32, i) : first + i, cols, MONO_CUSTOM_ATTR_SIZE);
 		mtoken = cols [MONO_CUSTOM_ATTR_TYPE] >> MONO_CUSTOM_ATTR_TYPE_BITS;
 		switch (cols [MONO_CUSTOM_ATTR_TYPE] & MONO_CUSTOM_ATTR_TYPE_MASK) {
 		case MONO_CUSTOM_ATTR_TYPE_METHODDEF:
@@ -1992,7 +1994,8 @@ mono_custom_attrs_from_index_checked (MonoImage *image, guint32 idx, gboolean ig
 				mono_error_cleanup (error);
 				error_init (error);
 			} else {
-				g_array_free (attr_array, TRUE);
+				if (attr_array)
+					g_array_free (attr_array, TRUE);
 				g_free (ainfo);
 				return NULL;
 			}
@@ -2002,7 +2005,8 @@ mono_custom_attrs_from_index_checked (MonoImage *image, guint32 idx, gboolean ig
 		attr->data_size = mono_metadata_decode_value (data, &data);
 		attr->data = (guchar*)data;
 	}
-	g_array_free (attr_array, TRUE);
+	if (attr_array)
+		g_array_free (attr_array, TRUE);
 
 	return ainfo;
 }

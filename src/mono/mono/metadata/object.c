@@ -2761,6 +2761,9 @@ mono_class_field_is_special_static (MonoClassField *field)
 	if (mono_field_is_deleted (field))
 		return FALSE;
 	if (!(field->type->attrs & FIELD_ATTRIBUTE_LITERAL)) {
+		/* Making the vtable looked at the attributes and marked the field (mono_class_create_runtime_vtable) */
+		if (!m_field_is_from_update (field) && mono_class_try_get_vtable (m_field_get_parent (field)))
+			return field->offset == -1;
 		if (field_is_special_static (m_field_get_parent (field), field) != SPECIAL_STATIC_NONE)
 			return TRUE;
 	}

@@ -3177,6 +3177,12 @@ mono_image_lock (MonoImage *image)
 	 * parked in pthread_mutex_lock (Atomics.wait) can't process a
 	 * suspend request — its worker mainloop is blocked — so we have
 	 * to ensure every waiter is suspend-cooperative. */
+	if (mono_os_mutex_trylock (&image->lock) == 0) {
+		/* Nobody has it, as nearly always: no wait, so no region either (mono_coop_mutex_lock does the same) */
+		mono_locks_lock_acquired (ImageDataLock, &image->lock);
+		return;
+	}
+
 	MonoThreadInfo *info = mono_thread_info_current_unchecked ();
 	int state = info ? mono_thread_info_current_state (info) : -1;
 

@@ -10631,7 +10631,7 @@ mono_interp_transform_method (InterpMethod *imethod, ThreadContext *context, Mon
 	char *member_name;
 	accessor_kind = -1;
 	member_name = NULL;
-	if (!header && mono_method_get_unsafe_accessor_attr_data (method, &accessor_kind, &member_name, error)) {
+	if (!header && !mono_method_metadata_has_header (method) && mono_method_get_unsafe_accessor_attr_data (method, &accessor_kind, &member_name, error)) {
 		method = mono_marshal_get_unsafe_accessor_wrapper (method, (MonoUnsafeAccessorKind)accessor_kind, member_name);
 		g_assert (method);
 	}
