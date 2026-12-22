@@ -826,7 +826,8 @@ unread (below), 2026-12-22: FO 19.8 s against 29.2 compared, 262n 13.1 against 1
   unit), so Chromium keeps its compiled code on disk. FO from Play with classes unread, returning player, against no saved code (2026-12-22): first
   frame 14.7-15.1 s against 18.2-18.7 and title 22.2 against 28.2 on the P-cores (n=2 a side); 53.8-55.7 against 66.2-66.8 and 86.6-88.4
   against 111.3-111.8 on the N6000 (n=2 a side), whose starts are limited by energy (6 W): only less CPU over ALL threads helps there.
-  262n on the P-cores: 10.2-10.6 against 12.1 and 13.2-13.6 against 16.6-16.7 (n=2 a side). Without its module (missing, another one, cut short) the
+  262n on the P-cores: 10.2-10.6 against 12.1 and 13.2-13.6 against 16.6-16.7; on the N6000 37.1-37.4 against 44.4-45.0 and 55.3-55.9 against 71.4-71.7
+  (n=2 a side). Without its module (missing, another one, cut short) the
   start goes on without the unit.
 * **Code in the unit reads what is this session's own from `wj_cu_word`**, never from an immediate. A new emitter constant that differs
   between starts needs a symbol, or it is baked wrong into every later start.
