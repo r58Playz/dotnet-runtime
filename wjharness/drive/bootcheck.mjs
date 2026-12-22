@@ -61,9 +61,9 @@ const OUT = defaultOut("bootcheck", str("out", null));
 
 const profile = seedProfile(join(OUT, `profile-${TAG}`), { seed: SEED });
 const logPath = join(OUT, `${TAG}.log`);
-/* --cache DIR: start with the browser's HTTP and code caches of the last start that named DIR, and leave this one's there: what
+/* --cache DIR: start with the browser's HTTP, code and service worker caches of the last start that named DIR, and leave this one's there: what
  * a returning player has, on a profile that is otherwise fresh. */
-const CACHE = str("cache", null), CACHES = ["Cache", "Code Cache"];
+const CACHE = str("cache", null), CACHES = ["Cache", "Code Cache", "Service Worker"];
 const copyCaches = (from, to) => {
   for (const c of CACHES)
     if (existsSync(join(from, c))) {
