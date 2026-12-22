@@ -1485,6 +1485,7 @@ typedef struct {
 	 * init block loads the IL locals from the transfer's state buffer and branches to that header (method-to-ir.c). */
 	int              wasm_osr_entry;
 	gpointer         wasm_jit_literals;      /* WjLitNote list (mini-wasm.h): the managed-object constants this compile interned */
+	gpointer         wasm_jit_syms;          /* MONO_WASM_JIT_CODE_IMAGE: what this compile's addresses are (WjSymTab), or NULL */
 	int              wasm_gi_size;           /* R316: guarded-inline size cap when > 0 (else the global knob) */
 	gpointer         wasm_cur_inline_im;     /* R316b: the inlinee being IR'd, for MonoCallInst.wasm_prof_im */
 	/* R407: the methods inline_method is inside, outermost first (the root is not on it); entries past 16 are dropped. */
@@ -1928,6 +1929,66 @@ typedef struct {
 	MonoProfilerCallInstrumentationFlags prof_flags;
 	gboolean prof_coverage;
 } MonoCompile;
+
+/* What a run-specific value in wasm-JIT code is (mini-wasm-codeimage.inc). `sym` is, by kind: a class, vtable, method or
+ * field for the ones it says; the MonoMethod for IMETHOD and IC_VIRTUAL (the called one); else the address itself. */
+typedef enum {
+	WJ_SYM_NONE,          /* in the heap, and nobody named it */
+	WJ_SYM_PLAIN,         /* an integer of the program */
+	WJ_SYM_IMETHOD, WJ_SYM_STATICS, WJ_SYM_LITERAL, WJ_SYM_SIGNATURE, WJ_SYM_WORD, WJ_SYM_IC_VIRTUAL, WJ_SYM_IC_AOT,
+	WJ_SYM_IC_DELEGATE, WJ_SYM_EH_TABLE, WJ_SYM_VSLOW, WJ_SYM_SITE_ID, WJ_SYM_SITE_VPIC, WJ_SYM_SITE_DPIC, WJ_SYM_FSLOT,
+	WJ_SYM_IID_BYTE, WJ_SYM_IID_BIT, WJ_SYM_IID, WJ_SYM_RGCTX, WJ_SYM_METHOD_HASH, WJ_SYM_S2_COUNT, WJ_SYM_HANDLE,
+	WJ_SYM_OSR, WJ_SYM_PTR,
+	WJ_SYM_CHA,           /* a method's "something overrides this" word */
+	WJ_SYM_WRAPPER,       /* data of the wrapper `sym` */
+	WJ_SYM_CHA_OWN,       /* ... its own, where WJ_SYM_CHA is one it shares (MONO_WASM_JIT_CHA_SHARED) */
+	WJ_SYM_DEP_WORD,      /* this body's MONO_WASM_JIT_CHA_DEP word */
+	WJ_SYM_RETIRED,       /* this body's MONO_WASM_JIT_CHA_RETIRED word */
+	WJ_SYM_SPECIAL_STATIC, /* a thread-static field's offset */
+	WJ_SYM_PATCH = 0x100, /* + a MonoJumpInfoType: what mono's AOT compiler would have written a patch for */
+	WJ_SYM_CLASS = WJ_SYM_PATCH + MONO_PATCH_INFO_CLASS,
+	WJ_SYM_VTABLE = WJ_SYM_PATCH + MONO_PATCH_INFO_VTABLE,
+	WJ_SYM_METHOD = WJ_SYM_PATCH + MONO_PATCH_INFO_METHODCONST,
+	WJ_SYM_SFLDA = WJ_SYM_PATCH + MONO_PATCH_INFO_SFLDA,
+	WJ_SYM_RVA = WJ_SYM_PATCH + MONO_PATCH_INFO_RVA,
+	WJ_SYM_ICALL = WJ_SYM_PATCH + MONO_PATCH_INFO_ICALL_ADDR,
+} WjSymKind;
+
+#ifdef HOST_BROWSER
+void mono_wasm_jit_syms_begin (MonoCompile *cfg);
+void mono_wasm_jit_sym (MonoCompile *cfg, gconstpointer p, guint32 size, int kind, gconstpointer sym);
+void mono_wasm_jit_sym_ins (MonoCompile *cfg, MonoInst *ins, guint32 val, int kind, gconstpointer sym);
+/* What the code being compiled takes for true that another session has to find true before it runs the code. */
+typedef enum {
+	WJ_ASSUME_INIT,       /* sym, a class with a static constructor, is initialized */
+	WJ_ASSUME_FOLD,       /* sym, a static readonly field, holds val */
+	WJ_ASSUME_CHA,        /* no loaded class overrides sym, a virtual method, whose override word is val */
+	WJ_ASSUME_NOGC,       /* sym, a method called directly, never collects: its caller holds references unpinned across the call */
+} WjAssumeKind;
+void mono_wasm_jit_assume (MonoCompile *cfg, int kind, gconstpointer sym, gint64 val);
+gint64 wj_ro_field_value (gconstpointer addr, int type);   /* method-to-ir.c */
+/* P, about to be written into the code, is SYM's (a name for it in another session). */
+static inline gpointer
+wj_named (MonoCompile *cfg, gconstpointer p, int kind, gconstpointer sym)
+{
+	if (G_UNLIKELY (cfg->wasm_jit_syms != NULL))
+		mono_wasm_jit_sym (cfg, p, 1, kind, sym);
+	return (gpointer) p;
+}
+#define WJ_NAMED(cfg,p,kind,sym) (wj_named ((cfg), (p), (kind), (sym)))
+#define WJ_NAME_INS(cfg,ins,val,kind,sym) do { if (G_UNLIKELY ((cfg)->wasm_jit_syms != NULL)) mono_wasm_jit_sym_ins ((cfg), (ins), (val), (kind), (sym)); } while (0)
+#define WJ_ASSUME(cfg,kind,sym,val) do { if (G_UNLIKELY ((cfg)->wasm_jit_syms != NULL)) mono_wasm_jit_assume ((cfg), (kind), (sym), (val)); } while (0)
+/* Where a pointer constant nobody named was made. */
+#define WJ_STR1(x) #x
+#define WJ_STR(x) WJ_STR1 (x)
+#define WJ_ORIGIN(cfg,p) do { if (G_UNLIKELY ((cfg)->wasm_jit_syms != NULL)) mono_wasm_jit_sym ((cfg), (p), 1, WJ_SYM_NONE, __FILE_NAME__ ":" WJ_STR (__LINE__)); } while (0)
+#else
+#define WJ_ASSUME(cfg,kind,sym,val) do { } while (0)
+#define WJ_ORIGIN(cfg,p) do { } while (0)
+#define WJ_NAMED(cfg,p,kind,sym) ((gpointer) (p))
+#define WJ_NAME_INS(cfg,ins,val,kind,sym) do { } while (0)
+#endif
+
 
 #define MONO_CFG_PROFILE(cfg, flag) \
 	G_UNLIKELY ((cfg)->prof_flags & MONO_PROFILER_CALL_INSTRUMENTATION_ ## flag)

@@ -188,6 +188,7 @@ alloc_dreg (MonoCompile *cfg, MonoStackType stack_type)
 		(dest)->inst_p0 = (val); \
 		(dest)->type = STACK_PTR; \
 		(dest)->dreg = alloc_dreg ((cfg), STACK_PTR); \
+		WJ_ORIGIN ((cfg), (dest)->inst_p0); \
 	} while (0)
 
 #define NEW_I8CONST(cfg,dest,val) do { \
@@ -281,6 +282,7 @@ alloc_dreg (MonoCompile *cfg, MonoStackType stack_type)
 			MONO_INST_NEW ((cfg), (dest), cfg->compile_aot ? OP_AOTCONST : OP_PCONST); \
 			(dest)->inst_p0 = (cons); \
 			(dest)->inst_p1 = GUINT_TO_POINTER (patch_type); \
+			(void) WJ_NAMED ((cfg), (dest)->inst_p0, WJ_SYM_PATCH + (int) (patch_type), (dest)->inst_p0); \
 			(dest)->type = STACK_PTR; \
 			(dest)->dreg = alloc_dreg ((cfg), STACK_PTR); \
 		} \
@@ -335,7 +337,7 @@ alloc_dreg (MonoCompile *cfg, MonoStackType stack_type)
 		} else { \
 			MonoMethodRuntimeGenericContext *mrgctx; \
 			mrgctx = (MonoMethodRuntimeGenericContext*)mini_method_get_rgctx ((method)); \
-			NEW_PCONST ((cfg), (dest), (mrgctx)); \
+			NEW_PCONST ((cfg), (dest), WJ_NAMED ((cfg), (mrgctx), WJ_SYM_PATCH + MONO_PATCH_INFO_METHOD_RGCTX, (method))); \
 		} \
 	} while (0)
 
@@ -629,6 +631,7 @@ handle_gsharedvt_ldaddr (MonoCompile *cfg)
 		(__inst)->inst_p0 = (val); \
 		(__inst)->type = STACK_PTR; \
 		MONO_ADD_INS ((cfg)->cbb, __inst); \
+		WJ_ORIGIN ((cfg), (__inst)->inst_p0); \
 	} while (0)
 
 #define	MONO_EMIT_NEW_I8CONST(cfg,dr,imm) do { \

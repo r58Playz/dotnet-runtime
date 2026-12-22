@@ -3909,6 +3909,9 @@ mono_wasm_emit_method (MonoCompile *cfg)
 	wj_sp_elide_ok = FALSE;
 	wasm_buf_init (&body);
 	wasm_buf_init_relocs (&body);   /* every call site and type index in it is a hole; see wasm-encoder.h */
+#ifdef HOST_BROWSER
+	wj_syms_attach (&body, cfg);
+#endif
 	wj_sw_tab = wj_sw_inl_freeze (cfg, &wj_sw_ranges, &wj_sw_n);   /* R516: inlining is done; tag call sites below */
 #ifdef HOST_BROWSER
 	{ extern int mono_wasm_jit_divrem;
@@ -6292,6 +6295,7 @@ co_ranges_done:
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); wasm_i32_const (&body, _L->kind_il_state); EHREC_I32_STORE (_L->kind); \
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); EHREC_ADDR (_L->il); EHREC_I32_STORE (_L->il_state); \
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); EHREC_ADDR (_L->il); \
+	wasm_const_name (&body, WASM_CONST_PLAIN, NULL, (guint32) _L->magic_key, 0); \
 	wasm_i32_const (&body, (gint32) _L->magic_key); wasm_op (&body, WASM_OP_I32_XOR); EHREC_I32_STORE (_L->magic); \
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); wasm_i32_const (&body, (gint32) (intptr_t) cfg->method); EHREC_I32_STORE (_L->il_method); \
 	/* this body's EH table: it carries the InterpMethod the body was compiled against (an exception in this frame resolves \
@@ -6361,6 +6365,7 @@ co_ranges_done:
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); wasm_i32_const (&body, _L->kind_il_state); EHREC_I32_STORE (_L->kind); \
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); EHREC_ADDR (_L->il); EHREC_I32_STORE (_L->il_state); \
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); EHREC_ADDR (_L->il); \
+	wasm_const_name (&body, WASM_CONST_PLAIN, NULL, (guint32) _L->magic_key, 0); \
 	wasm_i32_const (&body, (gint32) _L->magic_key); wasm_op (&body, WASM_OP_I32_XOR); EHREC_I32_STORE (_L->magic); \
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); wasm_i32_const (&body, (gint32) (intptr_t) cfg->method); EHREC_I32_STORE (_L->il_method); \
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); wasm_i32_const (&body, (gint32) (intptr_t) eh_table); EHREC_I32_STORE (_L->desc); \
@@ -6682,6 +6687,7 @@ co_ranges_done:
 	if (eh_on) {
 		guint _ci; int _d;
 		eh_table = (WasmEhTable *) g_malloc0 (sizeof (WasmEhTable));
+		(void) WJ_NAMED (cfg, eh_table, WJ_SYM_EH_TABLE, eh_table);
 		eh_table->method = cfg->method;
 		eh_table->body = cfg->wasm_jit_caller_imethod;   /* H1: what an EH record of this body resolves through */
 		eh_table->name = mname ? g_strdup (mname) : NULL;   /* diagnostics */
@@ -7323,7 +7329,8 @@ co_ranges_done:
 				}
 				if (!cfg->wasm_cha_retired_flag)
 					cfg->wasm_cha_retired_flag = g_new0 (gint32, 1);   /* leaked: the body bakes its address for good */
-				wj_cd_word = (guint32) (gsize) cfg->wasm_cha_dep_word;
+				wj_cd_word = (guint32) (gsize) WJ_NAMED (cfg, cfg->wasm_cha_dep_word, WJ_SYM_DEP_WORD, cfg->method);
+				(void) WJ_NAMED (cfg, cfg->wasm_cha_retired_flag, WJ_SYM_RETIRED, cfg->method);
 				uses_calls = TRUE;
 				mono_atomic_add_i64 (&mono_wasm_jit_cha_dep_n [15], slot);
 				mono_atomic_add_i64 (&mono_wasm_jit_cha_dep_n [9], wj_cd_nsplit);
@@ -8185,6 +8192,8 @@ wj_ug_again:
 			int my_ord = sl_ord++;   /* bump for EVERY ins (incl. terminated-skipped) to stay aligned with the SLOTLIVE walk */
 			if (terminated) continue;   /* skip instrs after a bb terminator (e.g. the OP_BR following OP_CALL_HANDLER) */
 #ifdef HOST_BROWSER
+			if (G_UNLIKELY (body.consts != NULL))
+				wj_sym_at_ins (&body, cfg, ins);
 			if (G_UNLIKELY (wj_cha_trap != NULL) && ins == bb->code && g_hash_table_lookup (wj_cha_trap, bb)) {
 				extern gint32 mono_wasm_jit_cha_trap_n [2];   /* MONO_WASM_JIT_CHA_TRUST=5: this miss block is a trap */
 				wasm_op (&body, WASM_OP_UNREACHABLE);
@@ -8347,7 +8356,7 @@ wj_ug_again:
 					guint32 _fa;
 					if (!cfg->wasm_cha_retired_flag)
 						cfg->wasm_cha_retired_flag = g_new0 (gint32, 1);   /* leaked: the body bakes its address for good */
-					_fa = (guint32) (gsize) cfg->wasm_cha_retired_flag;
+					_fa = (guint32) (gsize) WJ_NAMED (cfg, cfg->wasm_cha_retired_flag, WJ_SYM_RETIRED, cfg->method);
 					memset (&_st, 0, sizeof (_st)); _st.params [0] = WASM_I32; _st.nparams = 1; _st.ret = WASM_VOID;
 					for (_sk = 0; _sk < nextra; ++_sk) if (functype_eq (&extra_types [_sk], &_st)) { _sti = ti_base + _sk; break; }
 					if (_sti < 0) {
@@ -8730,7 +8739,7 @@ wj_ug_again:
 				      wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) n);
 				      wasm_op (&body, WASM_OP_I32_STORE); wasm_uleb (&body, 2); wasm_uleb (&body, (guint32) tlab_next_off);
 				      wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) p);
-				      wasm_i32_const (&body, (gint32) (intptr_t) ins->inst_p0);
+				      wasm_i32_const (&body, (gint32) (intptr_t) WJ_NAMED (cfg, ins->inst_p0, WJ_SYM_VTABLE, ins->inst_p0));
 				      wasm_op (&body, WASM_OP_I32_STORE); wasm_uleb (&body, 2); wasm_uleb (&body, 0);   /* p->vtable */
 				      wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) p);
 				    wasm_op (&body, WASM_OP_ELSE);
@@ -8805,7 +8814,7 @@ wj_ug_again:
 				        wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) n);
 				        wasm_op (&body, WASM_OP_I32_STORE); wasm_uleb (&body, 2); wasm_uleb (&body, (guint32) tlab_next_off);
 				        wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) p);
-				        wasm_i32_const (&body, (gint32) (intptr_t) ins->inst_p0);
+				        wasm_i32_const (&body, (gint32) (intptr_t) WJ_NAMED (cfg, ins->inst_p0, WJ_SYM_VTABLE, ins->inst_p0));
 				        wasm_op (&body, WASM_OP_I32_STORE); wasm_uleb (&body, 2); wasm_uleb (&body, 0);    /* p->vtable */
 				        wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) p);
 				        if (!wasm_ld (&body, &lc, ins->sreg1)) { fail = "newarr_fast len"; goto done; }
@@ -10012,7 +10021,7 @@ wj_ug_again:
 						wasm_op (&body, WASM_OP_IF); wasm_u8 (&body, 0x40);
 						RAISE_ENSURE_REF_FRAME ();
 						if (!wasm_ld (&body, &lc, cn->sreg1)) { fail = "cast diag obj"; goto done; }
-						wasm_i32_const (&body, (gint32) (gsize) cn->klass);
+						wasm_i32_const (&body, (gint32) (gsize) WJ_NAMED (cfg, cn->klass, WJ_SYM_CLASS, cn->klass));
 						wj_emit_helper_call (&body, (gpointer) mono_wasm_jit_raise_cast, (guint32) cti);
 						wasm_op (&body, WASM_OP_UNREACHABLE);   /* raises; never returns */
 						wasm_op (&body, WASM_OP_END);
@@ -10557,7 +10566,7 @@ wj_ug_again:
 								 * try/catch, no per-call pending-exception check. */
 								wj_emit_fast_count (&body, WJC_FAST_INLINE_AOT);   /* profile: INLINE_AOT direct dispatch */
 								{ for (ai = 0; ai < cci.nargs; ++ai) if (!wj_emit_one_call_arg (&body, &lc, &cci, csig, call, ai)) { fail = "call arg ld"; goto done; } }
-								if (aot_has_extra) wasm_i32_const (&body, (gint32) (intptr_t) aot_rgctx);   /* trailing rgctx/dummy — only if the body has it */
+								if (aot_has_extra) wasm_i32_const (&body, (gint32) (intptr_t) WJ_NAMED (cfg, aot_rgctx, WJ_SYM_RGCTX, call_method));   /* trailing rgctx/dummy — only if the body has it */
 								/* A constant table index with a known functype, exactly like a runtime helper -- an AOT
 								 * body is just another fixed occupant of the function table. Whether it becomes an
 								 * import or stays a call_indirect is MONO_WASM_JIT_AOT_IMPORTS, applied at assembly.
@@ -10711,7 +10720,7 @@ wj_ug_again:
 							 * and needs no re-emission at all. */
 							wj_count (WJC_HEAL_SITES);
 							wasm_op (&body, WASM_OP_BLOCK); wasm_u8 (&body, 0x40); /* $after_residual */
-							wasm_i32_const (&body, (gint32) (intptr_t) late_im);
+							wasm_i32_const (&body, (gint32) (intptr_t) WJ_NAMED (cfg, late_im, WJ_SYM_IMETHOD, call_method));
 							wj_emit_helper_call (&body, (gpointer) mono_wasm_jit_late_fslot, hti);
 							wasm_op_local (&body, WASM_OP_LOCAL_TEE, (guint32) vc_fslot_idx);
 							wasm_op (&body, WASM_OP_IF); wasm_u8 (&body, 0x40);
@@ -10755,7 +10764,7 @@ wj_ug_again:
 						memset (&tp, 0, sizeof (tp)); tp.params [0] = WASM_I32; tp.nparams = 1; tp.ret = WASM_VOID;
 						for (tpk = 0; tpk < nextra; ++tpk) if (functype_eq (&extra_types [tpk], &tp)) { tpi = ti_base + tpk; break; }
 						if (tpi < 0) { if (nextra >= WJ_EXTRA_TYPES_MAX) { fail = "too many callee types"; goto done; } extra_types [nextra] = tp; tpi = ti_base + nextra++; }
-						wasm_i32_const (&body, (gint32) (intptr_t) call_method);
+						wasm_i32_const (&body, (gint32) (intptr_t) WJ_NAMED (cfg, call_method, WJ_SYM_METHOD, call_method));
 						wj_emit_helper_call (&body, (gpointer) mono_wasm_jit_pretransform, tpi);
 					}
 						/* $scratch = imported s.b. `wj_scratch` is a __thread ARRAY, so its address is a per-thread
@@ -10801,7 +10810,7 @@ wj_ug_again:
 					}
 					/* mono_wasm_jit_call_interp(method, $scratch): bake call_method (the synchronized wrapper for a
 					 * synchronized callee) so the interp runs it WITH the monitor; plain callees pass through. */
-					wasm_i32_const (&body, (gint32) (intptr_t) call_method);
+					wasm_i32_const (&body, (gint32) (intptr_t) WJ_NAMED (cfg, call_method, WJ_SYM_METHOD, call_method));
 					wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) scratch_idx);
 					wj_emit_helper_call (&body, (gpointer) mono_wasm_jit_call_interp, tii);
 					/* call_interp returns 1 if the callee threw: the result slot is stale AND an exception
@@ -11319,6 +11328,7 @@ wj_ug_again:
 						  if (!slim_pred && !is_delegate_invoke && !vc_vret) {
 #ifdef HOST_BROWSER
 							extern gpointer mono_wasm_jit_alloc_aot_ic (void); aic = mono_wasm_jit_alloc_aot_ic ();
+							(void) WJ_NAMED (cfg, aic, WJ_SYM_IC_AOT, aic);
 #else
 							aic = (gpointer) (intptr_t) 0x7fe0;
 #endif
@@ -11340,7 +11350,8 @@ wj_ug_again:
 						 * sites append a single-cast dispatch recipe used by the instance-aware helper. */
 #ifdef HOST_BROWSER
 						{ extern gpointer mono_wasm_jit_alloc_ic (int delegate_site, MonoMethod *caller, MonoMethod *base);
-						  vic = mono_wasm_jit_alloc_ic (is_delegate_invoke, cfg->method, call->method); }
+						  vic = mono_wasm_jit_alloc_ic (is_delegate_invoke, cfg->method, call->method);
+						  (void) WJ_NAMED (cfg, vic, WJ_SYM_IC_VIRTUAL, call->method); }
 #else
 						vic = (gpointer) (intptr_t) 0x7ff0;
 #endif
@@ -11740,7 +11751,8 @@ vcall_nullchk_done:
 									extern gint32 mono_wasm_jit_cha_wrong;
 									wj_count (WJC_S3_ARM_EMITTED);
 									wasm_i32_const (&body, 0);
-									wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, (guint32) (gsize) pred_cha);
+									wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, (guint32) (gsize) WJ_NAMED (cfg, pred_cha, WJ_SYM_CHA, call->method));
+									WJ_ASSUME (cfg, WJ_ASSUME_CHA, call->method, (gint64) (gsize) pred_cha);
 									WJ_HINT2 (0, WJC_BRANCH_HINT_IC);
 									wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 0);   /* overridden -> $pred_miss */
 									if ((mono_wasm_jit_s3 & 4) && vc_mid_slot >= 0) {
@@ -11751,7 +11763,7 @@ vcall_nullchk_done:
 										wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 0);
 										wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) aic_vtab_idx);
 										wj_emit_class_slot_method (&body, aic_vtab_idx, vc_class_vtable_off, vc_mid_slot);
-										wasm_i32_const (&body, (gint32) (intptr_t) pred_target);
+										wasm_i32_const (&body, (gint32) (intptr_t) WJ_NAMED (cfg, pred_target, WJ_SYM_METHOD, pred_target));
 										wasm_op (&body, WASM_OP_I32_NE);
 										wasm_op (&body, WASM_OP_IF); wasm_u8 (&body, 0x40);
 											wasm_i32_const (&body, 0);
@@ -11765,7 +11777,7 @@ vcall_nullchk_done:
 												for (pwk = 0; pwk < nextra; ++pwk) if (functype_eq (&extra_types [pwk], &pw)) { pwi = ti_base + pwk; break; }
 												if (pwi < 0) { if (nextra >= WJ_EXTRA_TYPES_MAX) { fail = "too many callee types"; goto done; } extra_types [nextra] = pw; pwi = ti_base + nextra++; }
 												WJ_PROBE_FRAME_ENTER ();
-												wasm_i32_const (&body, (gint32) (intptr_t) pred_target);
+												wasm_i32_const (&body, (gint32) (intptr_t) WJ_NAMED (cfg, pred_target, WJ_SYM_METHOD, pred_target));
 												wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_vtab_idx);
 												wj_emit_helper_call (&body, (gpointer) &mono_wasm_jit_cha_wrong_note, (guint32) pwi);
 												WJ_PROBE_FRAME_LEAVE ();
@@ -11793,12 +11805,12 @@ vcall_nullchk_done:
 										if (pred_vt) {
 											wasm_op (&body, WASM_OP_BLOCK); wasm_u8 (&body, 0x40); /* $pred_hit */
 											wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_vtab_idx);
-											wasm_i32_const (&body, (gint32) (intptr_t) pred_vt);
+											wasm_i32_const (&body, (gint32) (intptr_t) WJ_NAMED (cfg, pred_vt, WJ_SYM_VTABLE, pred_vt));
 											wasm_op (&body, WASM_OP_I32_EQ);
 											wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 0);   /* -> $pred_hit */
 										}
 										wj_emit_class_slot_method (&body, aic_vtab_idx, vc_class_vtable_off, pred_sslot);
-										wasm_i32_const (&body, (gint32) (intptr_t) pred_target);
+										wasm_i32_const (&body, (gint32) (intptr_t) WJ_NAMED (cfg, pred_target, WJ_SYM_METHOD, pred_target));
 										wasm_op (&body, WASM_OP_I32_NE);
 										WJ_HINT2 (0, WJC_BRANCH_HINT_IC);
 										wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, pred_vt ? 1 : 0);   /* -> $pred_miss */
@@ -11814,7 +11826,7 @@ vcall_nullchk_done:
 											if (_vti < 0) { if (nextra >= WJ_EXTRA_TYPES_MAX) { fail = "too many callee types"; goto done; } extra_types [nextra] = _vt; _vti = ti_base + nextra++; }
 											WJ_PROBE_FRAME_ENTER ();
 											wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_vtab_idx);
-											wasm_i32_const (&body, (gint32) (intptr_t) ((mono_wasm_jit_recv_class & 16) ? mono_defaults.exception_class : call->wasm_recv_class));   /* 16: the negative control */
+											wasm_i32_const (&body, (gint32) (intptr_t) ((mono_wasm_jit_recv_class & 16) ? mono_defaults.exception_class : (MonoClass *) WJ_NAMED (cfg, call->wasm_recv_class, WJ_SYM_CLASS, call->wasm_recv_class)));   /* 16: the negative control */
 											wj_emit_helper_call (&body, (gpointer) &mono_wasm_jit_recv_verify, (guint32) _vti);
 											wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) vc_aotkind_idx);
 											WJ_PROBE_FRAME_LEAVE ();
@@ -11833,7 +11845,7 @@ vcall_nullchk_done:
 										wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) aic_vtab_idx);
 										wasm_op (&body, WASM_OP_BLOCK); wasm_u8 (&body, 0x40); /* $pred_hit */
 											wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_vtab_idx);
-											wasm_i32_const (&body, (gint32) (intptr_t) pred_vt);
+											wasm_i32_const (&body, (gint32) (intptr_t) WJ_NAMED (cfg, pred_vt, WJ_SYM_VTABLE, pred_vt));
 											wasm_op (&body, WASM_OP_I32_EQ);
 											wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 0);   /* -> $pred_hit */
 											{ extern int mono_wasm_jit_f4;
@@ -11851,7 +11863,7 @@ vcall_nullchk_done:
 												wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 0);   /* -> $pred_hit */
 											  }
 											wj_emit_class_slot_method (&body, aic_vtab_idx, vc_class_vtable_off, vc_mid_slot);
-											wasm_i32_const (&body, (gint32) (intptr_t) pred_target);
+											wasm_i32_const (&body, (gint32) (intptr_t) WJ_NAMED (cfg, pred_target, WJ_SYM_METHOD, pred_target));
 											wasm_op (&body, WASM_OP_I32_NE);
 											WJ_HINT2 (0, WJC_BRANCH_HINT_IC);   /* R341 */
 											wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 1);   /* -> $pred_miss */
@@ -11862,7 +11874,7 @@ vcall_nullchk_done:
 											  } }
 										wasm_op (&body, WASM_OP_END); /* $pred_hit */
 									} else {
-										wasm_i32_const (&body, (gint32) (intptr_t) pred_vt);
+										wasm_i32_const (&body, (gint32) (intptr_t) WJ_NAMED (cfg, pred_vt, WJ_SYM_VTABLE, pred_vt));
 										wasm_op (&body, WASM_OP_I32_NE);
 										WJ_HINT2 (0, WJC_BRANCH_HINT_IC);   /* R341 */
 										wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 0);
@@ -11900,7 +11912,7 @@ vcall_nullchk_done:
 								wasm_op (&body, WASM_OP_BLOCK); wasm_u8 (&body, 0x40); /* $pred2_miss */
 									if (!wasm_ld (&body, &lc, this_vr)) { fail = "devirt2 this ld"; goto done; }
 									wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 0);
-									wasm_i32_const (&body, (gint32) (intptr_t) pred2_vt);
+									wasm_i32_const (&body, (gint32) (intptr_t) WJ_NAMED (cfg, pred2_vt, WJ_SYM_VTABLE, pred2_vt));
 									wasm_op (&body, WASM_OP_I32_NE);
 									wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 0);
 									wj_emit_fast_count (&body, WJC_FAST_DEVIRT2);
@@ -11944,6 +11956,7 @@ vcall_nullchk_done:
 								if (vs_slot > 0) {
 									WjVslowDesc *vsd = wj_vslow_desc (vic, aic, call->method, (int) vpic_site, mono_wasm_jit_vcall_ways,
 										(vc_mid_slot >= 0 && mono_wasm_jit_ic_mid) ? vc_mid_slot : -1);
+									(void) WJ_NAMED (cfg, vsd, WJ_SYM_VSLOW, vsd);
 									/* MONO_WASM_JIT_PIC_L0 (mini-wasm.c): two module globals in front of the worker PIC, the
 									 * receiver vtable and the f-slot of this site's last PIC hit. l0d = the one extra block level
 									 * ($l0hit) they add around $chit. */
@@ -12060,6 +12073,7 @@ vcall_nullchk_done:
 											wasm_op (&body, WASM_OP_BR); wasm_uleb (&body, 2);   /* -> out of $l0hit: the hit tail */
 										wasm_op (&body, WASM_OP_END);
 									}
+									wasm_const_name (&body, WJ_SYM_SITE_ID, vic, vpic_site, 0);
 									wasm_i32_const (&body, (gint32) vpic_site);
 									EMIT_IC_VPIC_CAPVAL ();
 									wasm_op (&body, WASM_OP_I32_GE_U);
@@ -12071,6 +12085,7 @@ vcall_nullchk_done:
 									/* way 0 */
 									wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_vtab_idx);
 									wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_ti_idx);
+									wasm_const_name (&body, WJ_SYM_SITE_VPIC, vic, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * vpic_stride), (guint32) (0));
 									wasm_op (&body, WASM_OP_I64_LOAD); wasm_memarg (&body, 3, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * vpic_stride));
 									wasm_op_local (&body, WASM_OP_LOCAL_TEE, (guint32) vc_ic_idx);
 									wasm_op (&body, WASM_OP_I32_WRAP_I64);
@@ -12106,6 +12121,7 @@ vcall_nullchk_done:
 										wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_vtab_idx);
 										wasm_i32_const (&body, 11); wasm_op (&body, WASM_OP_I32_SHR_U);
 										wasm_op (&body, WASM_OP_I32_XOR);
+										wasm_const_name (&body, WJ_SYM_METHOD_HASH, _b, wj_mcache_bhash (_b), 0);
 										wasm_i32_const (&body, (gint32) wj_mcache_bhash (_b)); wasm_op (&body, WASM_OP_I32_XOR);
 										wasm_i32_const (&body, WJ_MCACHE_N - 1); wasm_op (&body, WASM_OP_I32_AND);
 										wasm_i32_const (&body, 4); wasm_op (&body, WASM_OP_I32_SHL);
@@ -12121,7 +12137,7 @@ vcall_nullchk_done:
 											wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 0);
 											wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) vc_fslot_idx);
 											wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 4);       /* .base */
-											wasm_i32_const (&body, (gint32) (intptr_t) _b);
+											wasm_i32_const (&body, (gint32) (intptr_t) WJ_NAMED (cfg, _b, WJ_SYM_METHOD, _b));
 											wasm_op (&body, WASM_OP_I32_NE);
 											wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 0);
 											wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) vc_fslot_idx);
@@ -12171,6 +12187,7 @@ vcall_nullchk_done:
 								 * shared cold path; keeping only one alternate is what preserves slim code size. */
 								wasm_op (&body, WASM_OP_BLOCK); wasm_u8 (&body, 0x40); /* $slim_pic_miss */
 									/* site < *TLS-cap, otherwise the worker has not allocated this PIC yet */
+									wasm_const_name (&body, WJ_SYM_SITE_ID, vic, vpic_site, 0);
 									wasm_i32_const (&body, (gint32) vpic_site);
 									EMIT_IC_VPIC_CAPVAL ();
 									wasm_op (&body, WASM_OP_I32_GE_U);
@@ -12178,6 +12195,7 @@ vcall_nullchk_done:
 									/* entry = *TLS-ptr + site * ways * stride */
 									EMIT_IC_VPIC_PTR ();
 									wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 0);
+									wasm_const_name (&body, WJ_SYM_SITE_VPIC, vic, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * vpic_stride), (guint32) (0));
 									wasm_i32_const (&body, (gint32) (vpic_site * mono_wasm_jit_vcall_ways * vpic_stride));
 									wasm_op (&body, WASM_OP_I32_ADD);
 									wasm_op_local (&body, WASM_OP_LOCAL_TEE, (guint32) aic_ti_idx);
@@ -12252,6 +12270,7 @@ vcall_nullchk_done:
 									if (!wasm_ld (&body, &lc, this_vr)) { fail = "delegate pic list ld"; goto done; }
 									wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, (guint32) delegate_list_off);
 									wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 0);
+									wasm_const_name (&body, WJ_SYM_SITE_ID, vic, vpic_site, 0);
 									wasm_i32_const (&body, (gint32) vpic_site);
 									EMIT_IC_DPIC_CAPVAL ();
 									wasm_op (&body, WASM_OP_I32_GE_U);
@@ -12357,6 +12376,7 @@ vcall_nullchk_done:
 										wasm_op (&body, WASM_OP_I32_GT_U);
 										wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 0);   /* open -> indirect */
 										wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) vc_fslot_idx);
+										wasm_const_name (&body, WJ_SYM_FSLOT, ddevirt_target, (guint32) ddevirt_fslot, 0);
 										wasm_i32_const (&body, (gint32) ddevirt_fslot);
 										wasm_op (&body, WASM_OP_I32_NE);
 										wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 0);   /* other target */
@@ -12403,6 +12423,7 @@ vcall_nullchk_done:
 									if (!wasm_ld (&body, &lc, this_vr)) { fail = "delegate pic source ld"; goto done; }
 									wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, (guint32) delegate_method_off);
 									wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) dic_base_idx);
+									wasm_const_name (&body, WJ_SYM_SITE_DPIC, vic, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * dpic_stride + way * dpic_stride), (guint32) (way * dpic_stride));
 									wasm_op (&body, WASM_OP_I64_LOAD); wasm_memarg (&body, 3, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * dpic_stride + way * dpic_stride));
 									wasm_op_local (&body, WASM_OP_LOCAL_TEE, (guint32) vc_ic_idx);
 									wasm_op (&body, WASM_OP_I32_WRAP_I64);
@@ -12411,6 +12432,7 @@ vcall_nullchk_done:
 									/* An empty way is all zero and a real MonoMethod* is never 0, so the compare
 									 * above is also the occupancy test — no separate seq/valid field. */
 									wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) dic_base_idx);
+									wasm_const_name (&body, WJ_SYM_SITE_DPIC, vic, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * dpic_stride + way * dpic_stride + dpic_rvt_off), (guint32) (way * dpic_stride + dpic_rvt_off));
 									wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * dpic_stride + way * dpic_stride + dpic_rvt_off));
 									wasm_op_local (&body, WASM_OP_LOCAL_TEE, (guint32) aic_rgctx_idx);
 								    } else {
@@ -12418,7 +12440,7 @@ vcall_nullchk_done:
 									/* Materialise the entry base ONCE per way; the seven field reads below use the
 									 * local. Saves 20 wire bytes a way, which is what decides whether the enclosing
 									 * stub fits V8's 500-byte inlining cap. */
-									wasm_i32_const (&body, dic_addr);
+									wasm_i32_const (&body, (gint32) (intptr_t) WJ_NAMED (cfg, (gpointer) (intptr_t) dic_addr, WJ_SYM_IC_DELEGATE, vic));
 									wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) dic_base_idx);
 									wasm_op (&body, WASM_OP_BLOCK); wasm_u8 (&body, 0x40); /* $delegate_way_fail */
 									/* seq must be stable, nonzero, and even. */
@@ -12466,6 +12488,7 @@ vcall_nullchk_done:
 									wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 0);
 								    if (dpic_local) {
 									wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) dic_base_idx);
+									wasm_const_name (&body, WJ_SYM_SITE_DPIC, vic, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * dpic_stride + way * dpic_stride + dpic_shape_off), (guint32) (way * dpic_stride + dpic_shape_off));
 									wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * dpic_stride + way * dpic_stride + dpic_shape_off));
 									wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) vc_aotkind_idx);
 #ifdef HOST_BROWSER   /* mono_wasm_jit_dyn_epoch_addr is interp.c's, browser-only: mono-aot-cross links this file too */
@@ -12481,6 +12504,7 @@ vcall_nullchk_done:
 										wasm_i32_const (&body, 3); wasm_op (&body, WASM_OP_I32_SHR_U);
 										wasm_i32_const (&body, (gint32) (intptr_t) mono_wasm_jit_dyn_epoch_addr ());
 										wasm_op (&body, WASM_OP_ATOMIC_PREFIX); wasm_u8 (&body, 0x10); wasm_memarg (&body, 2, 0);
+										wasm_const_name (&body, WASM_CONST_PLAIN, NULL, 0x1FFFFFFF, 0);
 										wasm_i32_const (&body, 0x1FFFFFFF); wasm_op (&body, WASM_OP_I32_AND);
 										wasm_op (&body, WASM_OP_I32_EQ);
 										wasm_op (&body, WASM_OP_I32_OR);
@@ -12559,6 +12583,7 @@ vcall_nullchk_done:
 										wasm_op (&body, WASM_OP_I32_GT_U);
 										wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 0);   /* open -> indirect */
 										wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) vc_fslot_idx);
+										wasm_const_name (&body, WJ_SYM_FSLOT, ddevirt_target, (guint32) ddevirt_fslot, 0);
 										wasm_i32_const (&body, (gint32) ddevirt_fslot);
 										wasm_op (&body, WASM_OP_I32_NE);
 										wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 0);   /* other target */
@@ -12624,6 +12649,7 @@ vcall_nullchk_done:
 							  } }
 								wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) aic_vtab_idx);
 								/* Bounds-check before dereferencing the TLS PIC pointer. */
+								wasm_const_name (&body, WJ_SYM_SITE_ID, vic, vpic_site, 0);
 								wasm_i32_const (&body, (gint32) vpic_site);
 								EMIT_IC_VPIC_CAPVAL ();
 								wasm_op (&body, WASM_OP_I32_GE_U);
@@ -12644,6 +12670,7 @@ vcall_nullchk_done:
 							wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_vtab_idx);
 								/* ic = i64.load(base + site*ways*stride); if ((i32)ic != vtab) -> $way_fail */
 								wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_ti_idx);
+								wasm_const_name (&body, WJ_SYM_SITE_VPIC, vic, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * vpic_stride), (guint32) (0));
 								wasm_op (&body, WASM_OP_I64_LOAD); wasm_memarg (&body, 3, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * vpic_stride));
 							wasm_op_local (&body, WASM_OP_LOCAL_TEE, (guint32) vc_ic_idx);
 							wasm_op (&body, WASM_OP_I32_WRAP_I64);
@@ -12664,8 +12691,10 @@ vcall_nullchk_done:
 										 * site displacement as well (entry+12 == base + site_off + 12). */
 										wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_ti_idx);
 										wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_ti_idx);
+										wasm_const_name (&body, WJ_SYM_SITE_VPIC, vic, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * vpic_stride + 12), (guint32) (12));
 										wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * vpic_stride + 12));
 										wasm_i32_const (&body, 1); wasm_op (&body, WASM_OP_I32_ADD);
+										wasm_const_name (&body, WJ_SYM_SITE_VPIC, vic, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * vpic_stride + 12), (guint32) (12));
 										wasm_op (&body, WASM_OP_I32_STORE); wasm_memarg (&body, 2, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * vpic_stride + 12));
 									}
 								}
@@ -12695,6 +12724,7 @@ vcall_nullchk_done:
 									wj_count (WJC_F4_IC_MEMO);
 									wasm_op (&body, WASM_OP_BLOCK); wasm_u8 (&body, 0x40);   /* $mid_ok */
 									wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_ti_idx);
+									wasm_const_name (&body, WJ_SYM_SITE_VPIC, vic, _mo, (guint32) vpic_midvt_off);
 									wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, _mo);
 									wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_vtab_idx);
 									wasm_op (&body, WASM_OP_I32_EQ);
@@ -12702,12 +12732,14 @@ vcall_nullchk_done:
 								  }
 									wj_emit_class_slot_method (&body, aic_vtab_idx, vc_class_vtable_off, vc_mid_slot);
 									wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_ti_idx);
+									wasm_const_name (&body, WJ_SYM_SITE_VPIC, vic, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * vpic_stride + 8), (guint32) (8));
 									wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * vpic_stride + 8));
 									wasm_op (&body, WASM_OP_I32_NE);
 									wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, _memo ? 1 : 0);   /* -> $mid_fail */
 								  if (_memo) {
 									wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_ti_idx);
 									wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_vtab_idx);
+									wasm_const_name (&body, WJ_SYM_SITE_VPIC, vic, _mo, (guint32) vpic_midvt_off);
 									wasm_op (&body, WASM_OP_I32_STORE); wasm_memarg (&body, 2, _mo);
 									wasm_op (&body, WASM_OP_END);   /* $mid_ok */
 								  } }
@@ -12741,6 +12773,7 @@ vcall_nullchk_done:
 									wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_vtab_idx);
 									wasm_i32_const (&body, 11); wasm_op (&body, WASM_OP_I32_SHR_U);
 									wasm_op (&body, WASM_OP_I32_XOR);
+									wasm_const_name (&body, WJ_SYM_METHOD_HASH, _b, wj_mcache_bhash (_b), 0);
 									wasm_i32_const (&body, (gint32) wj_mcache_bhash (_b)); wasm_op (&body, WASM_OP_I32_XOR);
 									wasm_i32_const (&body, WJ_MCACHE_N - 1); wasm_op (&body, WASM_OP_I32_AND);
 									wasm_i32_const (&body, 4); wasm_op (&body, WASM_OP_I32_SHL);
@@ -12755,7 +12788,7 @@ vcall_nullchk_done:
 									wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 0);                /* -> $mc_miss */
 									wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) vc_fslot_idx);
 									wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 4);       /* .base */
-									wasm_i32_const (&body, (gint32) (intptr_t) _b);
+									wasm_i32_const (&body, (gint32) (intptr_t) WJ_NAMED (cfg, _b, WJ_SYM_METHOD, _b));
 									wasm_op (&body, WASM_OP_I32_NE);
 									wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 0);                /* -> $mc_miss */
 									wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) vc_fslot_idx);
@@ -12774,6 +12807,7 @@ vcall_nullchk_done:
 									 * base + site_off + stride (way 1). This arithmetic used to run on every
 									 * dispatch to build a cursor way zero did not need. */
 									wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_ti_idx);
+									wasm_const_name (&body, WJ_SYM_SITE_VPIC, vic, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * vpic_stride + vpic_stride), (guint32) (vpic_stride));
 									wasm_i32_const (&body, (gint32) (vpic_site * mono_wasm_jit_vcall_ways * vpic_stride + vpic_stride));
 									wasm_op (&body, WASM_OP_I32_ADD);
 									wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) aic_ti_idx);
@@ -12813,6 +12847,7 @@ vcall_nullchk_done:
 										 * global-width (stride unchanged), so this is base + ic_ways entries, not
 										 * the start of the next site — those two coincide only when the site was
 										 * not narrowed. */
+										wasm_const_name (&body, WJ_SYM_SITE_VPIC, vic, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * vpic_stride + ic_ways * vpic_stride), (guint32) (ic_ways * vpic_stride));
 										wasm_i32_const (&body, (gint32) (vpic_site * mono_wasm_jit_vcall_ways * vpic_stride + ic_ways * vpic_stride));
 										wasm_op (&body, WASM_OP_I32_ADD);
 									wasm_op (&body, WASM_OP_I32_LT_U);
@@ -12961,7 +12996,7 @@ vcall_cold_miss_emit:
 						wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) scratch_idx);            /* store-addr base for fslot@208 */
 						if (!wasm_ld (&body, &lc, this_vr)) { fail = "vcall this ld"; goto done; }
 #ifdef HOST_BROWSER
-						wasm_i32_const (&body, (gint32) (intptr_t) call->method);
+						wasm_i32_const (&body, (gint32) (intptr_t) WJ_NAMED (cfg, call->method, WJ_SYM_METHOD, call->method));
 #else
 						wasm_i32_const (&body, 0x7ffd);
 #endif
@@ -13611,6 +13646,7 @@ wj_ug_done:
 		 * methods only (a catch-only method's dispatch never tags, and its pad has no finally_ind use). */
 		if (eh_has_finally) {
 			wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) eh_h_idx);
+			wasm_const_name (&body, WASM_CONST_PLAIN, NULL, WJ_EH_DISPATCH_FINALLY_BIT, 0);
 			wasm_i32_const (&body, WJ_EH_DISPATCH_FINALLY_BIT);
 			wasm_op (&body, WASM_OP_I32_AND);
 			wasm_op (&body, WASM_OP_IF); wasm_u8 (&body, 0x40);    /* tagged: finally/fault handler */
@@ -13647,6 +13683,7 @@ wj_ug_done:
 		wj_cd_u = body;
 		wasm_buf_init (&body);
 		wasm_buf_init_relocs (&body);
+		wj_syms_attach (&body, cfg);
 		if (G_UNLIKELY (mono_wasm_jit_origin)) {
 			wasm_origins_init (&body);
 			wj_origin_methods (&body, cfg);
@@ -13672,6 +13709,7 @@ wj_ug_done:
 			memcpy (_gt->clauses, wj_cd_ehc, sizeof (WasmEhClause) * eh_table->nclauses);
 			_gt->jt = NULL;
 			wj_cd_eh_tab_g = _gt;
+			(void) WJ_NAMED (cfg, _gt, WJ_SYM_EH_TABLE, _gt);
 			{ extern gint32 mono_wasm_jit_cha_dep_ehtab; mono_atomic_inc_i32 (&mono_wasm_jit_cha_dep_ehtab); }
 		}
 		wasm_origin_push (&body, WJO_FRAME);
@@ -13777,6 +13815,9 @@ wj_ug_done:
 		if (mono_wasm_jit_sig_arg_offsets (sig, aoffs, WASM_FUNCTYPE_MAX_PARAMS) != nargs) { fail = "ethunk arg offsets"; goto done; }
 		wasm_buf_init (&ethunk);
 		wasm_buf_init_relocs (&ethunk);
+#ifdef HOST_BROWSER
+		wj_syms_attach (&ethunk, cfg);
+#endif
 		if (has_ret)
 			wasm_op_local (&ethunk, WASM_OP_LOCAL_GET, 1); /* ret_ptr (store address) */
 		for (i = 0; i < nargs; ++i) {
@@ -13975,6 +14016,9 @@ wj_ug_done:
 					wj_stored_body->sw_inl = (WjSwInl *) g_memdup (wj_sw_tab, (guint) (sizeof (WjSwInl) * (gsize) (wj_sw_n + 1)));
 					wj_stored_body->sw_ninl = wj_sw_n;
 				}
+#ifdef HOST_BROWSER
+				wj_ci_record (cfg, wj_stored_body, method_nogc);
+#endif
 			}
 		}
 		wasm_buf_free (&ethunk);

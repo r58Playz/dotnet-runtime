@@ -31,6 +31,7 @@ wasm_buf_init (WasmBuf *b)
 	b->site_inl = 0;
 	b->sites = NULL;
 	b->llog = NULL;
+	b->consts = NULL;
 	b->op_start = 0;
 	b->key_src = -1;
 	b->key_pending = -1;
@@ -93,6 +94,59 @@ wasm_buf_free (WasmBuf *b)
 	}
 	wasm_sites_free (b->sites);
 	b->sites = NULL;
+	if (b->consts) {
+		g_free (b->consts->v);
+		g_free (b->consts);
+		b->consts = NULL;
+	}
+}
+
+void
+wasm_const_name (WasmBuf *b, guint16 kind, gpointer sym, guint32 val, guint32 delta)
+{
+	WasmConsts *cs = b->consts;
+	WasmConst *c;
+	if (G_LIKELY (!cs))
+		return;
+	if (cs->nnext == G_N_ELEMENTS (cs->next)) {
+		memmove (&cs->next [0], &cs->next [1], sizeof (cs->next [0]) * (G_N_ELEMENTS (cs->next) - 1));
+		cs->nnext--;
+		cs->lost++;
+	}
+	c = &cs->next [cs->nnext++];
+	memset (c, 0, sizeof (*c));
+	c->kind = kind;
+	c->sym = sym;
+	c->val = val;
+	c->delta = delta;
+}
+
+/* An immediate was written at [off, b->len). */
+static void
+wasm_const_note (WasmBuf *b, guint32 off, guint32 val, guint8 enc)
+{
+	WasmConsts *cs = b->consts;
+	WasmConst c = { 0 };
+	int i;
+	for (i = 0; i < cs->nnext; ++i)
+		if (cs->next [i].val == val) {
+			c = cs->next [i];
+			cs->nnext--;
+			memmove (&cs->next [i], &cs->next [i + 1], sizeof (c) * (gsize) (cs->nnext - i));
+			break;
+		}
+	c.off = off;
+	c.len = (guint8) (b->len - off);
+	c.enc = enc;
+	c.val = val;
+	c.op = cs->op;
+	if (c.kind == WASM_CONST_PLAIN || (!c.kind && !cs->find (cs->ctx, &c)))
+		return;
+	if (cs->n == cs->cap) {
+		cs->cap = cs->cap ? cs->cap * 2 : 16;
+		cs->v = (WasmConst *) g_realloc (cs->v, sizeof (WasmConst) * (gsize) cs->cap);
+	}
+	cs->v [cs->n++] = c;
 }
 
 void
@@ -753,15 +807,23 @@ wasm_eh_throw_payload (WasmBuf *b, guint32 payload_local)
 void
 wasm_i32_const (WasmBuf *b, gint32 v)
 {
+	guint32 at;
 	wasm_u8 (b, WASM_OP_I32_CONST);
+	at = b->len;
 	wasm_sleb (b, v);
+	if (G_UNLIKELY (b->consts))
+		wasm_const_note (b, at, (guint32) v, WASM_CONST_I32);
 }
 
 void
 wasm_i64_const (WasmBuf *b, gint64 v)
 {
+	guint32 at;
 	wasm_u8 (b, WASM_OP_I64_CONST);
+	at = b->len;
 	wasm_sleb (b, v);
+	if (G_UNLIKELY (b->consts) && (guint64) v <= 0xffffffffu)   /* a pointer widened (the virtual cache's 8-byte compare) */
+		wasm_const_note (b, at, (guint32) v, WASM_CONST_I64);
 }
 
 void
@@ -787,7 +849,12 @@ wasm_memarg (WasmBuf *b, guint32 align_log2, guint32 offset)
 	wasm_site_key_close (b);
 	b->key_src = (op >= 0x28 && op <= 0x3e) || op == WASM_OP_ATOMIC_PREFIX ? (gint32) b->op_start : -1;
 	wasm_uleb (b, align_log2);
-	wasm_uleb (b, offset);
+	{
+		guint32 at = b->len;
+		wasm_uleb (b, offset);
+		if (G_UNLIKELY (b->consts))
+			wasm_const_note (b, at, offset, WASM_CONST_MEMARG);
+	}
 }
 
 static void

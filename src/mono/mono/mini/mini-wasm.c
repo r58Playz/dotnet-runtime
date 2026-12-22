@@ -38,6 +38,11 @@ static inline void wj_thread_state_note (void) {}
 #include "ir-emit.h"
 #include "cpu-wasm.h"
 #include "wasm-encoder.h"
+/* The line of the emitter that writes an immediate: what the code-image recorder says about one that has no name. */
+static int wj_emit_line;
+#define wasm_i32_const(b,v) (wj_emit_line = __LINE__, wasm_i32_const ((b), (v)))
+#define wasm_i64_const(b,v) (wj_emit_line = __LINE__, wasm_i64_const ((b), (v)))
+#define wasm_memarg(b,a,o) (wj_emit_line = __LINE__, wasm_memarg ((b), (a), (o)))
 #include <stdlib.h>
 int mono_wasm_jit_get_callee_fslot (MonoMethod *m); /* interp/transform.c */
 #ifdef HOST_BROWSER
@@ -1905,6 +1910,10 @@ mono_wasm_jit_auto_init (void)
 	{ const char *vc = g_getenv ("MONO_WASM_JIT_VSITE_COMPACT"); if (vc && *vc) mono_wasm_jit_vsite_compact = atoi (vc); }
 	{ const char *el = g_getenv ("MONO_WASM_JIT_AOT_DENY");
 	  if (el && *el && !mono_wasm_jit_aot_deny_n) mono_wasm_jit_aot_deny_n = wj_namelist_parse (&wj_deny_list, el); }
+#ifdef HOST_BROWSER
+	{ extern int mono_wasm_jit_code_image; const char *ci = g_getenv ("MONO_WASM_JIT_CODE_IMAGE"); if (ci && *ci) mono_wasm_jit_code_image = atoi (ci); }
+	{ extern int mono_wasm_jit_ci_early; const char *ce = g_getenv ("MONO_WASM_JIT_CODE_IMAGE_EARLY"); if (ce && *ce) mono_wasm_jit_ci_early = atoi (ce); }
+#endif
 	{ const char *nc = g_getenv ("MONO_WASM_JIT_NATIVE_CALLI"); if (nc && *nc) mono_wasm_jit_native_calli = atoi (nc) != 0; }
 	{ extern int mono_wasm_jit_stats; const char *s = g_getenv ("MONO_WASM_JIT_STATS"); mono_wasm_jit_stats = (s && *s && *s != '0') ? 1 : 0; }
 	/* MONO_WASM_JIT_VERBOSE controls the per-method emit LOG spam, DECOUPLED from stats (counting is cheap,
@@ -9219,6 +9228,7 @@ mono_arch_output_basic_block (MonoCompile *cfg, MonoBasicBlock *bb)
 #include "mini-wasm-ir.inc"
 #include "mini-wasm-batching.inc"
 #include "mini-wasm-vslow.inc"
+#include "mini-wasm-codeimage.inc"
 #include "mini-wasm-emitter.inc"
 #include "mini-wasm-lazy.inc"
 

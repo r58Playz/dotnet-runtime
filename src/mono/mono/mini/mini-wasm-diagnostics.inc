@@ -883,6 +883,7 @@ mono_wasm_jit_dump_stats (void)
 		"body behind a slot guard (MONO_WASM_JIT_IDHASH), and the guarded inlines emitted for them\n",
 		mono_wasm_jit_idhash, mono_atomic_load_i32 (&mono_wasm_jit_idhash_pred),
 		mono_atomic_load_i32 (&mono_wasm_jit_idhash_emitted)); }
+	{ extern void mono_wasm_jit_ci_dump (void); mono_wasm_jit_ci_dump (); }
 	{ extern int mono_wasm_jit_aot_deny_n;
 	  extern gint32 mono_wasm_jit_aot_denied_n;
 	  printf ("[wasm-jit aotdeny] deny=%d denied=%d -- MONO_WASM_JIT_AOT_DENY entries and the jit_call_supported answers "

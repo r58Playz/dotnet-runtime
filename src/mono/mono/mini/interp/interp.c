@@ -5818,6 +5818,34 @@ wasm_jit_maybe_compile (InterpMethod *cmethod, InterpFrame *frame, const guint16
 		if (G_UNLIKELY (mono_wasm_jit_t1_unit > 1))
 			wj_unit_observe (cmethod, frame, wj_hits);   /* MONO_WASM_JIT_T1_UNIT: warm lists and class edges */
 	}
+	{   /* MONO_WASM_JIT_CODE_IMAGE_EARLY (mini-wasm-codeimage.inc): the method's saved body, long before it would be compiled */
+		extern int mono_wasm_jit_ci_early;
+		extern int mono_wasm_jit_ci_has (MonoMethod *method);
+		int has = 0;
+		if (G_UNLIKELY (!(wj_hits & (wj_hits - 1))) && wj_hits >= mono_wasm_jit_ci_early && mono_wasm_jit_ci_early > 0 && wj_hits < mono_wasm_jit_thresh &&
+		    !cmethod->wasm_jit_ci_none) {
+			has = mono_wasm_jit_ci_has (cmethod->method);
+			if (has < 0)
+				cmethod->wasm_jit_ci_none = 1;
+		}
+		if (has > 0 && !mono_interp_jit_call_supported (cmethod->method, mono_method_signature_internal (cmethod->method))) {
+			extern __thread gboolean mono_wasm_jit_ci_only;
+			int budget = 1, r;
+			MonoLMFExt ext;
+			if (frame) {
+				frame->state.ip = ip;
+				interp_push_lmf (&ext, frame);
+			}
+			mono_wasm_jit_ci_only = TRUE;
+			r = wasm_jit_compile_root (cmethod->method, &budget);
+			mono_wasm_jit_ci_only = FALSE;
+			if (frame)
+				interp_pop_lmf (&ext);
+			if (r == WASM_JIT_COMPILE_BUSY)
+				mono_atomic_cas_i32 (&cmethod->wasm_jit_hits, wj_hits - 1, wj_hits);   /* the next call asks again */
+			return;
+		}
+	}
 	if (wj_hits == mono_wasm_jit_thresh && wj_hits > 0) {
 		int r;
 		/* Don't whole-method-JIT a method that already has AOT code. MONO_WASM_JIT_OVER_AOT gated this,
@@ -8225,6 +8253,14 @@ mono_wasm_jit_alloc_ic (int delegate_site, MonoMethod *caller, MonoMethod *base)
 	site->site_id = mono_wasm_jit_prof_site_id (site->caller_im, base,
 		delegate_site ? WJ_SITE_DELEGATE : WJ_SITE_VIRTUAL, &wj_vcall_site_count);
 	return (guint8 *) site + sizeof (WjVcallSite);
+}
+
+/* The callvirt's base method of a site's cache cell (mono_wasm_jit_alloc_ic): what another session makes the cell from. */
+MonoMethod *mono_wasm_jit_ic_base (gpointer ic);
+MonoMethod *
+mono_wasm_jit_ic_base (gpointer ic)
+{
+	return wj_vcall_site (ic)->base;
 }
 
 /* Per-call-site AOT-vcall inline cache cell (VCALL_AOT_IC): TWO atomic i64 words
@@ -14775,6 +14811,13 @@ mono_wasm_jit_osr_entry_for (gpointer im, MonoMethod *method, MonoMethodHeader *
 {
 	WjOsrEntry *e = wj_osr_entry_get ((InterpMethod *) im, method, header, il_offset);
 	return (e && e->state >= 0) ? e : NULL;
+}
+
+int mono_wasm_jit_osr_entry_il (gpointer entry);
+int
+mono_wasm_jit_osr_entry_il (gpointer entry)
+{
+	return ((WjOsrEntry *) entry)->il_offset;
 }
 
 gint32 *mono_wasm_jit_osr_budget_addr (gpointer entry);

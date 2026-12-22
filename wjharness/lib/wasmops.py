@@ -12,9 +12,11 @@
                       kind ending in `~` is a position inside an operator's immediates, 'none' before the first).
 
 Promoted 2026-12-20 from runs/2026-12-19-mem/cgcmp.py (the 14-method d8 comparison against TeaVM FULL)."""
-import capstone
-
-MD = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+try:
+    import capstone
+    MD = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+except ImportError:
+    MD = None   # only x86() needs it
 
 
 def uleb(b, i):

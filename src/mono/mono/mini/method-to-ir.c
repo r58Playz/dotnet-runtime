@@ -3124,7 +3124,7 @@ MONO_RESTORE_WARNING
 		target = mono_resolve_patch_target_ext (cfg->mem_manager, NULL, NULL, &ji, FALSE, error);
 		mono_error_assert_ok (error);
 
-		EMIT_NEW_PCONST (cfg, ins, target);
+		EMIT_NEW_PCONST (cfg, ins, WJ_NAMED (cfg, target, WJ_SYM_PATCH + (int) patch_type, data));
 	}
 	return ins;
 }
@@ -3766,7 +3766,7 @@ emit_invalid_program_with_msg (MonoCompile *cfg, char *error_msg)
 	if (cfg->compile_aot)
 		EMIT_NEW_LDSTRLITCONST (cfg, iargs [0], error_msg);
 	else
-		EMIT_NEW_PCONST (cfg, iargs [0], error_msg);
+		EMIT_NEW_PCONST (cfg, iargs [0], WJ_NAMED (cfg, error_msg, WJ_SYM_PATCH + MONO_PATCH_INFO_LDSTR_LIT, error_msg));
 	mono_emit_jit_icall (cfg, mono_throw_invalid_program, iargs);
 }
 
@@ -4590,7 +4590,7 @@ mini_emit_check_array_type (MonoCompile *cfg, MonoInst *obj, MonoClass *array_cl
 				mono_cfg_set_exception (cfg, MONO_EXCEPTION_MONO_ERROR);
 				return;
 			}
-			MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, vtable_reg, (gssize)vtable);
+			MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, vtable_reg, (gssize) WJ_NAMED (cfg, vtable, WJ_SYM_VTABLE, vtable));
 		}
 	}
 
@@ -5140,7 +5140,7 @@ emit_get_rgctx_dele_tramp_info (MonoCompile *cfg, int context_used,
 			EMIT_NEW_AOTCONST (cfg, ins, MONO_PATCH_INFO_DELEGATE_INFO, info);
 		} else {
 			MonoDelegateTrampInfo *tramp_info = mono_create_delegate_trampoline_info (klass, method, is_virtual);
-			EMIT_NEW_PCONST (cfg, ins, tramp_info);
+			EMIT_NEW_PCONST (cfg, ins, WJ_NAMED (cfg, tramp_info, WJ_SYM_PATCH + MONO_PATCH_INFO_DELEGATE_INFO, tramp_info));
 		}
 		return ins;
 	}
@@ -5579,7 +5579,7 @@ method_does_not_return (MonoMethod *method)
 static int inline_limit, llvm_jit_inline_limit, llvm_aot_inline_limit;
 static gboolean inline_limit_inited;
 
-static static gboolean mono_method_check_inlining_limit (MonoCompile *cfg, MonoMethod *method, int limit_override);
+static gboolean mono_method_check_inlining_limit (MonoCompile *cfg, MonoMethod *method, int limit_override);
 
 gboolean
 mono_method_check_inlining (MonoCompile *cfg, MonoMethod *method)
@@ -6164,6 +6164,7 @@ mono_method_check_inlining_limit (MonoCompile *cfg, MonoMethod *method, int limi
 				/* This makes so that inline cannot trigger */
 				/* .cctors: too many apps depend on them */
 				/* running with a specific order... */
+				WJ_ASSUME (cfg, WJ_ASSUME_INIT, method->klass, 0);
 				if (! vtable->initialized) {
 #ifdef HOST_BROWSER
 					/* R319: see MONO_WASM_JIT_INLINE_BFI (mini-wasm.c). Admitted WITHOUT running the cctor; a static
@@ -6181,6 +6182,7 @@ mono_method_check_inlining_limit (MonoCompile *cfg, MonoMethod *method, int limi
 			}
 		} else if (mono_class_needs_cctor_run (method->klass, NULL)) {
 			ERROR_DECL (error);
+			WJ_ASSUME (cfg, WJ_ASSUME_INIT, method->klass, 0);
 			if (!m_class_get_runtime_vtable (method->klass))
 				/* No vtable created yet */
 				WJ_T2R_WHY ("cctor: no vtable yet");
@@ -6234,11 +6236,25 @@ mono_method_check_inlining_limit (MonoCompile *cfg, MonoMethod *method, int limi
 	return TRUE;
 }
 
+/* What the case below folds, as one number: for WJ_ASSUME_FOLD. */
+gint64
+wj_ro_field_value (gconstpointer addr, int type)
+{
+	switch (type) {
+	case MONO_TYPE_BOOLEAN: case MONO_TYPE_U1: case MONO_TYPE_I1: return *(const guint8 *) addr;
+	case MONO_TYPE_CHAR: case MONO_TYPE_U2: case MONO_TYPE_I2: return *(const guint16 *) addr;
+	case MONO_TYPE_I8: case MONO_TYPE_U8: return *(const gint64 *) addr;
+	case MONO_TYPE_R4: case MONO_TYPE_R8: case MONO_TYPE_VALUETYPE: return 0;   /* not folded */
+	default: return *(const guint32 *) addr;
+	}
+}
+
 static gboolean
 mini_field_access_needs_cctor_run (MonoCompile *cfg, MonoMethod *method, MonoClass *klass, MonoVTable *vtable)
 {
 	if (!cfg->compile_aot) {
 		g_assert (vtable);
+		WJ_ASSUME (cfg, WJ_ASSUME_INIT, klass, 0);
 		if (vtable->initialized)
 			return FALSE;
 	}
@@ -6574,7 +6590,7 @@ mini_emit_array_store (MonoCompile *cfg, MonoClass *klass, MonoInst **sp, gboole
 			{
 				extern int mono_wasm_jit_stelem_obj;
 				if (mono_wasm_jit_stelem_obj) {
-					MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, aec_reg, (target_mgreg_t) (gsize) mono_defaults.object_class);
+					MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, aec_reg, (target_mgreg_t) (gsize) WJ_NAMED (cfg, mono_defaults.object_class, WJ_SYM_CLASS, mono_defaults.object_class));
 					MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_PBEQ, fast_store_bb);
 				}
 			}
@@ -8757,7 +8773,7 @@ wj_osr_emit_point (MonoCompile *cfg, MonoMethodHeader *header, MonoMethodSignatu
 		*slot_var = mono_compile_create_var (cfg, mono_get_int_type (), OP_LOCAL);
 	}
 	xb = *xfer;
-	EMIT_NEW_PCONST (cfg, addr, mono_wasm_jit_osr_budget_addr (entry));
+	EMIT_NEW_PCONST (cfg, addr, WJ_NAMED (cfg, mono_wasm_jit_osr_budget_addr (entry), WJ_SYM_OSR, entry));
 	w1 = alloc_ireg (cfg);
 	w2 = alloc_ireg (cfg);
 	MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADI4_MEMBASE, w1, addr->dreg, 0);
@@ -8766,7 +8782,7 @@ wj_osr_emit_point (MonoCompile *cfg, MonoMethodHeader *header, MonoMethodSignatu
 	MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ICOMPARE_IMM, -1, w2, 0);
 	MONO_EMIT_NEW_BRANCH_BLOCK2 (cfg, OP_IBEQ, cold, cont);
 	MONO_START_BB (cfg, cold);
-	EMIT_NEW_PCONST (cfg, eins, entry);
+	EMIT_NEW_PCONST (cfg, eins, WJ_NAMED (cfg, entry, WJ_SYM_OSR, entry));
 	slot = mono_emit_jit_icall (cfg, mono_wasm_jit_osr_prepare, &eins);
 	MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, slot->dreg, 0);
 	MONO_EMIT_NEW_BRANCH_BLOCK2 (cfg, OP_PBEQ, cont, cold2);
@@ -9379,7 +9395,7 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 			else if (cfg->compile_aot)
 				args [1] = mini_emit_runtime_constant (cfg, MONO_PATCH_INFO_GSHARED_METHOD_INFO, info);
 			else
-				EMIT_NEW_PCONST (cfg, args [1], info);
+				EMIT_NEW_PCONST (cfg, args [1], WJ_NAMED (cfg, info, WJ_SYM_PATCH + MONO_PATCH_INFO_GSHARED_METHOD_INFO, info));
 			cfg->init_method_rgctx_ins_arg = args [1];
 
 			MONO_INST_NEW (cfg, ins, OP_INIT_MRGCTX);
@@ -9406,7 +9422,7 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 			if (cfg->compile_aot)
 				args [1] = mini_emit_runtime_constant (cfg, MONO_PATCH_INFO_GSHARED_METHOD_INFO, info);
 			else
-				EMIT_NEW_PCONST (cfg, args [1], info);
+				EMIT_NEW_PCONST (cfg, args [1], WJ_NAMED (cfg, info, WJ_SYM_PATCH + MONO_PATCH_INFO_GSHARED_METHOD_INFO, info));
 			// FIXME: Eliminate the whole code not just the slowpath
 			cfg->init_method_rgctx_ins_arg = args [1];
 			cfg->init_method_rgctx_ins = mono_emit_jit_icall (cfg, mini_init_method_rgctx, args);
@@ -9953,6 +9969,7 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 		case MONO_CEE_LDC_I4_S:
 		case MONO_CEE_LDC_I4:
 			EMIT_NEW_ICONST (cfg, ins, n);
+			(void) WJ_NAMED (cfg, GINT_TO_POINTER (n), WJ_SYM_PLAIN, NULL);
 			*sp++ = ins;
 			break;
 		case MONO_CEE_LDC_I8:
@@ -9961,6 +9978,7 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 			ins->dreg = alloc_dreg (cfg, STACK_I8);
 			ins->inst_l = parameter.i64;
 			MONO_ADD_INS (cfg->cbb, ins);
+			(void) WJ_NAMED (cfg, GINT_TO_POINTER ((gint32) parameter.i64), WJ_SYM_PLAIN, NULL);
 			*sp++ = ins;
 			break;
 		case MONO_CEE_LDC_R4: {
@@ -10249,7 +10267,7 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 				 * instead based on the signature.
 				 */
 				EMIT_NEW_IMAGECONST (cfg, args [0], ((MonoDynamicMethod*)method)->assembly->image);
-				EMIT_NEW_PCONST (cfg, args [1], fsig);
+				EMIT_NEW_PCONST (cfg, args [1], WJ_NAMED (cfg, fsig, WJ_SYM_SIGNATURE, fsig));
 				args [2] = addr;
 				// FIXME tailcall?
 				addr = mono_emit_jit_icall (cfg, mono_get_native_calli_wrapper, args);
@@ -11109,13 +11127,13 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_IBLT_UN, _wbb); \
 						MONO_EMIT_NEW_LOAD_MEMBASE (cfg, _vs, _vk, GINTPTR_TO_TMREG (m_class_offsetof_supertypes ())); \
 						MONO_EMIT_NEW_LOAD_MEMBASE (cfg, _ve, _vs, (m_class_get_idepth (_vkc) - 1) * TARGET_SIZEOF_VOID_P); \
-						MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, _ve, (gssize) _vkc); \
+						MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, _ve, (gssize) WJ_NAMED (cfg, _vkc, WJ_SYM_CLASS, _vkc)); \
 						MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_PBNE_UN, _wbb); \
 						if (with_slot) { \
 							int _vmv = alloc_preg (cfg), _vm = alloc_preg (cfg); \
 							MONO_EMIT_NEW_LOAD_MEMBASE (cfg, _vmv, _vk, mono_wasm_jit_class_vtable_off ()); \
 							MONO_EMIT_NEW_LOAD_MEMBASE (cfg, _vm, _vmv, gi_st_slot * TARGET_SIZEOF_VOID_P); \
-							MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, _vm, (gssize) gi_target); \
+							MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, _vm, (gssize) WJ_NAMED (cfg, gi_target, WJ_SYM_METHOD, gi_target)); \
 							MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_PBNE_UN, _wbb); \
 						} \
 						MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_BR, _okbb); \
@@ -11165,7 +11183,7 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 							MonoBasicBlock *gi_cont;
 							NEW_BBLOCK (cfg, gi_cha_miss);
 							NEW_BBLOCK (cfg, gi_cont);
-							MONO_EMIT_NEW_PCONST (cfg, gi_areg, gi_cha);
+							MONO_EMIT_NEW_PCONST (cfg, gi_areg, WJ_NAMED (cfg, gi_cha, WJ_SYM_CHA, gi_target));
 							MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADI4_MEMBASE, gi_wreg, gi_areg, 0);
 							if (G_UNLIKELY (mono_wasm_jit_cha_census))
 								cfg->wasm_cha_guards = g_slist_prepend_mempool (cfg->mempool, cfg->wasm_cha_guards, cfg->cbb->last_ins);
@@ -11188,7 +11206,8 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						 * activation deopts and G is code only (6, 7: there is no G) */
 						gboolean gi_never = G_UNLIKELY (mono_wasm_jit_cha_deopt >= 4) && mono_wasm_jit_cha_trust == 0 && gi_cm_bb &&
 							!cfg->header->num_clauses;
-						MONO_EMIT_NEW_PCONST (cfg, gi_areg, (gi_trap || gi_never) ? (gpointer) &mono_wasm_jit_cha_never_word : (gpointer) gi_cha);
+						MONO_EMIT_NEW_PCONST (cfg, gi_areg, (gi_trap || gi_never) ? (gpointer) &mono_wasm_jit_cha_never_word : WJ_NAMED (cfg, gi_cha, WJ_SYM_CHA, gi_target));
+						WJ_ASSUME (cfg, WJ_ASSUME_CHA, gi_target, (gint64) (gsize) gi_cha);
 						MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADI4_MEMBASE, gi_wreg, gi_areg, 0);
 						MonoInst *gi_wload = cfg->cbb->last_ins;   /* the word load (CHA_DEOPT's positive control) */
 						if (G_UNLIKELY (mono_wasm_jit_cha_trust == 4))
@@ -11249,7 +11268,7 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 									NEW_BBLOCK (cfg, gi_cm_ret);
 									gi_cm_ret->wasm_cold = 1;
 								}
-								MONO_EMIT_NEW_PCONST (cfg, cm_oa, gi_cm_own);
+								MONO_EMIT_NEW_PCONST (cfg, cm_oa, WJ_NAMED (cfg, gi_cm_own, WJ_SYM_CHA_OWN, gi_target));
 								MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADI4_MEMBASE, cm_ow, cm_oa, 0);
 								MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ICOMPARE_IMM, -1, cm_ow, 0);
 								MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_IBEQ, gi_cm_ret ? gi_cm_ret : gi_cm_hot);
@@ -11274,7 +11293,7 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 								MONO_EMIT_NEW_LOAD_MEMBASE (cfg, cm_mv, cm_k, mono_wasm_jit_class_vtable_off ());
 							  } }
 							MONO_EMIT_NEW_LOAD_MEMBASE (cfg, cm_m, cm_mv, gi_cm_slot * TARGET_SIZEOF_VOID_P);
-							MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, cm_m, (gssize) gi_target);
+							MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, cm_m, (gssize) WJ_NAMED (cfg, gi_target, WJ_SYM_METHOD, gi_target));
 							MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_PBNE_UN, gi_fallback_bb);
 							if (G_UNLIKELY (mono_wasm_jit_stats)) {   /* a receiver the slot check sent to the body */
 								extern gint32 mono_wasm_jit_cha_rescued;
@@ -11320,7 +11339,7 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 						int gi_kreg = alloc_preg (cfg), gi_mvreg = alloc_preg (cfg), gi_mreg = alloc_preg (cfg);
 						NEW_BBLOCK (cfg, gi_hot_bb);
 						if (gi_vt) {   /* R329: a static prediction has no receiver vtable to try first */
-							MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, gi_vtreg, (gssize) gi_vt);
+							MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, gi_vtreg, (gssize) WJ_NAMED (cfg, gi_vt, WJ_SYM_VTABLE, gi_vt));
 							MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_PBEQ, gi_hot_bb);
 						}
 						{ int moff = 0;
@@ -11336,14 +11355,14 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 							MONO_EMIT_NEW_LOAD_MEMBASE (cfg, gi_mvreg, gi_kreg, mono_wasm_jit_class_vtable_off ());
 						  } }
 						MONO_EMIT_NEW_LOAD_MEMBASE (cfg, gi_mreg, gi_mvreg, gi_mid_slot * TARGET_SIZEOF_VOID_P);
-						MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, gi_mreg, (gssize) gi_target);
+						MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, gi_mreg, (gssize) WJ_NAMED (cfg, gi_target, WJ_SYM_METHOD, gi_target));
 						MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_PBNE_UN, gi_fallback_bb);
 						if ((gi_recv || gi_widened) && (mono_wasm_jit_recv_class & 8))
 							WJ_RECV_VERIFY (FALSE);   /* the slot guard passed; the profiled vtable's own path skips this */
 						MONO_START_BB (cfg, gi_hot_bb);
 						wj_gi_count (WJC_MID_GI);
 					} else {
-						MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, gi_vtreg, (gssize) gi_vt);
+						MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, gi_vtreg, (gssize) WJ_NAMED (cfg, gi_vt, WJ_SYM_VTABLE, gi_vt));
 						MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_PBNE_UN, gi_fallback_bb);
 					}
 
@@ -11463,7 +11482,7 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 								int gi2_costs;
 								NEW_BBLOCK (cfg, gi2_fallback_bb);
 								NEW_BBLOCK (cfg, gi2_hot_bb);
-								MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, gi_vtreg, (gssize) gi2_vt);
+								MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, gi_vtreg, (gssize) WJ_NAMED (cfg, gi2_vt, WJ_SYM_VTABLE, gi2_vt));
 								if (gi_mid_slot >= 0) {
 									extern int mono_wasm_jit_class_vtable_off (void);
 									int k2 = alloc_preg (cfg), mv2 = alloc_preg (cfg), m2 = alloc_preg (cfg);
@@ -11481,7 +11500,7 @@ mono_method_to_ir (MonoCompile *cfg, MonoMethod *method, MonoBasicBlock *start_b
 										MONO_EMIT_NEW_LOAD_MEMBASE (cfg, mv2, k2, mono_wasm_jit_class_vtable_off ());
 									  } }
 									MONO_EMIT_NEW_LOAD_MEMBASE (cfg, m2, mv2, gi_mid_slot * TARGET_SIZEOF_VOID_P);
-									MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, m2, (gssize) gi2_target);
+									MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, m2, (gssize) WJ_NAMED (cfg, gi2_target, WJ_SYM_METHOD, gi2_target));
 								}
 								MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_PBNE_UN, gi2_fallback_bb);
 								MONO_START_BB (cfg, gi2_hot_bb);
@@ -12835,7 +12854,7 @@ calli_end:
 		}
 		case MONO_CEE_LDSTR:
 			if (method->wrapper_type == MONO_WRAPPER_DYNAMIC_METHOD) {
-				EMIT_NEW_PCONST (cfg, ins, mono_method_get_wrapper_data (method, n));
+				EMIT_NEW_PCONST (cfg, ins, WJ_NAMED (cfg, mono_method_get_wrapper_data (method, n), WJ_SYM_WRAPPER, method));
 				ins->type = STACK_OBJ;
 #ifdef HOST_BROWSER
 				/* wasm JIT: the same GC literal-table capture as the ordinary ldstr site below -- the wrapper-data
@@ -12855,7 +12874,7 @@ calli_end:
 				if (cfg->compile_aot)
 					EMIT_NEW_LDSTRLITCONST (cfg, iargs [0], str);
 				else
-					EMIT_NEW_PCONST (cfg, iargs [0], str);
+					EMIT_NEW_PCONST (cfg, iargs [0], WJ_NAMED (cfg, str, WJ_SYM_PATCH + MONO_PATCH_INFO_LDSTR_LIT, str));
 				*sp = mono_emit_jit_icall (cfg, mono_string_new_wrapper_internal, iargs);
 			} else {
 				{
@@ -13003,6 +13022,7 @@ calli_end:
 				sp -= n;
 
 				EMIT_NEW_ICONST (cfg, ex_iargs [0], m_class_get_type_token (cmethod->klass));
+				(void) WJ_NAMED (cfg, GUINT_TO_POINTER (m_class_get_type_token (cmethod->klass)), WJ_SYM_PLAIN, NULL);
 				switch (n) {
 				case 0:
 					*sp ++ = mono_emit_jit_icall (cfg, mono_create_corlib_exception_0, ex_iargs);
@@ -14106,6 +14126,7 @@ calli_end:
 							/* .cctors: too many apps depend on them */
 							/* running with a specific order... */
 							g_assert (vtable);
+							WJ_ASSUME (cfg, WJ_ASSUME_INIT, vtable->klass, 0);
 							if (!vtable->initialized && m_class_has_cctor (vtable->klass))
 								INLINE_FAILURE ("class init");
 							if (!mono_runtime_class_init_full (vtable, cfg->error)) {
@@ -14120,11 +14141,12 @@ calli_end:
 						g_assert (vtable);
 						addr = mono_static_field_get_addr (vtable, field);
 						g_assert (addr);
-						EMIT_NEW_PCONST (cfg, ins, addr);
+						EMIT_NEW_PCONST (cfg, ins, WJ_NAMED (cfg, addr, WJ_SYM_SFLDA, field));
 					}
 				} else {
 					MonoInst *iargs [1];
 					EMIT_NEW_ICONST (cfg, iargs [0], GPOINTER_TO_UINT (addr));
+					WJ_NAME_INS (cfg, iargs [0], GPOINTER_TO_UINT (addr), WJ_SYM_SPECIAL_STATIC, field);
 					ins = mono_emit_jit_icall (cfg, mono_get_special_static_data, iargs);
 				}
 			}
@@ -14178,6 +14200,9 @@ calli_end:
 
 					/* printf ("RO-FIELD %s.%s:%s\n", klass->name_space, klass->name, mono_field_get_name (field));*/
 					is_const = TRUE;
+					WJ_ASSUME (cfg, WJ_ASSUME_INIT, klass, 0);
+					if (ro_type >= MONO_TYPE_BOOLEAN && ro_type <= MONO_TYPE_U8)
+						(void) WJ_NAMED (cfg, GINT_TO_POINTER ((gint32) wj_ro_field_value (addr, ro_type)), WJ_SYM_PLAIN, NULL);
 					switch (ro_type) {
 					case MONO_TYPE_BOOLEAN:
 					case MONO_TYPE_U1:
@@ -14210,7 +14235,7 @@ calli_end:
 					case MONO_TYPE_U:
 					case MONO_TYPE_PTR:
 					case MONO_TYPE_FNPTR:
-						EMIT_NEW_PCONST (cfg, *sp, *((gpointer *)addr));
+						EMIT_NEW_PCONST (cfg, *sp, WJ_NAMED (cfg, *((gpointer *)addr), WJ_SYM_PTR, field));
 						mini_type_to_eval_stack_type ((cfg), field->type, *sp);
 						sp++;
 						break;
@@ -14239,6 +14264,8 @@ calli_end:
 						is_const = FALSE;
 						break;
 					}
+					if (is_const)
+						WJ_ASSUME (cfg, WJ_ASSUME_FOLD, field, wj_ro_field_value (addr, ro_type));
 				}
 
 				if (!is_const) {
@@ -14426,7 +14453,7 @@ field_access_end:
 				if (cfg->compile_aot) {
 					EMIT_NEW_AOTCONST_TOKEN (cfg, iargs [1], MONO_PATCH_INFO_RVA, m_class_get_image (method->klass), field_token, STACK_PTR, NULL);
 				} else {
-					EMIT_NEW_PCONST (cfg, iargs [1], (char*)data_ptr);
+					EMIT_NEW_PCONST (cfg, iargs [1], WJ_NAMED (cfg, data_ptr, WJ_SYM_RVA, data_ptr));
 				}
 				EMIT_NEW_ICONST (cfg, iargs [2], data_size);
 				mono_emit_method_call (cfg, memcpy_method, iargs, NULL);
@@ -14780,7 +14807,7 @@ field_access_end:
 					} else if (cfg->compile_aot) {
 						EMIT_NEW_LDTOKENCONST (cfg, ins, image, n, generic_context);
 					} else {
-						EMIT_NEW_PCONST (cfg, ins, handle);
+						EMIT_NEW_PCONST (cfg, ins, WJ_NAMED (cfg, handle, WJ_SYM_HANDLE, handle));
 					}
 
 					EMIT_NEW_TEMPLOADA (cfg, addr, vtvar->inst_c0);
@@ -15058,7 +15085,7 @@ mono_ldptr:
 
 			g_assert (method->wrapper_type != MONO_WRAPPER_NONE);
 			ptr = mono_method_get_wrapper_data (method, token);
-			EMIT_NEW_PCONST (cfg, ins, ptr);
+			EMIT_NEW_PCONST (cfg, ins, WJ_NAMED (cfg, ptr, WJ_SYM_PTR, ptr));
 			*sp++ = ins;
 			inline_costs += CALL_COST * MIN(10, num_calls++);
 			/* Can't embed random pointers into AOT code */
@@ -15217,7 +15244,7 @@ mono_ldptr:
 				EMIT_NEW_AOTCONST (cfg, ins, MONO_PATCH_INFO_METHOD_PINVOKE_ADDR_CACHE, pinvoke_method);
 			} else {
 				gpointer addr = mono_mem_manager_alloc0 (cfg->mem_manager, sizeof (gpointer));
-				EMIT_NEW_PCONST (cfg, ins, addr);
+				EMIT_NEW_PCONST (cfg, ins, WJ_NAMED (cfg, addr, WJ_SYM_PATCH + MONO_PATCH_INFO_METHOD_PINVOKE_ADDR_CACHE, pinvoke_method));
 			}
 			*sp++ = ins;
 			break;
@@ -15447,7 +15474,7 @@ mono_ldptr:
 		case MONO_CEE_MONO_LDDOMAIN: {
 			MonoDomain *domain = mono_get_root_domain ();
 			g_assert (method->wrapper_type != MONO_WRAPPER_NONE);
-			EMIT_NEW_PCONST (cfg, ins, cfg->compile_aot ? NULL : domain);
+			EMIT_NEW_PCONST (cfg, ins, cfg->compile_aot ? NULL : WJ_NAMED (cfg, domain, WJ_SYM_PTR, domain));
 			*sp++ = ins;
 			break;
 		}

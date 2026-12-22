@@ -1682,6 +1682,18 @@ mono_jiterp_get_table_capacity (int type)
 	return table->last_index - table->first_index + 1;
 }
 
+/* The function table's first entry that is handed out at run time: those before it are the main module's own functions. */
+int mono_wasm_jit_first_table_slot (void);
+int
+mono_wasm_jit_first_table_slot (void)
+{
+	int k, v = 0;
+	for (k = 0; k <= JITERPRETER_TABLE_LAST; ++k)
+		if (tables [k].first_index > 0 && (!v || tables [k].first_index < v))
+			v = tables [k].first_index;
+	return v;
+}
+
 EMSCRIPTEN_KEEPALIVE int
 mono_jiterp_allocate_table_entry (int type) {
 	g_assert ((type >= 0) && (type <= JITERPRETER_TABLE_LAST));

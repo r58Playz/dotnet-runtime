@@ -962,13 +962,34 @@ wj_sw_inl_freeze (MonoCompile *cfg, WjSwRange **out_ranges, int *out_n)
 	return t;
 }
 
+/* Base64 of DATA into OUT (4 bytes for every 3, rounded up, and a terminator); returns its length. */
+static guint32
+wj_base64 (char *out, const guint8 *data, guint32 n)
+{
+	static const char tab [] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	guint32 i, o = 0;
+	for (i = 0; i + 2 < n; i += 3) {
+		guint32 v = (data [i] << 16) | (data [i + 1] << 8) | data [i + 2];
+		out [o++] = tab [(v >> 18) & 63]; out [o++] = tab [(v >> 12) & 63];
+		out [o++] = tab [(v >> 6) & 63];  out [o++] = tab [v & 63];
+	}
+	if (i < n) {
+		guint32 v = data [i] << 16;
+		if (i + 1 < n) v |= data [i + 1] << 8;
+		out [o++] = tab [(v >> 18) & 63]; out [o++] = tab [(v >> 12) & 63];
+		out [o++] = (i + 1 < n) ? tab [(v >> 6) & 63] : '=';
+		out [o++] = '=';
+	}
+	out [o] = 0;
+	return o;
+}
+
 /* MONO_WASM_JIT_CAPTURE: print one emitted module, base64, in self-describing lines (threads interleave):
  *   WASM_JIT_CAPTURE_BEGIN <id> <kind> <len> <name>   then   WASM_JIT_CAPTURE <id> <seq> <b64>   then   ..._END <id>
  * so the ledger can recompile exactly the bytes this run executed. Tab-separated; the name is last (it has spaces). */
 void
 mono_wasm_jit_capture_module (const char *kind, const char *name, const guint8 *data, guint32 len)
 {
-	static const char tab [] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 	static gint32 next_id;
 	enum { CHUNK = 49152 };   /* input bytes per line -> 64 KiB of base64 */
 	char *line = (char *) g_malloc (CHUNK / 3 * 4 + 8);
@@ -976,20 +997,7 @@ mono_wasm_jit_capture_module (const char *kind, const char *name, const guint8 *
 	guint32 off, seq = 0;
 	printf ("WASM_JIT_CAPTURE_BEGIN\t%d\t%s\t%u\t%s\n", id, kind, len, name ? name : "?");
 	for (off = 0; off < len; off += CHUNK, ++seq) {
-		guint32 n = MIN ((guint32) CHUNK, len - off), i, o = 0;
-		for (i = 0; i + 2 < n; i += 3) {
-			guint32 v = (data [off + i] << 16) | (data [off + i + 1] << 8) | data [off + i + 2];
-			line [o++] = tab [(v >> 18) & 63]; line [o++] = tab [(v >> 12) & 63];
-			line [o++] = tab [(v >> 6) & 63];  line [o++] = tab [v & 63];
-		}
-		if (i < n) {
-			guint32 v = data [off + i] << 16;
-			if (i + 1 < n) v |= data [off + i + 1] << 8;
-			line [o++] = tab [(v >> 18) & 63]; line [o++] = tab [(v >> 12) & 63];
-			line [o++] = (i + 1 < n) ? tab [(v >> 6) & 63] : '=';
-			line [o++] = '=';
-		}
-		line [o] = 0;
+		wj_base64 (line, data + off, MIN ((guint32) CHUNK, len - off));
 		printf ("WASM_JIT_CAPTURE\t%d\t%u\t%s\n", id, seq, line);
 	}
 	printf ("WASM_JIT_CAPTURE_END\t%d\n", id);
@@ -3378,6 +3386,7 @@ wj_s2_count_ins (WasmBuf *b, MonoCompile *cfg, MonoInst *ins)
 	r = wj_s2_get (cfg->method, code, il);
 	if (!r)
 		return;
+	(void) WJ_NAMED (cfg, &r->count, WJ_SYM_S2_COUNT, r);
 	addr = (guint32) (gsize) &r->count;
 	wasm_i32_const (b, 0);
 	wasm_i32_const (b, 0);
@@ -3402,6 +3411,7 @@ wj_s2_bb_flag (WasmBuf *b, MonoCompile *cfg, MonoBasicBlock *bb)
 	guint32 addr;
 	if (!wj_s2_site_of (cfg, bb->cil_code, &code, &il) || !(r = wj_s2_get (NULL, code, il | WJ_S2_BB)))
 		return;
+	(void) WJ_NAMED (cfg, &r->count, WJ_SYM_S2_COUNT, r);
 	addr = (guint32) (gsize) &r->count;
 	wasm_i32_const (b, 0);
 	wasm_op (b, WASM_OP_I32_LOAD); wasm_memarg (b, 2, addr);
@@ -3456,7 +3466,7 @@ wj_s2_entry_word (MonoCompile *cfg)
 	r = wj_s2_get (cfg->method, cfg->header->code, -1);
 	if (r)
 		wj_count (WJC_S2_ENTRIES);
-	return r ? &r->count : NULL;
+	return r ? (gint32 *) WJ_NAMED (cfg, &r->count, WJ_SYM_S2_COUNT, r) : NULL;
 }
 
 void mono_wasm_jit_s2_note_body (MonoCompile *cfg);
@@ -3655,7 +3665,7 @@ mono_wasm_jit_s2_gi_hot_word (MonoCompile *cfg)
 	r = wj_s2_get (cfg->method, cfg->cil_start, (gint32) (cfg->ip - (const guint8 *) cfg->cil_start) | WJ_S2_GI_HOT);
 	if (r)
 		wj_count (WJC_S2_GI_HOT_SITES);
-	return r ? &r->count : NULL;
+	return r ? (gint32 *) WJ_NAMED (cfg, &r->count, WJ_SYM_S2_COUNT, r) : NULL;
 }
 
 /* The count of a GI site's executions under one root: fallback record + hot-arm record; -1 if neither exists. */
@@ -4607,7 +4617,10 @@ wj_ins_is_effective_gcpoint (MonoCompile *cfg, MonoInst *ins)
 		return FALSE;
 	if (G_UNLIKELY (mono_wasm_jit_cha_fb_nogc) && MONO_IS_CALL (ins) && ((MonoCallInst *) ins)->wasm_cha_fb_call)
 		return FALSE;   /* MONO_WASM_JIT_CHA_FB_NOGC: AN INSTRUMENT (mini-wasm.c) */
-	return !wj_fslot_is_nogc (wj_direct_admitted_fslot (cfg, ins));
+	if (!wj_fslot_is_nogc (wj_direct_admitted_fslot (cfg, ins)))
+		return TRUE;
+	WJ_ASSUME (cfg, WJ_ASSUME_NOGC, ((MonoCallInst *) ins)->method, 0);
+	return FALSE;
 }
 
 /* The same classification as seen by the consumers that PUBLISH a no-collection claim outside this

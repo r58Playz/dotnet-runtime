@@ -145,10 +145,10 @@ wj_emit_display_compare (MonoCompile *cfg, int vtable_reg, MonoClass *klass)
 		MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ICOMPARE_IMM, -1, idep, d);
 		MONO_EMIT_NEW_UNALU (cfg, OP_ICLT_UN, lt, -1);
 		MONO_EMIT_NEW_BIALU_IMM (cfg, OP_IXOR_IMM, deep, lt, 1);
-		MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ICOMPARE_IMM, -1, sty, (gsize) klass);
+		MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ICOMPARE_IMM, -1, sty, (gsize) WJ_NAMED (cfg, klass, WJ_SYM_CLASS, klass));
 		MONO_EMIT_NEW_UNALU (cfg, OP_ICEQ, same, -1);
 		MONO_EMIT_NEW_BIALU (cfg, OP_IAND, old_ok, deep, same);
-		MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ICOMPARE_IMM, -1, disp, (gsize) klass);
+		MONO_EMIT_NEW_BIALU_IMM (cfg, OP_ICOMPARE_IMM, -1, disp, (gsize) WJ_NAMED (cfg, klass, WJ_SYM_CLASS, klass));
 		MONO_EMIT_NEW_UNALU (cfg, OP_ICEQ, dok, -1);
 		MONO_EMIT_NEW_BIALU (cfg, OP_IXOR, bad, old_ok, dok);
 		MONO_EMIT_NEW_PCONST (cfg, a, (gpointer) &mono_wasm_jit_classrec_bad);
@@ -156,7 +156,7 @@ wj_emit_display_compare (MonoCompile *cfg, int vtable_reg, MonoClass *klass)
 		MONO_EMIT_NEW_BIALU (cfg, OP_IADD, v, v, bad);
 		MONO_EMIT_NEW_STORE_MEMBASE (cfg, OP_STOREI4_MEMBASE_REG, a, 0, v);
 	}
-	MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, disp, (gsize) klass);
+	MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, disp, (gsize) WJ_NAMED (cfg, klass, WJ_SYM_CLASS, klass));
 	mono_wasm_jit_counters [WJC_CLASSREC_DISPLAY_SITES]++;
 }
 
@@ -254,7 +254,7 @@ mini_emit_isninst_cast_inst (MonoCompile *cfg, int klass_reg, MonoClass *klass, 
 		MONO_EMIT_NEW_CLASSCONST (cfg, const_reg, klass);
 		MONO_EMIT_NEW_BIALU (cfg, OP_COMPARE, -1, stype, const_reg);
 	} else {
-		MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, stype, (gsize)klass);
+		MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, stype, (gsize) WJ_NAMED (cfg, klass, WJ_SYM_CLASS, klass));
 	}
 	MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_PBEQ, true_target);
 }
@@ -296,7 +296,9 @@ mini_emit_interface_bitmap_check (MonoCompile *cfg, int intf_bit_reg, int base_r
 			MONO_EMIT_NEW_BIALU (cfg, OP_IAND, intf_bit_reg, ibitmap_byte_reg, iid_bit_reg);
 		} else {
 			MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADI1_MEMBASE, ibitmap_byte_reg, ibitmap_reg, m_class_get_interface_id (klass) >> 3);
+			WJ_NAME_INS (cfg, cfg->cbb->last_ins, m_class_get_interface_id (klass) >> 3, WJ_SYM_IID_BYTE, klass);
 			MONO_EMIT_NEW_BIALU_IMM (cfg, OP_AND_IMM, intf_bit_reg, ibitmap_byte_reg, ((target_mgreg_t)1) << (m_class_get_interface_id (klass) & 7));
+			WJ_NAME_INS (cfg, cfg->cbb->last_ins, 1u << (m_class_get_interface_id (klass) & 7), WJ_SYM_IID_BIT, klass);
 	    }
 	}
 }
@@ -334,8 +336,10 @@ mini_emit_max_iid_check (MonoCompile *cfg, int max_iid_reg, MonoClass *klass,
 		MONO_EMIT_NEW_AOTCONST (cfg, iid_reg, klass, MONO_PATCH_INFO_IID);
 		MONO_EMIT_NEW_BIALU (cfg, OP_COMPARE, -1, max_iid_reg, iid_reg);
 	}
-	else
+	else {
 		MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, max_iid_reg, m_class_get_interface_id (klass));
+		WJ_NAME_INS (cfg, cfg->cbb->last_ins, m_class_get_interface_id (klass), WJ_SYM_IID, klass);
+	}
 	if (false_target)
 		MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_PBLT_UN, false_target);
 	else
@@ -372,7 +376,7 @@ mini_emit_class_check_branch (MonoCompile *cfg, int klass_reg, MonoClass *klass,
 		MONO_EMIT_NEW_CLASSCONST (cfg, const_reg, klass);
 		MONO_EMIT_NEW_BIALU (cfg, OP_COMPARE, -1, klass_reg, const_reg);
 	} else {
-		MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, klass_reg, (gsize)klass);
+		MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, klass_reg, (gsize) WJ_NAMED (cfg, klass, WJ_SYM_CLASS, klass));
 	}
 	MONO_EMIT_NEW_BRANCH_BLOCK (cfg, branch_op, target);
 }
@@ -581,10 +585,10 @@ handle_castclass (MonoCompile *cfg, MonoClass *klass, MonoInst *src, int context
 				EMIT_NEW_AOTCONST (cfg, vtable_ins, MONO_PATCH_INFO_VTABLE, klass);
 				MONO_EMIT_NEW_BIALU (cfg, OP_COMPARE, -1, vtable_reg, vtable_ins->dreg);
 			} else if (svt) {
-				MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, vtable_reg, (gsize) svt);   /* B2 bit 2 */
+				MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, vtable_reg, (gsize) WJ_NAMED (cfg, svt, WJ_SYM_VTABLE, svt));   /* B2 bit 2 */
 			} else {
 				MONO_EMIT_NEW_LOAD_MEMBASE (cfg, klass_reg, vtable_reg, MONO_STRUCT_OFFSET (MonoVTable, klass));
-				MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, klass_reg, (gsize)klass);
+				MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, klass_reg, (gsize) WJ_NAMED (cfg, klass, WJ_SYM_CLASS, klass));
 			}
 			MONO_EMIT_NEW_COND_EXC (cfg, NE_UN, "InvalidCastException");
 		}
@@ -598,7 +602,7 @@ handle_castclass (MonoCompile *cfg, MonoClass *klass, MonoInst *src, int context
 #ifdef HOST_BROWSER
 			MonoVTable *avt = (cfg->compile_aot || klass_inst) ? NULL : wj_array_exact_vtable (cfg, klass);
 			if (avt) {   /* B2 bit 4: the exact vector type passes on one compare */
-				MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, vtable_reg, (gsize) avt);
+				MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, vtable_reg, (gsize) WJ_NAMED (cfg, avt, WJ_SYM_VTABLE, avt));
 				MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_PBEQ, is_null_bb);
 			}
 #endif
@@ -768,10 +772,10 @@ handle_isinst (MonoCompile *cfg, MonoClass *klass, MonoInst *src, int context_us
 				EMIT_NEW_AOTCONST (cfg, vtable_ins, MONO_PATCH_INFO_VTABLE, klass);
 				MONO_EMIT_NEW_BIALU (cfg, OP_COMPARE, -1, vtable_reg, vtable_ins->dreg);
 			} else if (svt) {
-				MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, vtable_reg, (gsize) svt);   /* B2 bit 2 */
+				MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, vtable_reg, (gsize) WJ_NAMED (cfg, svt, WJ_SYM_VTABLE, svt));   /* B2 bit 2 */
 			} else {
 				MONO_EMIT_NEW_LOAD_MEMBASE (cfg, klass_reg, vtable_reg, MONO_STRUCT_OFFSET (MonoVTable, klass));
-				MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, klass_reg, (gsize)klass);
+				MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, klass_reg, (gsize) WJ_NAMED (cfg, klass, WJ_SYM_CLASS, klass));
 			}
 			MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_PBNE_UN, false_bb);
 			MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_BR, is_null_bb);

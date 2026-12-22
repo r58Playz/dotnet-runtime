@@ -187,6 +187,7 @@ struct InterpMethod {
 	guint8 wasm_jit_osr_wait; // runtime wasm JIT (MONO_WASM_JIT_OSR & 1): 0 = no OSR answer yet, 1 = "not now" (the interpreter's own tier-up waits, up to MONO_WASM_JIT_OSR_HOLD), 2 = no transfer to wait for
 	guint8 wasm_jit_osr_tick; // ... patchpoints held since the last retry; the entry is asked again each time it wraps (every 256th)
 	guint8 wasm_jit_entry_fast_ok; // runtime wasm JIT (MONO_WASM_JIT_AOT_ENTRY): this method has been admitted at least once, so later entries may try the fast path that skips the InterpFrame/LMF/maybe_compile/admit scaffolding. The fast path still verifies per-thread admission of the descriptor's current generation because automatic rebatching reuses its e/f slots.
+	guint8 wasm_jit_ci_none; // runtime wasm JIT (MONO_WASM_JIT_CODE_IMAGE_EARLY): the file of saved bodies has none for this method that will be used
 	const char *wasm_jit_fail; // runtime wasm JIT: the emitter's exact fail string (static literal) behind wasm_jit_bail, for the weighted vperm top-N dump (names the specific gate, e.g. "ldaddr of vtype with refs" vs just "ldaddr")
 	gint32 wasm_jit_invoke_in; // runtime wasm JIT diag (Part 3c): times entered interp->JIT (this method was the JITted callee at a MINT_CALL/CALLVIRT). stats only
 	/* R208's per-method IC-MISS count lived here (wasm_jit_ic_misses): the re-emission trigger that

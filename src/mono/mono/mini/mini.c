@@ -3550,6 +3550,7 @@ mini_method_compile (MonoMethod *method, guint32 opts, JitFlags flags, int parts
 			cfg->compile_wasm = TRUE;
 #ifdef HOST_BROWSER   /* type-checking.c defines it for the browser only; this file also links into mono-aot-cross */
 			{ extern void mono_wasm_jit_cast_elim_begin (MonoCompile *cfg); mono_wasm_jit_cast_elim_begin (cfg); }
+			mono_wasm_jit_syms_begin (cfg);
 #endif
 			/* Forced (auto-JIT / virtual-miss) vs name-targeted bring-up: the in-emitter raw-indirect bail
 			 * (mini-wasm.c) only fires on the forced path. Per-compile, so a nested compile starts clean. */
@@ -4672,6 +4673,24 @@ mono_wasm_force_compile (MonoMethod *method, MonoWasmJitResult *out)
 		}
 	}
 	reent = TRUE;
+#ifdef HOST_BROWSER
+	{   /* MONO_WASM_JIT_CODE_IMAGE_FILE: a saved body in place of this compile (mini-wasm-codeimage.inc) */
+		extern gboolean mono_wasm_jit_ci_bind (MonoMethod *method, MonoWasmJitResult *out, gboolean only);
+		extern __thread gboolean mono_wasm_jit_ci_only;
+		gboolean only = mono_wasm_jit_ci_only;
+		mono_wasm_jit_ci_only = FALSE;   /* this compile's: what it drains or brings along is not */
+		if (out && mono_wasm_jit_ci_bind (method, out, only)) {
+			reent = FALSE;
+			return;
+		}
+		if (only) {   /* not hot enough to compile */
+			if (out)
+				out->retriable = TRUE;
+			reent = FALSE;
+			return;
+		}
+	}
+#endif
 	{
 		extern int mono_wasm_jit_trace_compile;
 		/* R376: names the method a compile is working on BEFORE it runs, so a compile that never returns (W0's

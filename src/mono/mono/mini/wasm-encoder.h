@@ -287,6 +287,9 @@ typedef struct {
 	gint32 key_pending;
 	/* Local-op log (WasmLocalLog), or NULL. Changes no bytes. */
 	struct _WasmLocalLog *llog;
+	/* The immediates that differ from one session to the next (WasmConsts), or NULL when no code image is being recorded.
+	 * They are written in place like any other: the log says where, so a saved copy can leave them out. */
+	struct _WasmConsts *consts;
 	/* MONO_WASM_JIT_SP_ARG mode 2 (wj_emit_sp_sync): `ctl_depth` is the block nesting wasm_op has written, and
 	 * `sp_synced` is 1 + the nesting at which this buffer last wrote s.p, while that write still dominates what is
 	 * appended (0: none). An `end` or `else` of a block that was open at the write clears it. */
@@ -452,6 +455,37 @@ typedef struct {
 	guint32  site_rec;     /* MONO_WASM_JIT_SITE_COUNT: linear-memory address of the call site's form counters
 	                        * (gint32 [2 * WASM_SF_N]: every thread, then the selected thread); 0 = not counted */
 } WasmReloc;
+
+enum { WASM_CONST_PLAIN = 1 };   /* WasmConst.kind of a number of the program that happens to look like an address (WJ_SYM_PLAIN) */
+enum { WASM_CONST_I32 /* SLEB */, WASM_CONST_I64 /* SLEB of the zero-extended value */, WASM_CONST_MEMARG /* ULEB */ };
+
+/* A run-specific immediate: an address, or a number the runtime hands out (an f-slot, an interface id). */
+typedef struct {
+	guint32  off;          /* the LEB's place in the buffer, and its length: the bytes a saved copy leaves out */
+	guint8   len;
+	guint8   enc;          /* WASM_CONST_* */
+	guint16  kind;         /* what `sym` is, by the recorder's numbering; 0: a run-specific value nobody named */
+	guint32  val;          /* this session's value, and how far it lies from the start of what `sym` names */
+	guint32  delta;
+	guint16  op;           /* the IR opcode being emitted, to find who wrote an unnamed one */
+	gpointer sym;
+} WasmConst;
+
+typedef struct _WasmConsts {
+	WasmConst *v;
+	guint32    n, cap;
+	/* What `val` is: fills c->kind, c->sym and c->delta, or returns FALSE for a value that is the same in every session. */
+	gboolean (*find) (gpointer ctx, WasmConst *c);
+	gpointer   ctx;
+	WasmConst  next [4];   /* wasm_const_name's, not written yet */
+	int        nnext;
+	int        lost;       /* names dropped because none of their immediates came: a body with one must not be saved */
+	guint16    op;
+} WasmConsts;
+
+/* Name the next immediate equal to `val`: for a small number, which `find` could not tell from any other. `delta`: how far
+ * it lies from the value `sym` alone would give. A no-op on a buffer that is not being recorded. */
+void wasm_const_name (WasmBuf *b, guint16 kind, gpointer sym, guint32 val, guint32 delta);
 
 #define WASM_SITE_KD_CLOSED 0x8000   /* a memory access followed the call in its run: the key may be used */
 #define WASM_SITE_KD_MASK   0x7fff

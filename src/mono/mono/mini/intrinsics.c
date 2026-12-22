@@ -1385,7 +1385,7 @@ mini_emit_inst_for_method (MonoCompile *cfg, MonoMethod *cmethod, MonoMethodSign
 				const int swizzle = element_size;
 #endif
 				gpointer data_ptr = (gpointer)mono_field_get_rva (field, swizzle);
-				EMIT_NEW_PCONST (cfg, ptr_inst, data_ptr);
+				EMIT_NEW_PCONST (cfg, ptr_inst, WJ_NAMED (cfg, data_ptr, WJ_SYM_RVA, data_ptr));
 			}
 
 			MonoClassField* field_ref = mono_class_get_field_from_name_full (span->klass, "_reference", NULL);
