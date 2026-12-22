@@ -42,7 +42,8 @@ B=$(echo $B)
 [ -n "$B" ] && { echo "daemons: a build is in flight ($B) -- not killing; do not measure"; exit 1; }
 for i in 1 2 3 4 5; do
   P=""
-  for p in $(pgrep -f 'BCSCompiler|MSBuild\.dll' 2>/dev/null); do
+  # .NET 11's SDK runs a worker node as the MSBuild apphost, without "MSBuild.dll" in its command line
+  for p in $(pgrep -f 'BCSCompiler|MSBuild\.dll|/MSBuild .*/nodemode' 2>/dev/null); do
     [ "$p" = "$SELF" ] && continue
     c=$(ps -p "$p" -o comm= 2>/dev/null)
     c=${c##*/}   # macOS prints comm as the full executable path; Linux as the name
