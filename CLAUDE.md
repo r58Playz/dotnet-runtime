@@ -103,6 +103,11 @@ call"). Line numbers drift: if something surprising turns up, re-check the tree 
 * **A call inside a `try` of its own frame has no source position in TurboFan code** (R516); the CallSite reports the
   last positioned instruction before it. An EH method's whole body is a `try`, so the stack walk keys its call sites
   (`WasmSites.kd`) instead of trusting positions.
+* **Chromium keeps a module's compiled code only for a response with a URL**: one file from the network, or one a service worker took out of Cache Storage under the
+  URL asked for; never a `new Response` (blink `CachedMetadataSender::Create`). The main module is served in parts (25 MiB a file on Cloudflare Pages), so ikvmcraft
+  stores it whole (`frontend/src/dotnet/maincode.ts`, `public/codecache-sw.js`) once the game runs, and opens it a second time: a response out of Cache Storage has its code
+  written once, 2 s after the first new optimized function. 262n from Play on the N6000, 2026-12-22, n=3 a side: 28.1-29.5 s to the first frame against 33.5-34.9, 43.1-46.0 to the
+  title against 51.0-52.6. `?codecache=0` goes without; a boot measured on a fresh profile is without it too.
 * Classifier trap: a case-insensitive "compile" matches the `-turbofan` suffix of every symbol. Strip
   `-\d+-(turbofan|liftoff)$` first.
 * **A dead module's code is freed only after EVERY isolate that made a `WebAssembly.Module` for it collects that
