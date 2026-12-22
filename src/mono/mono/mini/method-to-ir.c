@@ -7322,7 +7322,15 @@ inline_method (MonoCompile *cfg, MonoMethod *cmethod, MonoMethodSignature *fsig,
 #define CHECK_STACK(num) if ((sp - stack_start) < (num)) UNVERIFIED
 #define CHECK_STACK_OVF() if (((sp - stack_start) + 1) > header->max_stack) UNVERIFIED
 #define CHECK_ARG(num) if ((unsigned)(num) >= (unsigned)num_args) UNVERIFIED
+#ifdef TARGET_WASM
+/* A local whose type is no type (seen once, 2026-12-21, on a boot): the memory was reused while this compile ran, as the local's
+ * variable was made from a good one. The interpreter has the method; g_error in mono_type_to_regmove ended the process. */
+gboolean mono_wasm_jit_note_bad_local (MonoMethod *root, MonoMethod *method, MonoMethodHeader *header, int num);
+#define CHECK_LOCAL(num) if ((unsigned)(num) >= (unsigned)header->num_locals || \
+	(G_UNLIKELY (header->locals [num]->type == MONO_TYPE_END) && COMPILE_WASM (cfg) && mono_wasm_jit_note_bad_local (cfg->method, method, header, (num)))) UNVERIFIED
+#else
 #define CHECK_LOCAL(num) if ((unsigned)(num) >= (unsigned)header->num_locals) UNVERIFIED
+#endif
 #define CHECK_OPSIZE(size) if ((size) < 1 || ip + (size) > end) UNVERIFIED
 #define CHECK_UNVERIFIABLE(cfg) if (cfg->unverifiable) UNVERIFIED
 #define CHECK_TYPELOAD(klass) if (!(klass) || mono_class_has_failure (klass)) TYPE_LOAD_ERROR ((klass))

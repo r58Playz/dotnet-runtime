@@ -2798,6 +2798,27 @@ int mono_wasm_jit_rrem_inline = 1;
  * fault. The name is now cached at EMIT time, which is the fix; the knob is the fallback. */
 
 /*
+ * CHECK_LOCAL (method-to-ir.c) found a local whose MonoType is MONO_TYPE_END. Always printed, and by fields that need no lookup
+ * (no full name: see below): what is wanted is whose memory it was. `same` says whether the method still has this header.
+ */
+gboolean
+mono_wasm_jit_note_bad_local (MonoMethod *root, MonoMethod *method, MonoMethodHeader *header, int num)
+{
+	int bad = 0;
+	ERROR_DECL (error);
+	MonoMethodHeader *now = mono_method_get_header_checked (method, error);
+	MonoClass *klass = method->klass;
+
+	mono_error_cleanup (error);
+	for (int i = 0; i < header->num_locals; ++i)
+		bad += header->locals [i]->type == MONO_TYPE_END;
+	printf ("[wasm-jit] WASM_JIT_BAD_LOCAL: local %d (%d of %d without a type) of %s.%s:%s, compiling %s:%s -- declining. header %p transient %d code %u same %d, type %p, dynamic image %d method %d wrapper %d\n",
+		num, bad, header->num_locals, m_class_get_name_space (klass), m_class_get_name (klass), method->name, m_class_get_name (root->klass), root->name,
+		(void *)header, header->is_transient, header->code_size, now == header, (void *)header->locals [num], image_is_dynamic (m_class_get_image (klass)), method->dynamic, method->wrapper_type);
+	return TRUE;
+}
+
+/*
  * A header whose EH clause table does not name offsets in its own body. Called from
  * mark_bb_in_region (method-to-ir.c), which used to g_assert here and take the whole process down.
  *
