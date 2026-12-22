@@ -87,8 +87,10 @@ function monoWorkerMessageHandler (worker: PThreadWorker, wasmModule: WebAssembl
             }
             // this one shot port from setupPreloadChannelToMainThread. The reply waits until every assembly is registered
             // (R529): it carries the on-demand webcil wrappers, and the worker cannot run a pthread before it arrives.
+            // A page that has a code unit for this start (mini-wasm-codeimage.inc) puts it, or a promise of it, in
+            // globalThis.__monoCodeUnit before it starts the runtime.
             const port = message.port!;
-            runtimeHelpers.afterWebcilRange.promise.then(() => {
+            Promise.all([(globalThis as any).__monoCodeUnit, runtimeHelpers.afterWebcilRange.promise]).then(([codeUnit]) => {
                 port.postMessage({
                     type: "pthread",
                     cmd: MainToWorkerMessageType.applyConfig,
@@ -98,6 +100,7 @@ function monoWorkerMessageHandler (worker: PThreadWorker, wasmModule: WebAssembl
                     wasmMemory,
                     wasmModule,
                     webcilModules: (globalThis as any).__monoWebcilModules,
+                    codeUnit,
                 });
             });
             break;

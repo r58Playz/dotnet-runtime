@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """codeimage.py <game.log> [<game2.log>] -- MONO_WASM_JIT_CODE_IMAGE records: what a body has in it that belongs to one session.
 codeimage.py pack <out.bin> <game.log>... -- the saved bodies (& 4) as a file for MONO_WASM_JIT_CODE_IMAGE_FILE.
+codeimage.py unit <code.bin> <dir>/<name> -- the same bodies as one module whose bytes never change (wjharness/codeunit),
+  <name>.<hash>.wasm, for the page to compile, and <name>.<hash>.bin, for MONO_WASM_JIT_CODE_IMAGE_FILE in <code.bin>'s place.
+  --names: with the methods' names, for a profile (the hash differs, so the browser's cached code does too).
 
 One log: bodies by tier, their run-specific immediates by kind, and the unnamed ones by the IR opcode that wrote them (a
 body with one cannot be saved). Two logs, of two sessions: for each method both compiled at the same tier, the bytes with
 the named immediates and the holes taken out. `equal` also has equal names. Same operators with a different number left in
 is a run-specific value nobody named -- or a profile-dependent one -- and is listed by operator; different operators mean
 the two sessions compiled different code (another inlining or prediction), which says nothing either way."""
-import base64, collections, os, re, struct, sys
+import base64, collections, hashlib, os, re, shutil, struct, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'lib'))
 import wasmops
@@ -64,10 +67,12 @@ def records(log):
 
 def pack(out, logs):
     """One body per method, the highest tier's last one. Layout: mini-wasm-codeimage.inc WjCiHdr, WjCiEnt."""
-    best, why, sessions, dead = {}, collections.Counter(), set(), 0
+    best, why, sessions, words = {}, collections.Counter(), set(), set()
     for log in logs:
         with open(log, errors='replace') as f:
-            sessions |= {m[1] for m in (re.search(r'WASM_JIT_CIH\t([0-9a-f]{16})', l) for l in f if 'WASM_JIT_CIH' in l) if m}
+            for m in (re.search(r'WASM_JIT_CIH\t([0-9a-f]{16})(?:\t([0-9a-f]+))?', l) for l in f if 'WASM_JIT_CIH' in l):
+                if m:
+                    sessions.add(m[1]); words.add(int(m[2] or '0', 16))
         for t in texts(log, 'WASM_JIT_CIB'):
             if len(t) != 6 or t[4] == 'ok' and base64.b64decode(t[5][:8])[:4] != b'WIB2':
                 why[-1, 'unreadable'] += 1
@@ -88,13 +93,31 @@ def pack(out, logs):
         index += struct.pack('<QII', k, at + len(body), len(blob))
         body += blob
     with open(out + '.part', 'wb') as f:
-        f.write(struct.pack('<8sQII', b'WJCI0002', int(sessions.pop(), 16), len(best), 0) + index + body)
+        f.write(struct.pack('<8sQII', b'WJCI0002', int(sessions.pop(), 16), len(best), words.pop()) + index + body)
+    with open(out + '.names', 'w') as f:
+        f.writelines(best[k][2].replace('\n', ' ') + '\n' for k in sorted(best))
     os.replace(out + '.part', out)
     tiers = collections.Counter(t for t, *_ in best.values())
     print(f'{out}: {len(best)} bodies ({", ".join(f"tier {t}: {n}" for t, n in sorted(tiers.items()))}), {os.path.getsize(out) / 1e6:.2f} MB, '
           f'{sum(1 for b in best.values() if b[3])} with a guard on a run-time class')
     for (t, v), n in sorted(why.items(), key=lambda x: -x[1]):
         print(f'  tier {t}: {v} {n}')
+
+
+WORDS = 1 << 19   # mini-wasm-codeimage.inc WJ_CU_WORDS
+
+
+def unit(code, out, named):
+    here = os.path.dirname(os.path.abspath(__file__))
+    src, inc, mono = (os.path.join(here, '..', *p) for p in (('codeunit', 'codeunit.c'), ('enctest',), ('..', 'src', 'mono', 'mono', 'mini')))
+    with tempfile.TemporaryDirectory() as d:
+        subprocess.run([os.environ.get('CC', 'cc'), '-g', '-O2', '-Wno-unused-function', '-I' + inc, '-I' + mono, '-o', d + '/codeunit', src], check=True)
+        r = subprocess.run([d + '/codeunit', code, d + '/u.wasm', d + '/u.bin', str(WORDS)] + ([code + '.names'] if named else []),
+                           check=True, stdout=subprocess.PIPE, text=True)
+        h = hashlib.sha256(open(d + '/u.wasm', 'rb').read()).hexdigest()[:12]
+        for x in ('.wasm', '.bin'):
+            shutil.copyfile(d + '/u' + x, f'{out}.{h}{x}')
+        print(r.stdout.replace(d + '/u.', f'{out}.{h}.'), end='')
 
 
 def canon(buf):
@@ -182,6 +205,9 @@ def two(a, b, show):
 if __name__ == '__main__':
     if sys.argv[1] == 'pack':
         sys.exit(pack(sys.argv[2], sys.argv[3:]))
+    if sys.argv[1] == 'unit':
+        a = [x for x in sys.argv[2:] if x != '--names']
+        sys.exit(unit(a[0], a[1], len(a) < len(sys.argv) - 2))
     logs = [records(p) for p in sys.argv[1:3]]
     for p, r in zip(sys.argv[1:], logs):
         one(r, p)

@@ -4523,12 +4523,123 @@ mono_wasm_jit_bytes_forget (const void *bytes)
  * mono_wasm_jit_rendezvous_drain): [0] count, [1] of them group modules, [2] ms, [3] group members. */
 static __thread gint64 wj_inst_acc [4];
 
+static void
+wj_slots_installed_note (int e_slot, int f_slot, guint32 payload)
+{
+	/* Physical installation is not dispatch admission. A freshly compiled module can have unchecked
+	 * direct dependencies that are still placeholders on this thread; only mono_wasm_jit_admit marks
+	 * e/f live after recursively admitting the complete closure. */
+	wj_mark_slot_installed (e_slot);
+	wj_mark_slot_installed (f_slot);
+	wj_slot_payload_set (e_slot, payload);
+	wj_slot_payload_set (f_slot, payload);
+}
+
+/* THE CODE UNIT (mini-wasm-codeimage.inc, wjharness/codeunit): a module the page compiled and gave every worker, with thousands
+ * of saved bodies in it. A pthread makes one instance of it, since the imports are the pthread's own addresses, and installs a
+ * member by asking that instance to put its two functions in the table. What the registry holds as such a member's module bytes
+ * is a WjCuToken. */
+typedef struct {
+	char    magic [4];
+	guint32 member;
+} WjCuToken;
+
+static guint32 wj_cu_payload;           /* names the unit's instances for the stack walk; its members' own payloads say what a slot holds */
+static __thread gint8 wj_cu_here;       /* 1: this pthread has its instance, -1: it cannot have one */
+static gint32 wj_cu_instances, wj_cu_failed;
+
+static gboolean
+wj_cu_instance (char *errbuf, int errcap)
+{
+	extern gpointer *mono_wasm_jit_vcall_pic_ptr_addr (void);
+	extern gint32 *mono_wasm_jit_vcall_pic_cap_addr (void);
+	extern gpointer *mono_wasm_jit_delegate_pic_ptr_addr (void);
+	extern gint32 *mono_wasm_jit_delegate_pic_cap_addr (void);
+	extern gpointer mono_wasm_jit_scratch (void);
+	extern gpointer mono_wasm_jit_cur_island_il_state_addr (void);
+	int ok;
+	if (G_LIKELY (wj_cu_here > 0))
+		return TRUE;
+	if (wj_cu_here < 0) {
+		if (errbuf)
+			g_snprintf (errbuf, errcap, "no code unit on this thread");
+		return FALSE;
+	}
+	WJ_JS_BLOCKING_BEGIN (__wj_cookie, __wj_sd, __wj_entered);
+	ok = EM_ASM_INT ({
+		try {
+			var m = globalThis.__monoCodeUnit;
+			if (!m) throw new Error ("this worker was not given the code unit");
+			if (!Module.__wjHelperImports) {   /* as wj_instantiate_local_once makes it */
+				Module.__wjSlotFn = new Map ();
+				Module.__wjSlotChanged = 0;
+				Module.__wjHelperImports = new Proxy ({}, { get: function (t, k) {
+					if (typeof k !== "string" || !/^[0-9]+$/.test (k)) return undefined;
+					return wasmTable.get (Number (k));
+				} });
+			}
+			var inst = new WebAssembly.Instance (m, { m: { h: wasmMemory }, f: { f: wasmTable }, x: { e: wasmExports["__cpp_exception"] },
+				s: { p: wasmExports["__stack_pointer"], l: $3, c: $4, v: $5, n: $6, d: $7, m: $8, b: $9, i: $10,
+					g: Module._mono_wasm_jit_worker_action_addr () }, h: Module.__wjHelperImports });
+			if (!Module.__wjsw)
+				Module.__wjsw = ({ inst: new WeakMap (), main: null, cls: new Map () });
+			Module.__wjsw.inst.set (inst, $2 | 0);
+			Module.__wjUnit = inst.exports.i;
+			return 1;
+		} catch (e) {
+			var eb = $0 < 0 ? $0 + 4294967296 : $0;
+			if (eb) stringToUTF8 ("" + e, eb, $1);
+			return 0;
+		}
+	}, (int) (intptr_t) errbuf, errcap, (int) wj_cu_payload,
+	   (int) (intptr_t) &wj_slot_live, (int) (intptr_t) &wj_slot_live_cap,
+	   (int) (intptr_t) mono_wasm_jit_vcall_pic_ptr_addr (), (int) (intptr_t) mono_wasm_jit_vcall_pic_cap_addr (),
+	   (int) (intptr_t) mono_wasm_jit_delegate_pic_ptr_addr (), (int) (intptr_t) mono_wasm_jit_delegate_pic_cap_addr (),
+	   (int) (intptr_t) mono_wasm_jit_scratch (), (int) (intptr_t) mono_wasm_jit_cur_island_il_state_addr ());
+	WJ_JS_BLOCKING_END (__wj_cookie, __wj_sd, __wj_entered);
+	wj_cu_here = ok ? 1 : -1;
+	mono_atomic_inc_i32 (ok ? &wj_cu_instances : &wj_cu_failed);
+	if (!ok)
+		printf ("[wasm-jit code-image] thread 0x%x has no code unit: %s\n", (unsigned) (gsize) mono_native_thread_id_get (), errbuf ? errbuf : "?");
+	return ok;
+}
+
+/* wj_instantiate_local_once for a member of the unit. */
+static int
+wj_cu_install_local (int e_slot, int f_slot, const WjCuToken *t, char *errbuf, int errcap, double *out_ms, guint32 payload)
+{
+	if (out_ms)
+		*out_ms = 0;
+	wj_thr_note ();
+	wj_vslow_ensure_all ();
+	if (f_slot > 0)
+		wj_lazy_ensure_bank_of_slot (f_slot);
+	if (!wj_cu_instance (errbuf, errcap))
+		return 0;
+	if (e_slot <= 0 || f_slot <= 0)
+		return 1;
+	EM_ASM ({
+		var oldf = Module.__wjAliasRepoint ? wasmTable.get ($2) : null;
+		Module.__wjUnit ($0, $1, $2);
+		var f = wasmTable.get ($2);
+		Module.__wjSlotFn.set ($1, wasmTable.get ($1));
+		Module.__wjSlotFn.set ($2, f);
+		if (oldf) Module.__wjAliasRepoint ($2, oldf, f);
+	}, (int) t->member, e_slot, f_slot);
+	wj_slots_installed_note (e_slot, f_slot, payload);
+	return 1;
+}
+
 /* R459: one retry after re-installing a stub a LinkError named (wj_vslow_repair); a failed instantiation installed nothing. */
 int
 mono_wasm_jit_instantiate_local (int e_slot, int f_slot, const void *bytes, int len, char *errbuf, int errcap, double *out_ms, guint32 payload)
 {
-	double t0 = emscripten_get_now ();
-	int ok = wj_instantiate_local_once (e_slot, f_slot, bytes, len, errbuf, errcap, out_ms, payload);
+	double t0;
+	int ok;
+	if (len == (int) sizeof (WjCuToken) && !memcmp (bytes, "WJCT", 4))
+		return wj_cu_install_local (e_slot, f_slot, (const WjCuToken *) bytes, errbuf, errcap, out_ms, payload);
+	t0 = emscripten_get_now ();
+	ok = wj_instantiate_local_once (e_slot, f_slot, bytes, len, errbuf, errcap, out_ms, payload);
 	if (!ok && errbuf && wj_vslow_repair (errbuf))
 		ok = wj_instantiate_local_once (e_slot, f_slot, bytes, len, errbuf, errcap, out_ms, payload);
 	wj_inst_acc [0]++;
@@ -4714,13 +4825,7 @@ wj_instantiate_local_once (int e_slot, int f_slot, const void *bytes, int len, c
 	   (int) payload);
 	WJ_JS_BLOCKING_END (__wj_cookie, __wj_sd, __wj_entered);
 	if (_ok && e_slot > 0 && f_slot > 0) {   /* R322: a validate-only call installed nothing */
-		/* Physical installation is not dispatch admission. A freshly compiled module can have unchecked
-		 * direct dependencies that are still placeholders on this thread; only mono_wasm_jit_admit marks
-		 * e/f live after recursively admitting the complete closure. */
-		wj_mark_slot_installed (e_slot);
-		wj_mark_slot_installed (f_slot);
-		wj_slot_payload_set (e_slot, payload);
-		wj_slot_payload_set (f_slot, payload);
+		wj_slots_installed_note (e_slot, f_slot, payload);
 		WJ_CENSUS_NOTE_INSTANTIATE (*out_ms);
 	}
 	return _ok;
@@ -9297,6 +9402,7 @@ wj_thread_state_free (void *unused)
 		int nslots = EM_ASM_INT ({
 			var m = Module.__wjSlotFn;
 			var n = 0;
+			Module.__wjUnit = null;
 			if (!m)
 				return 0;
 			var ph = wasmTable.get ($0);

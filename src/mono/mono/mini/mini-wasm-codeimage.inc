@@ -929,6 +929,9 @@ wj_ci_is_referenced (const WjCiw *w, const MonoImage *img)
 	return FALSE;
 }
 
+#define WJ_CU_WORDS (1 << 19)   /* codeimage.py WORDS */
+static guint32 wj_cu_word [WJ_CU_WORDS];   /* see WjCuHdr */
+
 /* BODY as a blob, or NULL with the reason in *NO. */
 static GByteArray *
 wj_ci_save (MonoCompile *cfg, const WjBody *body, gboolean nogc, const char **no, int *ndead)
@@ -1082,7 +1085,7 @@ wj_ci_record (MonoCompile *cfg, const WjBody *b, gboolean nogc)
 		GByteArray *blob = wj_ci_save (cfg, b, nogc, &no, &dead);
 		static gint32 said;
 		if (mono_atomic_inc_i32 (&said) == 1)
-			printf ("WASM_JIT_CIH\t%016llx\n", (unsigned long long) wj_ci_session ());
+			printf ("WASM_JIT_CIH\t%016llx\t%x\n", (unsigned long long) wj_ci_session (), (unsigned) (gsize) wj_cu_word);
 		g_string_append_printf (s, "%s\t%d\t%016llx\t%d\t%s\t", b->name ? b->name : "?", (int) cfg->wasm_jit_tier,
 			(unsigned long long) wj_ci_key (cfg->method), dead, no ? no : "ok");
 		if (blob) {
@@ -1124,7 +1127,7 @@ wj_ci_record (MonoCompile *cfg, const WjBody *b, gboolean nogc)
  * there: if what the body assumes holds now, its symbols are resolved, its immediates written and the result framed,
  * instantiated and registered like a body the emitter just finished. Anything else compiles as usual. */
 typedef struct { guint64 key; guint32 off, len; } WjCiEnt;
-typedef struct { char magic [8]; guint64 session; guint32 n, pad; } WjCiHdr;   /* then n WjCiEnt, then the bodies */
+typedef struct { char magic [8]; guint64 session; guint32 n, words; } WjCiHdr;   /* words: &wj_cu_word, for the packer; then n WjCiEnt, then the bodies */
 
 static guint8 *wj_ci_file;
 static guint32 wj_ci_file_len;
@@ -1138,6 +1141,15 @@ static struct { const char *why; gint32 n; } wj_ci_refused [32];
 /* Stands for a class, a method or a field that this session does not have: compared with, never found. Not zero, so an
  * override word among them reads as overridden. */
 static gint32 wj_ci_nobody [64];
+
+/* The code unit (wjharness/codeunit has the other half and the why): the file is then of bodies whose code is in a module that
+ * the page compiled, and has for each what binding needs. The code loads what is this session's own from wj_cu_word, which
+ * binding a body fills: a word per symbol, then the table slot of each call. */
+typedef struct { guint32 words_addr, words, n, twins, module_len, id; } WjCuHdr;
+typedef struct { guint32 word0, f_off, f_start, g_off, g_start; } WjCuMember;
+static const WjCuHdr *wj_cu;            /* NULL: none, or not the module this thread has */
+static const WjCuMember *wj_cu_member;
+static gint32 wj_cu_bound;
 
 typedef struct {
 	const guint8 *p, *end;
@@ -1990,6 +2002,50 @@ cr_register_deps (const WjCir *at, gint32 *word)
 		mono_atomic_store_i32 (word, 1);
 }
 
+/* The file is a unit's: use it if the module this thread was given is that one. Without it only the bodies that are whole in the
+ * file are used. */
+static void
+wj_cu_open (const char *path)
+{
+	const WjCiHdr *h = (const WjCiHdr *) wj_ci_file;
+	guint32 at = (guint32) (sizeof (WjCiHdr) + sizeof (WjCiEnt) * h->n), id, k, t, *off, *start;
+	const WjCuHdr *u = (const WjCuHdr *) (wj_ci_file + at);
+	const WjCuMember *m = (const WjCuMember *) (u + 1);
+	if (at + sizeof (WjCuHdr) > wj_ci_file_len || u->n > (wj_ci_file_len - at - sizeof (WjCuHdr)) / sizeof (WjCuMember) || u->twins > u->n ||
+	    u->words_addr != (guint32) (gsize) wj_cu_word || u->words > WJ_CU_WORDS) {
+		printf ("[wasm-jit code-image] %s: the code unit does not fit this build\n", path);
+		return;
+	}
+	id = (guint32) EM_ASM_INT ({
+		try {
+			var m = globalThis.__monoCodeUnit;
+			return m ? new DataView (WebAssembly.Module.customSections (m, "wjcu")[0]).getInt32 (0, true) : 0;
+		} catch (e) {
+			return 0;
+		}
+	});
+	if (id != u->id) {
+		printf ("[wasm-jit code-image] %s: %s\n", path, id ? "the code unit's module is another one" : "the code unit's module is not here");
+		return;
+	}
+	off = g_new (guint32, u->n + u->twins);
+	start = g_new (guint32, u->n + u->twins);
+	for (k = 0, t = u->n; k < u->n; ++k) {
+		off [k] = m [k].f_off;
+		start [k] = m [k].f_start;
+		if (m [k].g_off && t < u->n + u->twins) {
+			off [t] = m [k].g_off;
+			start [t++] = m [k].g_start;
+		}
+	}
+	wj_cu_payload = wj_payload_new ();
+	mono_wasm_stackwalk_unit_note (wj_cu_payload, (int) t, off, start);
+	g_free (off);
+	g_free (start);
+	wj_cu_member = m;
+	wj_cu = u;
+}
+
 /* Reads the file named by MONO_WASM_JIT_CODE_IMAGE_FILE once it is there. The compile section serializes this. */
 static void
 wj_ci_open (void)
@@ -2020,7 +2076,8 @@ wj_ci_open (void)
 	fclose (f);
 	WJ_JS_BLOCKING_END (__wj_cookie, __wj_sd, __wj_entered);
 	h = (const WjCiHdr *) wj_ci_file;
-	if (!h || got != (size_t) len || memcmp (h->magic, "WJCI0002", 8) || h->n > ((guint32) len - sizeof (WjCiHdr)) / sizeof (WjCiEnt)) {
+	if (!h || got != (size_t) len || (memcmp (h->magic, "WJCI0002", 8) && memcmp (h->magic, "WJCU0001", 8)) ||
+	    h->n > ((guint32) len - sizeof (WjCiHdr)) / sizeof (WjCiEnt)) {
 		printf ("[wasm-jit code-image] %s: not usable (%ld bytes, read %ld)\n", path, len, (long) got);
 	} else if (h->session != wj_ci_session ()) {
 		printf ("[wasm-jit code-image] %s: recorded by another build or under other settings (%016llx, this is %016llx)\n", path,
@@ -2031,6 +2088,8 @@ wj_ci_open (void)
 			wj_ci_nobody [k] = 1;
 		wj_ci_file_len = (guint32) len;
 		wj_ci_tried = g_new0 (guint8, h->n + 1);
+		if (!memcmp (h->magic, "WJCU0001", 8))
+			wj_cu_open (path);
 		mono_memory_barrier ();
 		wj_ci_file_state = 1;
 		printf ("[wasm-jit code-image] %s: %u bodies, %ld bytes\n", path, h->n, len);
@@ -2050,6 +2109,81 @@ wj_ci_refuse (const char *why)
 	wj_ci_refused [k].n++;
 }
 
+static void
+cr_sites (WjCir *r, WasmSites *st)
+{
+	guint32 n = cr_num (r), k, at = 0;
+	memset (st, 0, sizeof (*st));
+	if (r->no || !n)
+		return;
+	if (n > (guint32) (r->end - r->p)) {
+		r->no = "call sites";
+		return;
+	}
+	st->off = g_new (guint32, n);
+	st->il = g_new (gint32, n);
+	st->inl = g_new (guint16, n);
+	st->kd = g_new (guint16, n);
+	for (k = 0; k < n; ++k) {
+		st->off [k] = at += cr_num (r);
+		st->il [k] = cr_snum (r);
+		st->inl [k] = (guint16) cr_num (r);
+		st->kd [k] = (guint16) cr_num (r);
+	}
+	st->n = st->cap = n;
+}
+
+/* What the unit's member reads and calls, for this session: VAL, then the slot of each of its calls, which are dependencies the
+ * way wj_asm_resolve_body makes them. Nothing runs the member before it is registered. Returns its number. */
+static guint32
+cr_unit (WjCir *r, const guint32 *val, guint32 nval, const WasmFuncType *self_ft, WasmSites *f_sites, WasmSites *g_sites)
+{
+	guint32 ix = cr_num (r), n = cr_num (r), k, *w;
+	if (r->no)
+		return 0;
+	if (!wj_cu || ix >= wj_cu->n || wj_cu_member [ix].word0 > wj_cu->words || n > wj_cu->words || nval > wj_cu->words - wj_cu_member [ix].word0 ||
+	    n > wj_cu->words - wj_cu_member [ix].word0 - nval) {
+		r->no = wj_cu ? "code unit's member" : "no code unit";
+		return 0;
+	}
+	w = &wj_cu_word [wj_cu_member [ix].word0];
+	memcpy (w, val, sizeof (guint32) * nval);
+	for (w += nval, k = 0; k < n && !r->no; ++k) {
+		guint32 t = cr_num (r);
+		if (!t) {
+			WasmFuncType ft;
+			int retnorm, slot;
+			cr_functype (r, &ft);
+			retnorm = (int) cr_num (r);
+			slot = r->no ? 0 : wj_vslow_slot (&ft, retnorm);
+			if (slot <= 0)
+				r->no = r->no ? r->no : "slow-call stub";
+			w [k] = (guint32) slot;
+		} else if (t - 1 >= 2 + r->body->nextra) {
+			r->no = "hole's type";
+		} else {
+			const WasmFuncType *ft = t == 1 ? self_ft : &r->body->extra_types [t < 3 ? 0 : t - 3];
+			MonoMethod *m = NULL;
+			CR_ENTRY (r, m = cr_method (r));
+			if (r->no)
+				break;
+			w [k] = 0;
+			if (r->absent || !m) {   /* never reached (wj_ci_kind_may_be_dead) */
+				r->absent = FALSE;
+				wj_ci_dead_used++;
+			} else {
+				w [k] = (guint32) cr_fslot (r, m, ft);
+				if (!r->no)
+					wj_result_add_direct_dep (r->res, (int) w [k], wj_functype_hash (ft), m);
+			}
+		}
+	}
+	cr_sites (r, f_sites);
+	if (!r->no)
+		cr_sites (r, g_sites);
+	return ix;
+}
+
 /* The saved body E for METHOD, installed; FALSE with the reason in *NO: compile it. */
 static gboolean
 wj_ci_use (const WjCiEnt *e, MonoMethod *method, MonoWasmJitResult *res, const char **no)
@@ -2066,13 +2200,16 @@ wj_ci_use (const WjCiEnt *e, MonoMethod *method, MonoWasmJitResult *res, const c
 	MonoMethod *m;
 	MonoAssemblyLoadContext *alc;
 	int tier, e_slot = 0, f_slot = 0;
-	guint32 dep_word = 0;
+	guint32 dep_word = 0, member = 0;
+	gboolean in_unit;
+	WasmSites unit_sites [2];
 	WasmBuf out;
 	char ierr [512];
 	gboolean ok = FALSE;
 
 	memset (&r, 0, sizeof (r));
 	memset (&out, 0, sizeof (out));
+	memset (unit_sites, 0, sizeof (unit_sites));
 	alc = mono_image_get_alc (m_class_get_image (method->klass));
 	if (alc == mono_alc_get_default ())
 		alc = NULL;
@@ -2115,6 +2252,11 @@ wj_ci_use (const WjCiEnt *e, MonoMethod *method, MonoWasmJitResult *res, const c
 	r.self_im = mono_interp_get_imethod (method);
 	tier = (int) cr_u8 (&r);
 	flags = cr_u8 (&r);
+	in_unit = (flags & 0x80) != 0;
+	if (in_unit && !wj_cu) {
+		*no = "no code unit";
+		return FALSE;
+	}
 
 	r.body = b = g_new0 (WjBody, 1);
 	b->method = method;
@@ -2198,10 +2340,13 @@ wj_ci_use (const WjCiEnt *e, MonoMethod *method, MonoWasmJitResult *res, const c
 			wj_ci_overridden++;
 	}
 
-	cr_buf (&r, &b->f_body, val, nsym, &self_ft);
-	if (!r.no)
+	if (in_unit)
+		member = cr_unit (&r, val, nsym, &self_ft, &unit_sites [0], &unit_sites [1]);
+	else
+		cr_buf (&r, &b->f_body, val, nsym, &self_ft);
+	if (!r.no && !in_unit)
 		cr_buf (&r, &b->e_body, val, nsym, &self_ft);
-	if (!r.no)
+	if (!r.no && !in_unit)
 		cr_buf (&r, &b->g_body, val, nsym, &self_ft);
 	if (r.no)
 		goto done;
@@ -2223,7 +2368,7 @@ wj_ci_use (const WjCiEnt *e, MonoMethod *method, MonoWasmJitResult *res, const c
 				r.no = "inlinee's body replaced";
 		}
 	}
-	nedge = cr_num (&r);
+	nedge = in_unit ? 0 : cr_num (&r);
 	if (nedge && !r.no && nedge <= e->len) {
 		b->edges = g_new0 (WjEdge, nedge);
 		for (k = 0; k < nedge && !r.no; ++k) {
@@ -2255,18 +2400,23 @@ wj_ci_use (const WjCiEnt *e, MonoMethod *method, MonoWasmJitResult *res, const c
 		const guint8 has_g = b->g_body.len > 0;
 		gboolean validate_only;
 
-		wj_member_from_body (&am, b, f_slot);
-		wj_asm_policy_init (&pol, FALSE);
 		wasm_buf_init (&out);
-		memset (&deps, 0, sizeof (deps));
-		if (!wj_assemble (&am, 1, 1, &pol, &out, NULL, &deps, sites) || !out.len) {
-			r.no = "framing";
-			wj_sw_sites_free (sites, 2);
-			goto done;
+		if (in_unit) {
+			WjCuToken tok = { { 'W', 'J', 'C', 'T' }, member };
+			wasm_bytes (&out, (const guint8 *) &tok, sizeof (tok));
+		} else {
+			wj_member_from_body (&am, b, f_slot);
+			wj_asm_policy_init (&pol, FALSE);
+			memset (&deps, 0, sizeof (deps));
+			if (!wj_assemble (&am, 1, 1, &pol, &out, NULL, &deps, sites) || !out.len) {
+				r.no = "framing";
+				wj_sw_sites_free (sites, 2);
+				goto done;
+			}
+			for (di = 0; di < deps.n; ++di)
+				wj_result_add_direct_dep (res, deps.slot [di], deps.sig [di], deps.method [di]);
+			wj_asm_deps_free (&deps);
 		}
-		for (di = 0; di < deps.n; ++di)
-			wj_result_add_direct_dep (res, deps.slot [di], deps.sig [di], deps.method [di]);
-		wj_asm_deps_free (&deps);
 		if (res->direct_deps_truncated || wj_snap_stale (method)) {
 			r.no = res->direct_deps_truncated ? "too many callees" : "body replaced";
 			wj_sw_sites_free (sites, 2);
@@ -2275,9 +2425,19 @@ wj_ci_use (const WjCiEnt *e, MonoMethod *method, MonoWasmJitResult *res, const c
 		cached = g_malloc (out.len);
 		memcpy (cached, out.data, out.len);
 		payload = wj_payload_new ();
-		mono_wasm_stackwalk_module_note (payload, 1, &b->method, (gpointer const *) &b->body_imethod, (const WasmSites *const *) sites,
-			&swi, &sw_n, has_g ? &has_g : NULL, (const guint8 *) cached, (int) out.len);
-		wj_sw_sites_free (sites, 2);
+		if (in_unit) {
+			mono_wasm_stackwalk_unit_member (wj_cu_payload, (int) member, method, b->body_imethod, &unit_sites [0], swi, sw_n);
+			if (wj_cu_member [member].g_off) {   /* the twins' records follow the members', in order */
+				guint32 t = 0;
+				for (k = 0; k < member; ++k)
+					t += wj_cu_member [k].g_off != 0;
+				mono_wasm_stackwalk_unit_member (wj_cu_payload, (int) (wj_cu->n + t), method, b->body_imethod, &unit_sites [1], swi, sw_n);
+			}
+		} else {
+			mono_wasm_stackwalk_module_note (payload, 1, &b->method, (gpointer const *) &b->body_imethod, (const WasmSites *const *) sites,
+				&swi, &sw_n, has_g ? &has_g : NULL, (const guint8 *) cached, (int) out.len);
+			wj_sw_sites_free (sites, 2);
+		}
 		/* the rules the emitter's own tail installs by (R322, phase 5) */
 		validate_only = (mono_wasm_jit_reemit_validate && (wj_slot_is_installed (f_slot) || wj_slot_is_installed (e_slot))) ||
 			wj_lazy_is_pool_slot (f_slot);
@@ -2305,7 +2465,7 @@ wj_ci_use (const WjCiEnt *e, MonoMethod *method, MonoWasmJitResult *res, const c
 			extern gint64 mono_wasm_jit_t2_bytes;
 			if (re) {
 				WjBody *old = re->body;
-				re->body = b;
+				re->body = in_unit ? NULL : b;   /* a unit's member has no body to frame again: tier 2 compiles it anew */
 				re->body_nparams_p1 = (gint16) (b->nparams + 1);
 				re->body_tier = (guint8) (0x80 | (tier & 0xf) | (b->t1down ? 0x10 : 0));
 				mono_wasm_jit_edge_note_name (res->desc_id, b->name);
@@ -2314,8 +2474,9 @@ wj_ci_use (const WjCiEnt *e, MonoMethod *method, MonoWasmJitResult *res, const c
 			}
 			if (tier >= 2)
 				mono_atomic_add_i64 (&mono_wasm_jit_t2_bytes, (gint64) out.len);
-			if (re)
+			if (re && !in_unit)
 				b = NULL;
+			wj_cu_bound += in_unit;
 		}
 		if (G_UNLIKELY (mono_wasm_jit_stats)) {
 			mono_wasm_jit_count (WJC_REGISTERED);
@@ -2332,6 +2493,12 @@ wj_ci_use (const WjCiEnt *e, MonoMethod *method, MonoWasmJitResult *res, const c
 done:
 	if (b)
 		wj_body_free (b);
+	for (k = 0; k < 2; ++k) {
+		g_free (unit_sites [k].off);
+		g_free (unit_sites [k].il);
+		g_free (unit_sites [k].inl);
+		g_free (unit_sites [k].kd);
+	}
 	g_free (val);
 	wasm_buf_free (&out);
 	*no = r.no ? r.no : "?";
@@ -2445,6 +2612,8 @@ mono_wasm_jit_ci_dump (void)
 		int k;
 		printf ("[wasm-jit code-image] bound=%d (early %d, put off %d) in %d ms, overridden=%d dead=%d", wj_ci_bound, wj_ci_bound_early, wj_ci_put_off,
 			(int) (wj_ci_bind_us / 1000), wj_ci_overridden, wj_ci_dead_used);
+		if (wj_cu)
+			printf (" unit=%d (instances %d, failed %d)", wj_cu_bound, wj_cu_instances, wj_cu_failed);
 		for (k = 0; k < (int) G_N_ELEMENTS (wj_ci_refused) && wj_ci_refused [k].why; ++k)
 			printf ("%s %s %d", k ? "," : "; refused:", wj_ci_refused [k].why, wj_ci_refused [k].n);
 		printf ("\n");

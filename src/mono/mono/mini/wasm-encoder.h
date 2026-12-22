@@ -500,7 +500,8 @@ typedef struct _WasmRelocs {
 /* WASM_FORM_LOCAL_GUARDED (plan2x S1): `call idx` unless the word at linear-memory address `guard` is non-zero, in
  * which case the call goes through the table at the reloc's f-slot (and bumps the i32 at `guard_count` if non-zero).
  * `guard`/`guard_count` are ignored by every other form. */
-typedef enum { WASM_FORM_INDIRECT, WASM_FORM_IMPORT, WASM_FORM_LOCAL, WASM_FORM_LOCAL_GUARDED } WasmRelocForm;
+/* WASM_FORM_INDIRECT_MEM (a code unit's, wjharness/codeunit): through the table at the index the word at `guard` holds. */
+typedef enum { WASM_FORM_INDIRECT, WASM_FORM_IMPORT, WASM_FORM_LOCAL, WASM_FORM_LOCAL_GUARDED, WASM_FORM_INDIRECT_MEM } WasmRelocForm;
 /* `in_group` is read only under wasm_count_on: the module being framed holds more than one method. */
 /* `count_edge` is read only for a reloc that carries `edge_cnt`: write its counter (the module holds one method). */
 typedef struct { guint8 form; guint32 idx; guint32 guard, guard_count; guint8 in_group; guint8 count_edge; } WasmRelocFix;
@@ -557,6 +558,8 @@ void wasm_site_set (WasmBuf *b, guint16 inl, gint32 il);
  * trailing `end`, exactly like the buffer that goes into a WasmAsmMember body.
  */
 void wasm_body_serialize (const WasmBuf *src, const WasmRelocFix *fix, guint32 ti_base, WasmBuf *out);
+/* The same where the members share their types: `ti_map [tpool]`, if not NULL, is the type index. */
+void wasm_body_serialize_types (const WasmBuf *src, const WasmRelocFix *fix, guint32 ti_base, const guint32 *ti_map, WasmBuf *out);
 
 /* A local-declaration group (count locals of a given type). */
 typedef struct {

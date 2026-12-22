@@ -229,6 +229,82 @@ wjsw_locals_len (const guint8 *b, int len, int p)
 	return q < 0 ? -1 : q - p;
 }
 
+/* Call sites and inlinees of a member, copied. */
+static void
+wjsw_member_fill (WjswMember *mem, const WasmSites *st, const MonoWasmSwInl *tab, int ninl)
+{
+	if (st && st->n) {
+		mem->nsites = st->n;
+		mem->site_off = (guint32 *) g_memdup (st->off, (guint) (sizeof (guint32) * st->n));
+		mem->site_il = (gint32 *) g_memdup (st->il, (guint) (sizeof (gint32) * st->n));
+		mem->site_inl = (guint16 *) g_memdup (st->inl, (guint) (sizeof (guint16) * st->n));
+		wjsw_c [WJSW_C_SITES] += st->n;
+		if (st->kd) {
+			guint32 j, nk = 0;
+			for (j = 0; j < st->n; ++j)
+				nk += st->kd [j] != 0;
+			if (nk) {
+				mem->site_kd = (guint16 *) g_memdup (st->kd, (guint) (sizeof (guint16) * st->n));
+				wjsw_c [WJSW_C_SITE_KEYED] += nk;
+			}
+		}
+	}
+	if (tab && ninl > 0) {
+		int k;
+		mem->ninl = ninl;
+		mem->inl = g_new0 (WjswInl, ninl + 1);
+		for (k = 1; k <= ninl; ++k)
+			mem->inl [k].inl = tab [k];
+	}
+}
+
+static void
+wjsw_rec_publish (guint32 payload, WjswModRec *rec)
+{
+	guint32 c = payload >> WJSW_REC_CHUNK_BITS;
+	WjswModRec **chunk = wjsw_rec_chunks [c];
+	if (!chunk) {
+		WjswModRec **fresh = g_new0 (WjswModRec *, 1u << WJSW_REC_CHUNK_BITS);
+		if (mono_atomic_cas_ptr ((gpointer volatile *) &wjsw_rec_chunks [c], fresh, NULL) != NULL)
+			g_free (fresh);
+		chunk = wjsw_rec_chunks [c];
+	}
+	mono_memory_barrier ();   /* the record's contents before the pointer that makes it reachable */
+	chunk [payload & ((1u << WJSW_REC_CHUNK_BITS) - 1)] = rec;
+	WJSW_COUNT (WJSW_C_MODS);
+}
+
+/* The code unit (mini-wasm-codeimage.inc): one record for its instances, whose N members are known by offset from the start,
+ * CODE_OFF increasing, and get their method when they are bound, which is before any thread can run them. */
+void
+mono_wasm_stackwalk_unit_note (guint32 payload, int n, const guint32 *code_off, const guint32 *body_start)
+{
+	WjswModRec *rec;
+	int i;
+	if (!payload || n <= 0 || (payload >> WJSW_REC_CHUNK_BITS) >= WJSW_REC_CHUNKS)
+		return;
+	rec = (WjswModRec *) g_malloc0 (sizeof (WjswModRec) + sizeof (WjswMember) * (gsize) n);
+	rec->n = n;
+	for (i = 0; i < n; ++i) {
+		rec->m [i].code_off = code_off [i];
+		rec->m [i].body_start = body_start [i];
+	}
+	wjsw_rec_publish (payload, rec);
+}
+
+void
+mono_wasm_stackwalk_unit_member (guint32 payload, int ix, MonoMethod *method, gpointer body_imethod, const struct _WasmSites *sites,
+                                 const void *inl_tab, int ninl)
+{
+	WjswModRec *rec = wjsw_rec_for_payload (payload);
+	if (!rec || ix < 0 || ix >= rec->n)
+		return;
+	wjsw_member_fill (&rec->m [ix], sites, (const MonoWasmSwInl *) inl_tab, ninl);
+	rec->m [ix].body_imethod = body_imethod;
+	mono_memory_barrier ();
+	rec->m [ix].method = method;
+}
+
 /* Called where a JIT module's payload id is minted (mini-wasm-emitter.inc, mini-wasm-batching.inc), with the members
  * in assembly order -- their f bodies are the module's first `n` defined functions. `sites` / `inl_tabs` / `ninl`
  * (each may be NULL, as may any entry) are the members' call sites and inlinees; both are copied. `has_g` (may be NULL)
@@ -240,7 +316,7 @@ mono_wasm_stackwalk_module_note (guint32 payload, int n, MonoMethod *const *meth
                                  const guint8 *has_g, const guint8 *bytes, int len)
 {
 	guint32 c = payload >> WJSW_REC_CHUNK_BITS, *offs;
-	WjswModRec *rec, **chunk;
+	WjswModRec *rec;
 	int i, k, ng = 0, nf;
 	if (!payload || n <= 0 || c >= WJSW_REC_CHUNKS)
 		return;
@@ -279,41 +355,10 @@ mono_wasm_stackwalk_module_note (guint32 payload, int n, MonoMethod *const *meth
 		mem->body_start = ll >= 0 ? offs [off_ix] + (guint32) ll : 0;
 		mem->method = methods [i];
 		mem->body_imethod = body_imethods ? body_imethods [i] : NULL;
-		if (st && st->n && ll >= 0) {
-			mem->nsites = st->n;
-			mem->site_off = (guint32 *) g_memdup (st->off, (guint) (sizeof (guint32) * st->n));
-			mem->site_il = (gint32 *) g_memdup (st->il, (guint) (sizeof (gint32) * st->n));
-			mem->site_inl = (guint16 *) g_memdup (st->inl, (guint) (sizeof (guint16) * st->n));
-			wjsw_c [WJSW_C_SITES] += st->n;
-			if (st->kd) {
-				guint32 j, nk = 0;
-				for (j = 0; j < st->n; ++j)
-					nk += st->kd [j] != 0;
-				if (nk) {
-					mem->site_kd = (guint16 *) g_memdup (st->kd, (guint) (sizeof (guint16) * st->n));
-					wjsw_c [WJSW_C_SITE_KEYED] += nk;
-				}
-			}
-		}
-		if (tab && ninl && ninl [i] > 0) {
-			int k;
-			mem->ninl = ninl [i];
-			mem->inl = g_new0 (WjswInl, ninl [i] + 1);
-			for (k = 1; k <= ninl [i]; ++k)
-				mem->inl [k].inl = tab [k];
-		}
+		wjsw_member_fill (mem, ll >= 0 ? st : NULL, tab, ninl ? ninl [i] : 0);
 	}
 	g_free (offs);
-	chunk = wjsw_rec_chunks [c];
-	if (!chunk) {
-		WjswModRec **fresh = g_new0 (WjswModRec *, 1u << WJSW_REC_CHUNK_BITS);
-		if (mono_atomic_cas_ptr ((gpointer volatile *) &wjsw_rec_chunks [c], fresh, NULL) != NULL)
-			g_free (fresh);
-		chunk = wjsw_rec_chunks [c];
-	}
-	mono_memory_barrier ();   /* the record's contents before the pointer that makes it reachable */
-	chunk [payload & ((1u << WJSW_REC_CHUNK_BITS) - 1)] = rec;
-	WJSW_COUNT (WJSW_C_MODS);
+	wjsw_rec_publish (payload, rec);
 }
 
 static WjswMember *
@@ -323,7 +368,7 @@ wjsw_member_at (WjswModRec *rec, guint32 code_off)
 	while (lo <= hi) {
 		int mid = (lo + hi) / 2;
 		if (rec->m [mid].code_off == code_off)
-			return &rec->m [mid];
+			return rec->m [mid].method ? &rec->m [mid] : NULL;
 		if (rec->m [mid].code_off < code_off)
 			lo = mid + 1;
 		else

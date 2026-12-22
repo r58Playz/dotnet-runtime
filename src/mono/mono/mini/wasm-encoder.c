@@ -410,6 +410,17 @@ emit_call_site (WasmBuf *out, guint32 base, const WasmReloc *r, const WasmRelocF
 		wasm_op (out, WASM_OP_CALL);
 		wasm_uleb (out, fix->idx);
 		break;
+	case WASM_FORM_INDIRECT_MEM: {
+		guint32 ko;
+		wasm_i32_const (out, 0);
+		ko = out->len - base;   /* this load is the last memory access before the call, so it is the key */
+		wasm_op (out, WASM_OP_I32_LOAD); wasm_memarg (out, 2, fix->guard);
+		wasm_site_note (out, base, r, r->site_kd & WASM_SITE_KD_CLOSED ? (gint64) ko : -1);
+		wasm_op (out, WASM_OP_CALL_INDIRECT);
+		wasm_uleb (out, ti);
+		wasm_uleb (out, 0);
+		break;
+	}
 	default:
 		wasm_i32_const (out, (gint32) r->table_index);
 		wasm_site_note (out, base, r, key);
@@ -437,6 +448,12 @@ wasm_hint_at (WasmHints *h, guint32 off, guint8 val)
 
 void
 wasm_body_serialize (const WasmBuf *src, const WasmRelocFix *fix, guint32 ti_base, WasmBuf *out)
+{
+	wasm_body_serialize_types (src, fix, ti_base, NULL, out);
+}
+
+void
+wasm_body_serialize_types (const WasmBuf *src, const WasmRelocFix *fix, guint32 ti_base, const guint32 *ti_map, WasmBuf *out)
 {
 	const WasmRelocs *rl = src->relocs;
 	const WasmHints *hs = src->hints;
@@ -475,7 +492,7 @@ wasm_body_serialize (const WasmBuf *src, const WasmRelocFix *fix, guint32 ti_bas
 
 	for (k = 0; k < n; ++k) {
 		const WasmReloc *r = &rl->r [k];
-		guint32 ti = ti_base + r->tpool;
+		guint32 ti = ti_map ? ti_map [r->tpool] : ti_base + r->tpool;
 		/* the site's key in output terms: it lies in the span about to be copied (the tracker resets at every hole) */
 		guint32 kd = r->site_kd & WASM_SITE_KD_MASK;
 		gboolean closed = (r->site_kd & WASM_SITE_KD_CLOSED) != 0;

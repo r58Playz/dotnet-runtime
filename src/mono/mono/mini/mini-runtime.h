@@ -296,6 +296,9 @@ void mono_wasm_stackwalk_verify_result (int ok);
 void mono_wasm_stackwalk_module_note (guint32 payload, int n, MonoMethod *const *methods, gpointer const *body_imethods,
                                       const struct _WasmSites *const *sites, const void *const *inl_tabs, const int *ninl,
                                       const guint8 *has_g, const guint8 *bytes, int len);
+void mono_wasm_stackwalk_unit_note (guint32 payload, int n, const guint32 *code_off, const guint32 *body_start);
+void mono_wasm_stackwalk_unit_member (guint32 payload, int ix, MonoMethod *method, gpointer body_imethod, const struct _WasmSites *sites,
+                                      const void *inl_tab, int ninl);
 void mono_wasm_stackwalk_note_aot_methods (gpointer const *table_indices, int n);
 void mono_wasm_stackwalk_print_stats (void);
 gboolean mono_wasm_stackwalk_same_method (MonoMethod *a, MonoMethod *b);

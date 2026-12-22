@@ -14,6 +14,8 @@ export function setupPreloadChannelToMainThread () {
         // the on-demand webcil wrappers (R529), read by driver.c mono_wasm_webcil_range_read_js
         if (event.data.webcilModules)
             (globalThis as any).__monoWebcilModules = event.data.webcilModules;
+        if (event.data.codeUnit)
+            (globalThis as any).__monoCodeUnit = event.data.codeUnit;
         onMonoConfigReceived(event.data);
         workerPort.close();
         mainPort.close();

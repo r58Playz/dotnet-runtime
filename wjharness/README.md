@@ -23,6 +23,7 @@ wjharness/                tracked; `wj ls` lists every tool
   live/                   CDP telemetry: sigtrap trace-exceptions console
   build/                  deploy ikvm-runtime csyn killdaemons reap wjcsync
   enctest/                host-side encoder gates (seconds)
+  codeunit/               saved code framed as one module whose bytes never change (`ledger/codeimage.py unit`), and its check
 
 $WJ_HOME                  default <repo>/scratchpad (git-excluded); one CoW filesystem
   state/                  persistent, never reaped
@@ -90,7 +91,7 @@ wj deploy '<a string your change added>'                      # after build-dotn
 | `hwrun` | One arm of a hardware census (protocol Q60: `--warm-ms 160000 --bench-ms 60000 --no-save-quit`), its census queued to run during the next arm's boot on `$WJ_CENSUS_CPUS`. `--drain` after the last arm |
 | `mcperf` | Perf capture of ONE run, sliced into phases (`phases.json`); `--jitdump`, `--marker` refuses unless a string is in the served bytes |
 | `mcab` / `mcbench` | Interleaved A/B over full Minecraft (`--cooldown-ms`) / wall-clock timing; rows into `state/mc-results.jsonl` |
-| `bootcheck` | Boot-only PASS/FAIL, ~2 min. Marker times from Play; `--keep-going`, `--stall-s`, `--dump-on-stall`, `--jprop`, memory at the title |
+| `bootcheck` | Boot-only PASS/FAIL, ~2 min. Marker times from Play; `--keep-going`, `--stall-s`, `--dump-on-stall`, `--jprop`, memory at the title, CPU-seconds by process and renderer thread; `--cache DIR` starts with the browser caches the last start left in DIR (a returning player's) |
 | `abboot` | Interleaved (ABBA) bootcheck arms -> `boots.tsv` (first frame, title, heap at title) |
 | `arm` | One arm of a boot-crash A/B: N bootchecks under one knob set, crashes/valid with the crash text |
 | `fit` | Block until ensure-server, killdaemons and preflight all pass |
