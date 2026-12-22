@@ -665,11 +665,13 @@ mono_wasm_jit_dump_stats (void)
 			mono_wasm_class_record_bits (), mono_wasm_class_record_offset (), (long long) mono_wasm_class_record_bytes,
 			(int) mono_wasm_class_record_changed, WJC_(WJC_CLASSREC_DISPLAY_SITES), WJC_(WJC_CLASSREC_SEALED_SITES), WJC_(WJC_CLASSREC_ARRAY_SITES),
 			(int) mono_wasm_class_record_replaced_n, (int) mono_wasm_jit_classrec_bad);
-		extern int mono_wasm_jit_reframe_ms;
-		printf ("[wasm-jit img] knob=%d sites=%lld members=%lld fills=%lld fill_refused=%lld invalidated=%lld reframes=%lld | groups deferred=%lld (reframe_ms=%d)\n",
+		extern int mono_wasm_jit_reframe_ms, mono_wasm_jit_reframe_req_ms;
+		extern gint64 mono_wasm_jit_reframe_req_n [3];
+		printf ("[wasm-jit img] knob=%d sites=%lld members=%lld fills=%lld fill_refused=%lld invalidated=%lld reframes=%lld | groups deferred=%lld (reframe_ms=%d) | required held=%lld in %lld group generations, held re-frames failed=%lld (reframe_req_ms=%d)\n",
 			mono_wasm_jit_img_dispatch, WJC_(WJC_IMG_SITES), WJC_(WJC_IMG_MEMBERS), WJC_(WJC_IMG_FILLS),
 			WJC_(WJC_IMG_FILL_REFUSED), WJC_(WJC_IMG_INVALIDATED), WJC_(WJC_IMG_REFRAMES), WJC_(WJC_IMG_REFRAME_DEFERRED),
-			mono_wasm_jit_reframe_ms);
+			mono_wasm_jit_reframe_ms, (long long) mono_wasm_jit_reframe_req_n [0], (long long) mono_wasm_jit_reframe_req_n [1],
+			(long long) mono_wasm_jit_reframe_req_n [2], mono_wasm_jit_reframe_req_ms);
 		printf ("[wasm-jit img-rt] entered=%lld hit=%lld no_array=%lld no_entry=%lld not_live=%lld (PROFILE_FAST runs only; cumulative)\n",
 			WJC_(WJC_IMG_RT_ENTER), WJC_(WJC_IMG_RT_HIT), WJC_(WJC_IMG_RT_NOARRAY), WJC_(WJC_IMG_RT_NOENTRY), WJC_(WJC_IMG_RT_NOTLIVE));
 		{ extern int mono_wasm_jit_b4_final;

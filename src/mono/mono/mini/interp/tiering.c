@@ -424,7 +424,7 @@ body_invalidate (MonoMethod *target, MonoMethodHeader *new_header, gpointer deto
 		new_imethod->wasm_jit_fslot = old_imethod->wasm_jit_fslot;
 		new_imethod->wasm_jit_bytes = old_imethod->wasm_jit_bytes;
 		new_imethod->wasm_jit_bytes_len = old_imethod->wasm_jit_bytes_len;
-		new_imethod->wasm_jit_reemit_required = 1;
+		new_imethod->wasm_jit_reemit_required = (flags & MONO_BODY_HOOK) ? WJ_REEMIT_REQ_HOOK : WJ_REEMIT_REQ_PRESERVING;
 		mono_atomic_inc_i32 (&mono_interp_relink_refreshed);
 		mono_wasm_jit_count (WJC_RELINK_REFRESHED);
 	} else if (old_imethod->wasm_jit_slot == -1) {

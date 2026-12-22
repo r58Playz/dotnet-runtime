@@ -98,19 +98,24 @@ wj_reframe_hold (WjBatchDesc *b)
 	return h;
 }
 
-/* The first deferred group whose hold has passed, or -1. */
+/* The first deferred group whose hold has passed, or -1: REFRAME_MS since its framing, or REFRAME_REQ_MS since the first
+ * behaviour-preserving required re-emission it deferred. */
 static int
 wj_reframe_due_index (void)
 {
-	extern int mono_wasm_jit_reframe_ms;
+	extern int mono_wasm_jit_reframe_ms, mono_wasm_jit_reframe_req_ms;
 	gint64 now;
 	int q;
-	if (wj_reframe_npend <= 0 || mono_wasm_jit_reframe_ms <= 0)
+	if (wj_reframe_npend <= 0)
 		return -1;
 	now = mono_msec_ticks ();
-	for (q = 0; q < wj_reframe_npend; ++q)
-		if (now - wj_reframe_pend [q]->framed_ms >= wj_reframe_hold (wj_reframe_pend [q]))
+	for (q = 0; q < wj_reframe_npend; ++q) {
+		WjBatchDesc *b = wj_reframe_pend [q];
+		if (mono_wasm_jit_reframe_ms > 0 && now - b->framed_ms >= wj_reframe_hold (b))
 			return q;
+		if (b->req_ms && now - b->req_ms >= mono_wasm_jit_reframe_req_ms)
+			return q;
+	}
 	return -1;
 }
 
@@ -119,6 +124,11 @@ wj_reframe_due (void)
 {
 	return wj_reframe_due_index () >= 0;
 }
+
+/* A visitor's clock reading (wj_due_by_clock) found the consolidation deadline passed or a deferred re-frame due. Any
+ * thread sets it; b4_step clears it once it has found no re-frame due. */
+static volatile gint32 wj_due_seen;
+static __thread guint32 wj_due_visits;
 
 int mono_wasm_jit_img_on (void);
 int
@@ -1211,11 +1221,13 @@ wj_reinstall_batch_local (int desc_id)
 }
 
 /* Re-frame the complete batch currently containing desc_id after one member's retained body changed.
- * Returns 0 for a standalone descriptor, 1 on a successful batch refresh, -1 for a transient failure, and -2 when
- * ALLOW_DEFER and MONO_WASM_JIT_REFRAME_MS defer the re-frame to the group's next one (mono_wasm_jit_b4_step).
+ * Returns 0 for a standalone descriptor, 1 on a successful batch refresh, -1 for a transient failure, and -2 when the
+ * re-frame is deferred to the group's next one (mono_wasm_jit_b4_step): ALLOW_DEFER 1 (an optional re-emission) within
+ * MONO_WASM_JIT_REFRAME_MS of the group's framing, 2 (a behaviour-preserving required one, WJ_REEMIT_REQ_PRESERVING) for
+ * MONO_WASM_JIT_REFRAME_REQ_MS from the first such request; 0 never defers.
  * The descriptor list is copied under the registry lock; framing/instantiation stays outside it. */
 int
-mono_wasm_jit_refresh_batch (int desc_id, void **out_bytes, int *out_len, gboolean allow_defer)
+mono_wasm_jit_refresh_batch (int desc_id, void **out_bytes, int *out_len, int allow_defer)
 {
 	WjRegEntry *re;
 	int *descs = NULL, n = 0, ok;
@@ -1228,13 +1240,23 @@ mono_wasm_jit_refresh_batch (int desc_id, void **out_bytes, int *out_len, gboole
 	re = (desc_id > 0 && desc_id <= wj_reg_n) ? wj_reg_at (desc_id - 1) : NULL;
 	if (re && re->batch) {
 		/* MONO_WASM_JIT_REFRAME_MS: a large group is re-framed at most once an interval, taking every deferred member */
-		extern int mono_wasm_jit_reframe_ms;
+		extern int mono_wasm_jit_reframe_ms, mono_wasm_jit_reframe_req_ms;
+		extern gint64 mono_wasm_jit_reframe_req_n [3];
 		WjBatchDesc *b = re->batch;
-		if (allow_defer && mono_wasm_jit_reframe_ms > 0 && b->n >= WJ_REFRAME_MIN && mono_msec_ticks () - b->framed_ms < wj_reframe_hold (b) &&
-		    (b->reframe_due || wj_reframe_npend < WJ_REFRAME_PEND_MAX)) {
+		gint64 now = mono_msec_ticks ();
+		gboolean opt = allow_defer == 1 && mono_wasm_jit_reframe_ms > 0 && now - b->framed_ms < wj_reframe_hold (b);
+		gboolean req = allow_defer == 2 && mono_wasm_jit_reframe_req_ms > 0;
+		if ((opt || req) && b->n >= WJ_REFRAME_MIN && (b->reframe_due || wj_reframe_npend < WJ_REFRAME_PEND_MAX)) {
 			if (!b->reframe_due) {
 				b->reframe_due = 1;
 				wj_reframe_pend [wj_reframe_npend++] = b;
+			}
+			if (req) {
+				if (!b->req_ms) {
+					b->req_ms = MAX (now, 1);
+					mono_wasm_jit_reframe_req_n [1]++;   /* under the loader lock, like the queue */
+				}
+				mono_wasm_jit_reframe_req_n [0]++;
 			}
 			mono_wasm_jit_counters [WJC_IMG_REFRAME_DEFERRED]++;
 			mono_loader_unlock ();
@@ -1771,22 +1793,38 @@ wj_b4_grown (void)
 		(mono_wasm_jit_b4_plan_samples > 0 && mono_wasm_jit_b4_samples - wj_b4_samples_at >= mono_wasm_jit_b4_plan_samples);
 }
 
+/* The part of mono_wasm_jit_b4_due that only time can make true. ONE VISIT IN 64 PER THREAD READS THE CLOCK, as in interp.c's
+ * wj_reemit_flush: every thread asks this at every interpreted call and IC miss, and the clock is performance.now () through
+ * JS. A positive answer stays until b4_step has acted on it, so the drainer's own re-checks after a visitor's see it. */
+static gboolean
+wj_due_by_clock (void)
+{
+	extern int mono_wasm_jit_consol, mono_wasm_jit_consol_deadline_s;
+	extern gint64 mono_wasm_jit_start_ms;
+	gboolean deadline = mono_wasm_jit_consol > 0 && wj_consol_phase == 0 && !wj_consol_ok && mono_wasm_jit_consol_deadline_s > 0;
+	if (wj_due_seen)
+		return TRUE;
+	if ((!deadline && wj_reframe_npend <= 0) || (++wj_due_visits & 63))
+		return FALSE;
+	if ((deadline && mono_msec_ticks () - mono_wasm_jit_start_ms >= (gint64) mono_wasm_jit_consol_deadline_s * 1000) || wj_reframe_due ()) {
+		wj_due_seen = 1;
+		return TRUE;
+	}
+	return FALSE;
+}
+
 gint32
 mono_wasm_jit_b4_due (void)
 {
 	extern int mono_wasm_jit_b4_final;
-	extern int mono_wasm_jit_consol, mono_wasm_jit_consol_win, mono_wasm_jit_consol_deadline_s;
-	extern gint64 mono_wasm_jit_start_ms;
+	extern int mono_wasm_jit_consol;
 	/* MONO_WASM_JIT_CONSOL, holding: every thread calls this before the drainer's CAS, so it must not advance the settle
 	 * windows (wj_b4_grown -> wj_b4_delayed would). Read-only: due when a window has closed or the deadline passed; the
 	 * drainer evaluates it in b4_step. */
 	if (mono_wasm_jit_consol > 0 && wj_consol_phase == 0)
-		return wj_consol_ok || mono_wasm_jit_b4_samples - wj_consol_s0 >= wj_consol_win () ||
-		       (mono_wasm_jit_consol_deadline_s > 0 &&
-		        mono_msec_ticks () - mono_wasm_jit_start_ms >= (gint64) mono_wasm_jit_consol_deadline_s * 1000) ||
-		       wj_reframe_due ();
+		return wj_consol_ok || mono_wasm_jit_b4_samples - wj_consol_s0 >= wj_consol_win () || wj_due_by_clock ();
 	/* a consumed consolidation plan still owes b4_step its bookkeeping (restore the caps, end plans) */
-	return wj_b4_ipend < wj_b4_npend || wj_consol_phase == 1 || (!mono_wasm_jit_b4_final && wj_b4_grown ()) || wj_reframe_due ();
+	return wj_b4_ipend < wj_b4_npend || wj_consol_phase == 1 || (!mono_wasm_jit_b4_final && wj_b4_grown ()) || wj_due_by_clock ();
 }
 
 /* A member's own bytes. NOT re->len: batch_bind sets that to the whole GROUP module's length, so once a member is framed
@@ -2429,21 +2467,29 @@ mono_wasm_jit_b4_step (void)
 		bdescs = g_new (gint32, bn);
 		memcpy (bdescs, b->desc, sizeof (int) * (gsize) bn);
 		first = bdescs [0];
-		{ gint64 t0 = mono_msec_ticks ();
+		{ gint64 t0 = mono_msec_ticks (), held = b->req_ms ? t0 - b->req_ms : -1;
 		  ok = mono_wasm_jit_rebatch ((const int *) bdescs, bn, NULL, NULL);
 		  static gint32 nrf;   /* M73: a deferred re-frame, timed (ungated, rare) */
 		  if (mono_atomic_inc_i32 (&nrf) <= 64)
-			printf ("[wasm-jit slowinst] deferred re-frame of %d members: %lld ms on thread 0x%x (ok %d)\n", bn,
-				(long long) (mono_msec_ticks () - t0), (unsigned) (gsize) mono_native_thread_id_get (), ok);
+			printf ("[wasm-jit slowinst] deferred re-frame of %d members: %lld ms on thread 0x%x (ok %d; required swaps held %lld ms)\n", bn,
+				(long long) (mono_msec_ticks () - t0), (unsigned) (gsize) mono_native_thread_id_get (), ok, (long long) held);
 		}
 		wj_reg_read_leave ();
 		g_free (bdescs);
 		if (!ok) {
+			extern gint64 mono_wasm_jit_reframe_req_n [3];
 			mono_wasm_jit_counters [WJC_B4_REFUSED]++;
-			return 0;   /* the deferred bodies wait for the members' next re-emission */
+			/* the deferred bodies wait for the members' next re-emission; a behaviour-preserving swap among them keeps
+			 * its correct old body until then (counted: should read 0) */
+			if (b->req_ms) {
+				b->req_ms = 0;
+				mono_wasm_jit_reframe_req_n [2]++;
+			}
+			return 0;
 		}
 		return first;   /* published with the next rendezvous, as a B4 group is */
 	}
+	wj_due_seen = 0;   /* no re-frame is due; a passed deadline is taken by wj_consol_settled below */
 	{ /* MONO_WASM_JIT_CONSOL: the consolidation plan, consumed, restores the B4 caps; with CONSOL_ONCE it is the last plan */
 	  extern int mono_wasm_jit_consol, mono_wasm_jit_consol_once, mono_wasm_jit_b4_final;
 	  extern gint64 mono_wasm_jit_start_ms;

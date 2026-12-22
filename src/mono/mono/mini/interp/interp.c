@@ -3643,7 +3643,7 @@ mono_wasm_jit_cha_deopt_reemit (gpointer imethod)
 		InterpMethod *rim = (InterpMethod *) mono_wasm_jit_desc_logical_imethod (desc_id);
 		if (!rim || mono_wasm_jit_method_known_dead ((MonoMethod *) rim, -1))   /* the freed set keys InterpMethods too */
 			rim = im;   /* running, so alive */
-		rim->wasm_jit_reemit_required = 1;
+		rim->wasm_jit_reemit_required = WJ_REEMIT_REQ_HOOK;
 		mono_memory_barrier ();   /* the flag before the queue entry the drain pops */
 		(void) wj_reemit_enqueue (desc_id, TRUE);
 		mono_atomic_inc_i64 (&mono_wasm_jit_cha_deopt_n [4]);
@@ -3667,7 +3667,7 @@ mono_wasm_jit_cha_retired_reemit (gpointer imethod)
 		InterpMethod *rim = (InterpMethod *) mono_wasm_jit_desc_logical_imethod (desc_id);
 		if (!rim || mono_wasm_jit_method_known_dead ((MonoMethod *) rim, -1))   /* the freed set keys InterpMethods too */
 			rim = im;   /* running, so alive */
-		rim->wasm_jit_reemit_required = 1;
+		rim->wasm_jit_reemit_required = WJ_REEMIT_REQ_PRESERVING;   /* the old guard takes its slow path: correct */
 		mono_memory_barrier ();   /* the flag before the queue entry the drain pops */
 		(void) wj_reemit_enqueue (desc_id, TRUE);
 		mono_atomic_inc_i64 (&mono_wasm_jit_cha_retired_n [2]);
@@ -4686,11 +4686,13 @@ wasm_jit_compile_publish (InterpMethod *im, MonoWasmJitResult *out, gboolean ree
 	r.body_epoch = snap_epoch;
 	r.t2_refresh = -9;
 	if (reemit && r.e_slot > 0 && r.desc_id > 0) {
-		extern int mono_wasm_jit_refresh_batch (int desc_id, void **out_bytes, int *out_len, gboolean allow_defer);
+		extern int mono_wasm_jit_refresh_batch (int desc_id, void **out_bytes, int *out_len, int allow_defer);
 		void *batch_bytes = NULL;
 		int batch_len = 0;
-		/* a body swap (reemit_required) is never deferred: a hook may be waiting on it (MONO_WASM_JIT_REFRAME_MS) */
-		int br = mono_wasm_jit_refresh_batch (r.desc_id, &batch_bytes, &batch_len, !im->wasm_jit_reemit_required);
+		/* An optional re-emission may wait MONO_WASM_JIT_REFRAME_MS for its group's re-frame (1), a behaviour-preserving
+		 * required one MONO_WASM_JIT_REFRAME_REQ_MS (2); a hook is never deferred (0): it may be waiting on the re-frame. */
+		int defer = !im->wasm_jit_reemit_required ? 1 : im->wasm_jit_reemit_required == WJ_REEMIT_REQ_PRESERVING ? 2 : 0;
+		int br = mono_wasm_jit_refresh_batch (r.desc_id, &batch_bytes, &batch_len, defer);
 		r.t2_refresh = br;   /* R337 */
 		if (br == -2) {
 			/* MONO_WASM_JIT_REFRAME_MS: deferred to the group's next re-frame (mono_wasm_jit_refresh_batch). The new body is
@@ -5047,7 +5049,8 @@ wj_reemit_drain_one (void)
 	if (im && im->wasm_jit_reemit_required) {
 		InterpMethod *cur = interp_imethod_current (im, TRUE);
 		if (cur != im) {
-			cur->wasm_jit_reemit_required = 1;
+			if (!cur->wasm_jit_reemit_required || im->wasm_jit_reemit_required == WJ_REEMIT_REQ_HOOK)
+				cur->wasm_jit_reemit_required = im->wasm_jit_reemit_required;   /* the stronger request wins */
 			im->wasm_jit_reemit_required = 0;
 			im = cur;
 			mono_wasm_jit_counters [WJC_REEMIT_FOLLOWED]++;
@@ -5153,6 +5156,11 @@ wj_reemit_drain_one (void)
 	}
 	if (deferred) {
 		mono_wasm_jit_counters [WJC_REEMIT_DEFERRED]++;
+		/* MONO_WASM_JIT_REFRAME_REQ_MS: a behaviour-preserving request is satisfied by the group's coming re-frame, which
+		 * installs the body this compile registered. Left set, the flag would turn this method's later optional requests
+		 * into required ones (the broker drops those with MONO_WASM_JIT_REEMIT=0). A swap after this one sets its own. */
+		if (im->wasm_jit_reemit_required == WJ_REEMIT_REQ_PRESERVING)
+			im->wasm_jit_reemit_required = 0;
 		goto out;
 	}
 	if (r == WASM_JIT_COMPILE_BUSY) {
@@ -5333,7 +5341,22 @@ wj_reemit_flush (void)
 		if (n == 0)
 			return 1;
 	}
-	if (mono_wasm_jit_rendezvous (wj_reemit_batch, n)) {
+	/* MONO_WASM_JIT_DRAIN_HOT: a batch is prompt only if it carries a hook's body (WJ_REEMIT_REQ_HOOK); everything else
+	 * it can hold -- B4 groups and re-frames, profile re-emissions, generation-2 relinks, CHA re-emissions -- leaves a
+	 * correct body behind (mini-wasm-publish.inc, WJ_RV_PROMPT). The hook's own publication (mono_wasm_jit_hook_publish)
+	 * is always prompt. */
+	int rv_prompt = 0;
+	{
+		int i;
+		for (i = 0; i < n && !rv_prompt; ++i) {
+			InterpMethod *im = (InterpMethod *) mono_wasm_jit_desc_logical_imethod (wj_reemit_batch [i]);
+			if (im && (im->wasm_jit_reemit_required == WJ_REEMIT_REQ_HOOK ||
+			           interp_imethod_current (im, TRUE)->wasm_jit_reemit_required == WJ_REEMIT_REQ_HOOK))
+				rv_prompt = 1;
+		}
+	}
+	extern gint32 mono_wasm_jit_rendezvous_kind (const int *descs, int n, int prompt);
+	if (mono_wasm_jit_rendezvous_kind (wj_reemit_batch, n, rv_prompt) > 0) {
 		int i;
 		mono_wasm_jit_add (WJC_REEMIT_REPUBLISHED, n);
 		/* A semantic replacement remains mandatory until its generation is globally visible. Clearing

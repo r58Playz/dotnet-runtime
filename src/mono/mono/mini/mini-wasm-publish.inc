@@ -33,7 +33,13 @@ typedef struct {
 	gint32  epoch;
 	gint32  n;
 	gint32 *desc;     /* owned, never freed */
+	gint32  prompt;   /* WJ_RV_PROMPT: every thread that had a member installed adopts it at once (wj_drain_defer) */
 } WjRendezvous;
+/* A publication whose displaced bodies are NOT still correct: a hook (detour or Undo) and anything compiled for one. Every
+ * other publication replaces a body by one of the same behaviour (a B4 group or re-frame, an IKVM generation-2 relink,
+ * a CHA re-emission: tiering.c "merely SLOWER", CHA_DEP's word checks), so a thread may keep the old one
+ * (MONO_WASM_JIT_DRAIN_HOT). Unknown callers get PROMPT. */
+#define WJ_RV_PROMPT 1
 
 /* CHUNKED, AND BOUNDED ONLY IN PRINCIPLE (plan H3). One 4,096-entry array used to be the whole log, and its
  * exhaustion was a latch refusing every later publication: past it a body swap never reached another worker's
@@ -160,6 +166,67 @@ static __thread gint32 wj_pub_reraise;
 #define WJ_ACT_LOOP_SAMPLE 0x100
 static __thread int wj_sample_defer;   /* loop polls a pending sample request has survived; see the poll */
 static volatile double wj_edge_tick_ms;   /* emscripten_get_now () at the last sampling tick */
+
+/*
+ * IS THIS THREAD RUNNING JIT CODE? (MONO_WASM_JIT_DRAIN_HOT, mini-wasm.c.) The sampler raises WJ_ACT_SAMPLE on every
+ * worker each tick; a thread that takes it at a poll within 2 ms of the tick was running JIT code then -- the sampler's
+ * own "only a thread that was already running" rule. Ticks answered are counted in ~1 s windows (this one and the last),
+ * so a thread woken once from a long wait is not hot, and one that runs JIT code a few percent of the time is.
+ */
+static __thread double wj_act_last;     /* the last tick answered (its emscripten_get_now) */
+static __thread double wj_act_win;      /* the current window's start */
+static __thread gint32 wj_act_n, wj_act_prev;   /* ticks answered in this window, in the last */
+
+/*
+ * GROUPS THIS THREAD KEPT THE OLD BODIES OF (wj_drain_defer), as each one's logged representative. Bounded: past it a
+ * thread adopts at once, as before. Adopted in slices (wj_drain_slice) at ticks this thread answers, at most one slice
+ * every MONO_WASM_JIT_DRAIN_PACE_MS. Per pthread, and a reused worker's next pthread starts empty with its table reset
+ * (mono_jiterp_wasm_jit_worker_reuse).
+ */
+/* What the current drain did, for its slow-drain line: [0] descriptors adopted at once from a prompt publication, [1] from
+ * a non-prompt one (not deferrable here: state, slots or a full list), [2] groups listed, [3] descriptors skipped (never
+ * installed here), [4] slice groups adopted, [5] slice ms, [6] retry-list admissions, [7] the most modules one prefetch
+ * admission instantiated, [8] the most one slice's group admission did. Reset as the drain starts. */
+static __thread gint64 wj_dr [9];
+#define WJ_DFR_MAX 1024
+static __thread gint32 wj_dfr [WJ_DFR_MAX];
+static __thread gint32 wj_dfr_n;
+static __thread double wj_dfr_last;     /* the last slice */
+static __thread gboolean wj_dfr_due;    /* a slice is owed at this thread's next drain */
+
+static __thread double wj_act_tick_seen;   /* the tick last looked at, so each one counts once */
+
+static gboolean
+wj_thread_hot (double now)
+{
+	extern int mono_wasm_jit_drain_hot;
+	if (mono_wasm_jit_drain_hot <= 0 || wj_edge_tick_ms <= 0)
+		return TRUE;   /* deferral off, or no sampler: every thread adopts at once */
+	return now - wj_act_last <= 1000.0 && wj_act_n + wj_act_prev >= mono_wasm_jit_drain_hot;
+}
+
+/* At a poll that saw WJ_ACT_SAMPLE: count the tick if this thread took it within 2 ms, and owe a slice if one is due. */
+static void
+wj_note_tick (void)
+{
+	extern int mono_wasm_jit_drain_pace_ms;
+	double t = wj_edge_tick_ms, now;
+	if (t == wj_act_tick_seen)
+		return;
+	wj_act_tick_seen = t;
+	now = emscripten_get_now ();
+	if (now - t > 2.0)
+		return;
+	if (now - wj_act_win >= 1000.0) {
+		wj_act_prev = now - wj_act_win < 2000.0 ? wj_act_n : 0;
+		wj_act_n = 0;
+		wj_act_win = now;
+	}
+	wj_act_n++;
+	wj_act_last = now;
+	if (wj_dfr_n > 0 && now - wj_dfr_last >= (double) mono_wasm_jit_drain_pace_ms && wj_thread_hot (now))
+		wj_dfr_due = TRUE;   /* taken by the drain this poll runs next */
+}
 #define WJ_WORKER_MAX 1024
 /* ONE WORD PER CACHE LINE (plan2x F5). Other threads write these words -- the sampling timer raises a bit on every
  * worker, each owner clears its own -- and packed 16 to a line, every such write invalidated the line under the
@@ -279,21 +346,403 @@ mono_wasm_jit_rendezvous_exhausted (void)
  */
 void mono_wasm_jit_rendezvous_drain (void);
 static void wj_rendezvous_drain_body (void);
+
+/* Carry DESC_ID on this thread's retry list (the walk's refusal path). FALSE = the list is full. */
+static gboolean
+wj_rv_retry_add (int desc_id)
+{
+	int k;
+	for (k = 0; k < wj_rv_retry_n; ++k)
+		if (wj_rv_retry [k] == desc_id)
+			return TRUE;
+	if (wj_rv_retry_n >= WJ_RV_RETRY_MAX)
+		return FALSE;
+	wj_rv_retry_tries [wj_rv_retry_n] = 0;
+	wj_rv_retry [wj_rv_retry_n++] = desc_id;
+	return TRUE;
+}
+
+/*
+ * KEEP THIS THREAD'S BODIES FOR A NON-PROMPT PUBLICATION of DESC_ID's group (MONO_WASM_JIT_DRAIN_HOT, WJ_RV_PROMPT), and
+ * list the group for a later slice. Each member this thread has admitted (state 2) with both slots installed has the new
+ * generation recorded as seen, so admission's fast path keeps answering "callable" for the body in its slots, which is a
+ * correct body of the same method (WJ_RV_PROMPT's argument; a caller compiled against the new one relies on nothing the
+ * old lacks: no_gc never goes 0 -> 1 on a re-registration, and an f-slot's type follows the method's signature), and is
+ * flagged (wj_desc_dfr) so an admission walk that reaches it as a dependency leaves it there (wj_walk_keep_deferred). A member
+ * not installed here stays untried, and admitting it later instantiates the CURRENT group, as for any thread. FALSE = adopt
+ * now, as before: the list is full, the entry is orphaned or hooked, it is not a plain admitted body here, or its
+ * publication was mid-replacement.
+ */
+static gboolean
+wj_drain_defer (int desc_id, WjRegEntry *re)
+{
+	extern gint64 mono_wasm_jit_drain_n [10];
+	WjBatchDesc *batch = NULL;
+	void *bytes;
+	int len, k;
+	WjDepSet *ds;
+	guint32 payload;
+	if (wj_dfr_n >= WJ_DFR_MAX) {
+		mono_atomic_inc_i64 (&mono_wasm_jit_drain_n [4]);
+		return FALSE;
+	}
+	if (re->orphaned || re->hooked || desc_id >= wj_desc_state_cap || wj_desc_state [desc_id] == 1 ||
+	    wj_desc_state [desc_id] == 3 || !wj_slot_is_installed (re->e) || !wj_slot_is_installed (re->f))
+		return FALSE;
+	if (wj_desc_state [desc_id] != 2) {
+		/* Installed (an install walk's, or a downgraded admission) but not admitted here: its slots keep the body they
+		 * hold, as for any listed member, and nothing is recorded as seen -- admission's fast path must not take it for
+		 * admitted. Adopting it at once admitted its whole closure in one go (1,010-1,153 modules on the N6000, gP1). */
+		for (k = 0; k < wj_dfr_n; ++k)
+			if (wj_dfr [k] == desc_id)
+				break;
+		if (k == wj_dfr_n)
+			wj_dfr [wj_dfr_n++] = desc_id;
+		return TRUE;
+	}
+	wj_reg_read_enter ();   /* re->batch is retireable */
+	if (!wj_pub_snapshot2 (re, &batch, &bytes, &len, &ds, &payload)) {
+		wj_reg_read_leave ();
+		return FALSE;
+	}
+	if (batch) {
+		for (k = 0; k < batch->n; ++k) {
+			int m = batch->desc [k];
+			WjRegEntry *mre = (m > 0 && m <= wj_reg_n) ? wj_reg_at (m - 1) : NULL;
+			if (mre && m < wj_desc_state_cap && wj_desc_state [m] == 2 &&
+			    wj_slot_is_installed (mre->e) && wj_slot_is_installed (mre->f)) {
+				wj_desc_generation [m] = mre->generation;
+				wj_desc_dfr [m] = 1;
+			}
+		}
+	} else {
+		wj_desc_generation [desc_id] = re->generation;
+		wj_desc_dfr [desc_id] = 1;
+	}
+	wj_reg_read_leave ();
+	for (k = 0; k < wj_dfr_n; ++k)
+		if (wj_dfr [k] == desc_id)
+			break;
+	if (k == wj_dfr_n)
+		wj_dfr [wj_dfr_n++] = desc_id;
+	return TRUE;
+}
+
+/* MONO_WASM_JIT_DRAIN_PREFETCH: the slice's admission of a listed group, split at whole admissions. Admitting a group needs
+ * the union of its members' closures on this thread, and a consolidated group (up to 1,024 members, every thread's hot
+ * methods) reaches far more than the thread has ever run: one such adoption instantiated 458-940 modules (9-30 of them
+ * groups) in 155-534 ms on the desktop E-cores (2026-12-20, kN3), and 1-2.5 s on the N6000. So the dependencies this
+ * thread has not admitted are admitted first, bottom-up (a depth-first walk that admits a node after its own unadmitted
+ * dependencies), one COMPLETE mono_wasm_jit_admit at a time, and the slice stops between two of them once DEADLINE has
+ * passed. Stopping there is safe where stopping inside admission's walk is not: each admit leaves its whole closure
+ * installed and published (that walk installs a batch before its later siblings' dependencies, which is sound only
+ * because the thread runs no JIT code until the walk ends). The walk reads depsets only to ORDER admissions; admit
+ * re-resolves everything. A refused admit is left to the group's own admission, which then refuses as before. TRUE = the
+ * group's dependencies are admitted (or the walk gave up on ordering: past WJ_PF_MAX_NODES), so the group may be admitted
+ * now; FALSE = the deadline passed first, and the group stays listed. *ADMITS counts admissions made. */
+#define WJ_PF_MAX_NODES 65536
+typedef struct { gint32 d; guint32 gen; gint32 state; } WjPfMark;   /* state 1 expanded (on the path), 2 done */
+static __thread gint32 *wj_pf_stack;
+static __thread int wj_pf_cap;
+static __thread WjPfMark *wj_pf_marks;
+static __thread int wj_pf_marks_cap;   /* a power of two */
+static __thread guint32 wj_pf_gen;
+
+static gboolean
+wj_pf_admitted_here (int d)
+{
+	WjRegEntry *re = (d > 0 && d <= wj_reg_n) ? wj_reg_at (d - 1) : NULL;
+	if (!re)
+		return TRUE;   /* nothing to order */
+	return d < wj_desc_state_cap && wj_desc_state [d] == 2 && wj_desc_generation [d] == re->generation;
+}
+
+/* d's mark in this walk generation, inserted (state 0) if absent. Open addressing; an entry of an older generation reads
+ * empty, and within a generation entries are only added, so a probe never passes an older entry before reaching its key.
+ * NULL when the walk has marked WJ_PF_MAX_NODES nodes. */
+static WjPfMark *
+wj_pf_mark (int d, int *nmarked)
+{
+	int i, mask;
+	if ((*nmarked + 1) * 2 > wj_pf_marks_cap) {
+		int ocap = wj_pf_marks_cap, k;
+		WjPfMark *old = wj_pf_marks;
+		if (*nmarked >= WJ_PF_MAX_NODES)
+			return NULL;
+		wj_pf_marks_cap = ocap ? ocap * 2 : 1024;
+		wj_pf_marks = g_new0 (WjPfMark, wj_pf_marks_cap);
+		mask = wj_pf_marks_cap - 1;
+		for (k = 0; k < ocap; ++k)
+			if (old [k].d && old [k].gen == wj_pf_gen) {
+				for (i = (int) (((guint32) old [k].d * 2654435761u) & (guint32) mask); wj_pf_marks [i].d; i = (i + 1) & mask)
+					;
+				wj_pf_marks [i] = old [k];
+			}
+		g_free (old);
+	}
+	mask = wj_pf_marks_cap - 1;
+	for (i = (int) (((guint32) d * 2654435761u) & (guint32) mask); ; i = (i + 1) & mask) {
+		WjPfMark *m = &wj_pf_marks [i];
+		if (!m->d || m->gen != wj_pf_gen) {
+			m->d = d;
+			m->gen = wj_pf_gen;
+			m->state = 0;
+			(*nmarked)++;
+			return m;
+		}
+		if (m->d == d)
+			return m;
+	}
+}
+
+static void
+wj_pf_push (int d, int *sp)
+{
+	if (*sp >= wj_pf_cap) {
+		wj_pf_cap = wj_pf_cap ? wj_pf_cap * 2 : 256;
+		wj_pf_stack = (gint32 *) g_realloc (wj_pf_stack, sizeof (gint32) * (gsize) wj_pf_cap);
+	}
+	wj_pf_stack [(*sp)++] = d;
+}
+
+/* Push d's unadmitted dependencies (its batch siblings' too: admission needs the union) that are not done or on the path.
+ * A dependency already on the stack below but not yet expanded is pushed AGAIN, so it is admitted before d; its lower
+ * copy then reads done. Order only. FALSE = the walk outgrew WJ_PF_MAX_NODES. */
+static gboolean
+wj_pf_expand (int d, int *sp, int *nmarked)
+{
+	WjRegEntry *re = (d > 0 && d <= wj_reg_n) ? wj_reg_at (d - 1) : NULL;
+	WjBatchDesc *b = NULL;
+	void *bytes;
+	int len, k, n;
+	WjDepSet *ds = NULL;
+	guint32 payload;
+	gboolean ok = TRUE;
+	if (!re)
+		return TRUE;
+	wj_reg_read_enter ();   /* re->batch is retireable */
+	if (wj_pub_snapshot2 (re, &b, &bytes, &len, &ds, &payload)) {
+		n = b ? b->n : 1;
+		for (k = 0; k < n && ok; ++k) {
+			int m = b ? b->desc [k] : d, i;
+			WjRegEntry *mre = (m > 0 && m <= wj_reg_n) ? wj_reg_at (m - 1) : NULL;
+			WjDepSet *mds = ds;
+			if (b) {
+				WjBatchDesc *mb = NULL;
+				mds = NULL;
+				if (!mre || !wj_pub_snapshot (mre, &mb, &bytes, &len, &mds) || mb != b)
+					continue;
+			}
+			for (i = 0; mds && i < mds->n; ++i) {
+				int x;
+				WjPfMark *xm;
+				if (wj_lazy_is_pool_slot (mds->slot [i]) && !wj_lazy_dep_needs_real (mds->slot [i]))
+					continue;                   /* the stub, as admission treats it */
+				x = wj_desc_for_fslot (mds->slot [i]);
+				if (x <= 0 || x == d || wj_pf_admitted_here (x))
+					continue;
+				if (b) {   /* a sibling is admitted with the group itself */
+					WjRegEntry *xre = wj_reg_at (x - 1);
+					if (xre && xre->batch == b)
+						continue;
+				}
+				if (!(xm = wj_pf_mark (x, nmarked))) {
+					ok = FALSE;
+					break;
+				}
+				if (xm->state == 0)
+					wj_pf_push (x, sp);
+			}
+		}
+	}
+	wj_reg_read_leave ();
+	return ok;
+}
+
+static gboolean
+wj_drain_prefetch (int d, double deadline, int *admits)
+{
+	extern gint64 mono_wasm_jit_drain_n [10];
+	int sp = 0, nmarked = 0;
+	if (++wj_pf_gen == 0)
+		wj_pf_gen = 1;
+	wj_pf_push (d, &sp);
+	while (sp > 0) {
+		int x = wj_pf_stack [sp - 1];
+		WjPfMark *xm = wj_pf_mark (x, &nmarked);
+		if (!xm)
+			return TRUE;                    /* too large to order: the group's own admission takes the rest */
+		if (xm->state == 2) {
+			--sp;                           /* a lower copy of something admitted meanwhile */
+			continue;
+		}
+		if (xm->state == 0) {
+			xm->state = 1;
+			if (!wj_pf_expand (x, &sp, &nmarked))   /* may move wj_pf_stack and wj_pf_marks: xm is not used after */
+				return TRUE;
+			continue;
+		}
+		/* on top with state 1: everything pushed above it is done */
+		--sp;
+		xm->state = 2;
+		if (x == d)
+			break;                          /* the group itself: the caller admits it */
+		if (wj_pf_admitted_here (x))
+			continue;                       /* admitted with something else meanwhile */
+		if (*admits > 0 && emscripten_get_now () >= deadline) {
+			mono_atomic_inc_i64 (&mono_wasm_jit_drain_n [9]);
+			return FALSE;
+		}
+		(*admits)++;
+		{
+			gint64 n0 = wj_inst_acc [0];
+			(void) mono_wasm_jit_admit (x);    /* complete, or refused: either way consistent */
+			if (wj_inst_acc [0] - n0 > wj_dr [7])
+				wj_dr [7] = wj_inst_acc [0] - n0;
+		}
+	}
+	return TRUE;
+}
+
+/* One slice of the listed groups (wj_note_tick owes it): adopt them, newest listing first -- admission installs the
+ * CURRENT group whatever the order, as for the retry list -- until MONO_WASM_JIT_DRAIN_BUDGET_MS (at least one). A
+ * refusal goes to the retry list; with that full, the thread keeps its old bodies. */
+static void
+wj_drain_slice (void)
+{
+	extern int mono_wasm_jit_drain_budget_ms, mono_wasm_jit_drain_prefetch;
+	extern gint64 mono_wasm_jit_drain_n [10];
+	double t0 = emscripten_get_now ();
+	wj_dfr_due = FALSE;
+	wj_dfr_last = t0;
+	mono_atomic_inc_i64 (&mono_wasm_jit_drain_n [7]);
+	int admits = 0;
+	double deadline = t0 + (double) mono_wasm_jit_drain_budget_ms;
+	while (wj_dfr_n > 0) {
+		int d = wj_dfr [wj_dfr_n - 1];
+		WjRegEntry *re = (d > 0 && d <= wj_reg_n) ? wj_reg_at (d - 1) : NULL;
+		if (!re || re->orphaned) {
+			--wj_dfr_n;
+			continue;
+		}
+		if (mono_wasm_jit_drain_prefetch && mono_wasm_jit_drain_budget_ms > 0 && !wj_drain_prefetch (d, deadline, &admits))
+			break;                            /* stays listed: the next slice continues its closure */
+		if (admits > 0 && mono_wasm_jit_drain_budget_ms > 0 && emscripten_get_now () >= deadline)
+			break;                            /* its dependencies took this slice; the group itself is the next one's */
+		--wj_dfr_n;
+		/* as the walk does before its admit: state 2 at a matching generation would short-circuit the install */
+		if (d < wj_desc_state_cap && wj_desc_state [d] == 2)
+			wj_desc_state [d] = 0;
+		wj_dr [4]++;
+		admits++;
+		gint64 gn0 = wj_inst_acc [0];
+		gboolean gok = mono_wasm_jit_admit (d);
+		if (wj_inst_acc [0] - gn0 > wj_dr [8])
+			wj_dr [8] = wj_inst_acc [0] - gn0;
+		if (gok) {
+			mono_atomic_inc_i64 (&mono_wasm_jit_drain_n [2]);
+		} else {
+			mono_atomic_inc_i64 (&mono_wasm_jit_drain_n [3]);
+			(void) wj_rv_retry_add (d);
+		}
+		if (mono_wasm_jit_drain_budget_ms > 0 && emscripten_get_now () - t0 >= (double) mono_wasm_jit_drain_budget_ms)
+			break;
+	}
+	wj_dr [5] += (gint64) (emscripten_get_now () - t0);
+}
 /* M73/M74 instrument: consolidated runs stall GC stop-the-world for 0.6-1.1 s right after a large group's re-frame; the
  * workers adopt it here, at a poll, and do not answer a suspend meanwhile. Ungated, rare: a drain of 150 ms or more. */
+/* MONO_WASM_JIT_WORKER_GC (mini-wasm.c): the full GC, timed; -1 = no gc() on this page. */
+EM_JS (int, wj_js_worker_gc, (void), {
+	if (typeof globalThis.gc !== "function")
+		return -1;
+	var t0 = performance.now ();
+	globalThis.gc ();
+	return Math.round ((performance.now () - t0) * 1000);
+});
+
+static gint64 wj_wgc_n [3];   /* GCs run, their total us, threads with no gc() */
+static __thread gint64 wj_wgc_last;
+
+static void
+wj_worker_gc (gint64 now)
+{
+	extern int mono_wasm_jit_worker_gc_s;
+	if (!wj_wgc_last) {
+		wj_wgc_last = now;
+		return;
+	}
+	if (now - wj_wgc_last < (gint64) mono_wasm_jit_worker_gc_s * 1000)
+		return;
+	wj_wgc_last = now;
+	int us;
+	{
+		WJ_JS_BLOCKING_BEGIN (cookie, sd, entered);
+		us = wj_js_worker_gc ();
+		WJ_JS_BLOCKING_END (cookie, sd, entered);
+	}
+	if (us < 0) {
+		mono_atomic_inc_i64 (&wj_wgc_n [2]);
+		return;
+	}
+	gint64 n = mono_atomic_inc_i64 (&wj_wgc_n [0]);
+	mono_atomic_add_i64 (&wj_wgc_n [1], us);
+	if (n <= 64 || n % 64 == 0)
+		printf ("[wasm-jit workergc] gc #%lld on thread 0x%x: %d us; total %lld GCs, %lld ms\n", (long long) n,
+			(unsigned) (gsize) mono_native_thread_id_get (), us, (long long) n, (long long) (wj_wgc_n [1] / 1000));
+}
+
 void
 mono_wasm_jit_rendezvous_drain (void)
 {
-	if (G_LIKELY (wj_local_epoch == wj_global_epoch && wj_rv_retry_n == 0))
+	extern gint64 mono_wasm_jit_drain_n [10];
+	if (G_LIKELY (wj_local_epoch == wj_global_epoch && wj_rv_retry_n == 0 && !wj_dfr_due))
 		return;
+	if (wj_draining)
+		return;   /* nested (an instantiate's GC-safe exit inside this thread's drain): the body would return too */
 	gint64 t0 = mono_msec_ticks ();
+	gint64 inst0 [4];
+	memcpy (inst0, wj_inst_acc, sizeof (inst0));
+	memset (wj_dr, 0, sizeof (wj_dr));
 	wj_rendezvous_drain_body ();
 	gint64 dt = mono_msec_ticks () - t0;
+	mono_atomic_inc_i64 (&mono_wasm_jit_drain_n [5]);
+	if (dt > 0)
+		mono_atomic_add_i64 (&mono_wasm_jit_drain_n [6], dt);
+	{   /* MONO_WASM_JIT_DRAIN_HOT: ungated, at most every 30 s */
+		static gint64 last_print;
+		gint64 lp = last_print, now = t0 + dt;
+		if (now - lp >= 30000 && mono_atomic_cas_i64 (&last_print, now, lp) == lp) {
+			extern int mono_wasm_jit_drain_hot, mono_wasm_jit_drain_budget_ms;
+			printf ("[wasm-jit drain] drains %lld taking %lld ms over every thread; groups kept on a cold thread %lld, "
+				"listed on a hot thread %lld, adopted later %lld (refused %lld) in %lld slices, list full %lld; "
+				"dependencies left on a kept body %lld; slices stopped inside a closure %lld (DRAIN_HOT=%d, BUDGET_MS=%d)\n",
+				(long long) mono_wasm_jit_drain_n [5], (long long) mono_wasm_jit_drain_n [6],
+				(long long) mono_wasm_jit_drain_n [0], (long long) mono_wasm_jit_drain_n [1],
+				(long long) mono_wasm_jit_drain_n [2], (long long) mono_wasm_jit_drain_n [3],
+				(long long) mono_wasm_jit_drain_n [7], (long long) mono_wasm_jit_drain_n [4],
+				(long long) mono_wasm_jit_drain_n [8], (long long) mono_wasm_jit_drain_n [9],
+				mono_wasm_jit_drain_hot, mono_wasm_jit_drain_budget_ms);
+		}
+	}
+	{
+		extern int mono_wasm_jit_worker_gc_s;
+		if (G_UNLIKELY (mono_wasm_jit_worker_gc_s > 0))
+			wj_worker_gc (t0 + dt);
+	}
 	if (dt >= 150) {
 		static gint32 nslow;
-		if (mono_atomic_inc_i32 (&nslow) <= 64)
-			printf ("[wasm-jit slowinst] rendezvous drain: %lld ms on thread 0x%x (epoch %d)\n", (long long) dt,
-				(unsigned) (gsize) mono_native_thread_id_get (), (int) wj_local_epoch);
+		if (mono_atomic_inc_i32 (&nslow) <= 256)
+			printf ("[wasm-jit slowinst] rendezvous drain: %lld ms on thread 0x%x (epoch %d): adopted at once %lld prompt + "
+				"%lld not, listed %lld, skipped %lld, retried %lld; slices adopted %lld groups in %lld ms (largest admission: "
+				"%lld modules for a dependency, %lld for a group); instantiated %lld modules (%lld groups, %lld members) in "
+				"%lld ms\n", (long long) dt,
+				(unsigned) (gsize) mono_native_thread_id_get (), (int) wj_local_epoch,
+				(long long) wj_dr [0], (long long) wj_dr [1], (long long) wj_dr [2], (long long) wj_dr [3], (long long) wj_dr [6],
+				(long long) wj_dr [4], (long long) wj_dr [5], (long long) wj_dr [7], (long long) wj_dr [8],
+				(long long) (wj_inst_acc [0] - inst0 [0]),
+				(long long) (wj_inst_acc [1] - inst0 [1]), (long long) (wj_inst_acc [3] - inst0 [3]),
+				(long long) (wj_inst_acc [2] - inst0 [2]));
 	}
 }
 /* MONO_WASM_JIT_MODFREE_GC (mini-wasm.c), AN INSTRUMENT: after a drain that adopted a publication (and at pthread
@@ -320,12 +769,17 @@ wj_modfree_gc (void)
 static void
 wj_rendezvous_drain_body (void)
 {
+	extern int mono_wasm_jit_drain_hot;
+	extern gint64 mono_wasm_jit_drain_n [10];
 	gint32 target, i, completed;
 	gboolean pin = FALSE;
 	int k, rounds = 0;
+	/* MONO_WASM_JIT_DRAIN_HOT: decided at this drain's first non-prompt entry. -1 undecided, 0 adopt at once (DRAIN_HOT=0),
+	 * 1 this thread is not running JIT code (keep, list), 2 it is (list now, adopt by slices from the end of this drain) */
+	int dfr_mode = -1;
 
 	target = wj_global_epoch;
-	if (G_LIKELY (wj_local_epoch == target && wj_rv_retry_n == 0))
+	if (G_LIKELY (wj_local_epoch == target && wj_rv_retry_n == 0 && !wj_dfr_due))
 		return;
 	if (wj_draining)
 		return;
@@ -347,6 +801,7 @@ again:
 	 * "re-admit this descriptor", and admit resolves against the registry's CURRENT generation, so the
 	 * later state is what it installs whichever order they are tried in. */
 	for (k = 0; k < wj_rv_retry_n; ) {
+		wj_dr [6]++;
 		if (mono_wasm_jit_admit (wj_rv_retry [k])) {
 			mono_wasm_jit_counters [WJC_RV_RETRY_OK]++;
 			wj_rv_retry [k] = wj_rv_retry [--wj_rv_retry_n];
@@ -437,6 +892,7 @@ again:
 					wj_desc_generation [desc_id] = re->generation;
 				}
 				mono_wasm_jit_counters [WJC_RV_DRAIN_SKIPPED]++;
+				wj_dr [3]++;
 				continue;
 			}
 			/* DO NOT CLEAR THE INSTALLED BITS.
@@ -452,6 +908,21 @@ again:
 			 * And the clear is not needed: the rendezvous has already bumped re->generation, and
 			 * wj_admit_install_only re-instantiates whenever the recorded generation differs, regardless
 			 * of the installed bits. It bought nothing and cost the window. */
+			/* MONO_WASM_JIT_DRAIN_HOT: a non-prompt publication need not be adopted now. Every group of it is listed
+			 * (wj_drain_defer) BEFORE any is adopted, so an adoption's admission walk leaves the others on the bodies
+			 * this thread has (wj_walk_keep_deferred) instead of installing them as dependencies. A thread not running
+			 * JIT code stops there; one that is adopts the list in DRAIN_BUDGET_MS slices, the first at this drain's end. */
+			if (!rv->prompt && mono_wasm_jit_drain_hot > 0 && wj_edge_tick_ms > 0) {   /* no sampler: adopt at once */
+				if (dfr_mode < 0)
+					dfr_mode = wj_thread_hot (emscripten_get_now ()) ? 2 : 1;
+				if (wj_drain_defer (desc_id, re)) {
+					wj_dr [2]++;
+					mono_atomic_inc_i64 (&mono_wasm_jit_drain_n [dfr_mode == 1 ? 0 : 1]);
+					if (dfr_mode == 2)
+						wj_dfr_due = TRUE;   /* the slice after the acknowledgement below */
+					continue;
+				}
+			}
 			/* THE STATE MUST NOT OUTLIVE THE BITS WE JUST CLEARED. admit's fast path returns 1 on
 			 * `state == 2 && generation matches` WITHOUT consulting the liveness bitmap, so if this
 			 * thread lazily admitted the descriptor after the rendezvous bumped re->generation but before
@@ -462,6 +933,7 @@ again:
 				wj_desc_state [desc_id] = 0;
 				mono_wasm_jit_counters [WJC_RV_DRAIN_REFRESH_FORCED]++;
 			}
+			wj_dr [rv->prompt ? 0 : 1]++;
 			if (mono_wasm_jit_admit (desc_id))
 				mono_wasm_jit_counters [WJC_RV_DRAIN_SLOT]++;
 			else {
@@ -509,6 +981,9 @@ again:
 	/* H6: acknowledged only with nothing owed -- a hook's restub that has to be retried has not happened here. */
 	if (wj_my_ack && wj_rv_retry_n == 0)
 		mono_atomic_store_i32 (wj_my_ack, wj_local_epoch);
+	/* MONO_WASM_JIT_DRAIN_HOT: a slice of the kept groups, after the acknowledgement (they are no hook's business) */
+	if (!pin && wj_dfr_due)
+		wj_drain_slice ();
 	wj_draining = 0;
 	wj_mod_note_drain ();
 	wj_modfree_gc ();
@@ -543,6 +1018,8 @@ mono_wasm_jit_safepoint_poll (void)
 	gint32 was = 0;
 	if (wj_my_action && wj_my_action != &wj_worker_action_overflow)
 		was = mono_atomic_xchg_i32 (wj_my_action, 0);
+	if (was & WJ_ACT_SAMPLE)
+		wj_note_tick ();   /* MONO_WASM_JIT_DRAIN_HOT: is this thread running JIT code */
 
 	/* The GC bit only (MONO_POLLING_GC): the word's other bit is the hook doorbell (H6), which is for code that does
 	 * not read this per-worker word; here the drain below answers it, and re-raising WJ_ACT_GC for it would send every
@@ -753,6 +1230,7 @@ mono_wasm_jit_safepoint_poll_entry (void)
 	if (wj_my_action && wj_my_action != &wj_worker_action_overflow &&
 	    (mono_atomic_load_i32 (wj_my_action) & WJ_ACT_SAMPLE)) {
 		gint32 old;
+		wj_note_tick ();
 		do {
 			old = mono_atomic_load_i32 (wj_my_action);
 		} while ((old & WJ_ACT_SAMPLE) && mono_atomic_cas_i32 (wj_my_action, old & ~WJ_ACT_SAMPLE, old) != old);
@@ -784,6 +1262,7 @@ mono_wasm_jit_safepoint_poll_t2 (gpointer imethod)
 	if (wj_my_action && wj_my_action != &wj_worker_action_overflow) {
 		gint32 cur = mono_atomic_load_i32 (wj_my_action), old;
 		if (cur & WJ_ACT_SAMPLE) {
+			wj_note_tick ();
 			do {
 				old = mono_atomic_load_i32 (wj_my_action);
 			} while ((old & WJ_ACT_SAMPLE) && mono_atomic_cas_i32 (wj_my_action, old & ~WJ_ACT_SAMPLE, old) != old);
@@ -897,16 +1376,24 @@ mono_wasm_jit_edge_dump (void)
  * mono_wasm_jit_register and mono_wasm_jit_batch_bind use, for the same reason.
  */
 gint32 mono_wasm_jit_rendezvous_epoch (const int *descs, int n);
+gint32 mono_wasm_jit_rendezvous_kind (const int *descs, int n, int prompt);
 int mono_wasm_jit_rendezvous (const int *descs, int n);
 int
 mono_wasm_jit_rendezvous (const int *descs, int n)
 {
-	return mono_wasm_jit_rendezvous_epoch (descs, n) > 0;
+	return mono_wasm_jit_rendezvous_kind (descs, n, WJ_RV_PROMPT) > 0;
 }
 
 /* The same, returning the epoch the publication established (0 = refused): what a hook's wait waits for. */
 gint32
 mono_wasm_jit_rendezvous_epoch (const int *descs, int n)
+{
+	return mono_wasm_jit_rendezvous_kind (descs, n, WJ_RV_PROMPT);
+}
+
+/* PROMPT 0: a behaviour-preserving publication, which a thread not running JIT code may adopt later (WJ_RV_PROMPT). */
+gint32
+mono_wasm_jit_rendezvous_kind (const int *descs, int n, int prompt)
 {
 	gint32 epoch;
 	gint32 *copy;
@@ -1084,6 +1571,7 @@ mono_wasm_jit_rendezvous_epoch (const int *descs, int n)
 	}
 	wj_rv_at (epoch)->n = n;
 	wj_rv_at (epoch)->epoch = epoch + 1;
+	wj_rv_at (epoch)->prompt = prompt ? 1 : 0;
 	mono_memory_barrier ();              /* contents before the pointer that makes them reachable */
 	wj_rv_at (epoch)->desc = copy;
 	mono_memory_barrier ();              /* ... and the pointer before the epoch that indexes it */
@@ -1133,6 +1621,7 @@ mono_wasm_jit_rendezvous_barrier (void)
 	}
 	wj_rv_at (epoch)->n = 0;
 	wj_rv_at (epoch)->epoch = epoch + 1;
+	wj_rv_at (epoch)->prompt = 1;
 	mono_memory_barrier ();
 	wj_rv_at (epoch)->desc = rec;
 	mono_memory_barrier ();

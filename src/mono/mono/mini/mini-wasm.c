@@ -2082,6 +2082,12 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_newarr_inline, "MONO_WASM_JIT_NEWARR_INLINE", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_img_dispatch, "MONO_WASM_JIT_IMG_DISPATCH", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_reframe_ms, "MONO_WASM_JIT_REFRAME_MS", 0, 3600000)
+	WJ_T2_KNOB (mono_wasm_jit_reframe_req_ms, "MONO_WASM_JIT_REFRAME_REQ_MS", 0, 600000)
+	WJ_T2_KNOB (mono_wasm_jit_drain_hot, "MONO_WASM_JIT_DRAIN_HOT", 0, 100000)
+	WJ_T2_KNOB (mono_wasm_jit_drain_budget_ms, "MONO_WASM_JIT_DRAIN_BUDGET_MS", 0, 600000)
+	WJ_T2_KNOB (mono_wasm_jit_drain_pace_ms, "MONO_WASM_JIT_DRAIN_PACE_MS", 0, 600000)
+	WJ_T2_KNOB (mono_wasm_jit_drain_prefetch, "MONO_WASM_JIT_DRAIN_PREFETCH", 0, 1)
+	WJ_T2_KNOB (mono_wasm_jit_worker_gc_s, "MONO_WASM_JIT_WORKER_GC", 0, 3600)
 	WJ_T2_KNOB (mono_wasm_jit_vslow_f9fill, "MONO_WASM_JIT_VSLOW_F9FILL", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_vsite_w0first, "MONO_WASM_JIT_VSITE_W0FIRST", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_swap_fresh, "MONO_WASM_JIT_SWAP_FRESH", 0, 3)
@@ -2884,6 +2890,65 @@ int mono_wasm_jit_img_dispatch = 0;
  * in a bench run, and promotions after the settle keep their group's code. Each group's hold is this plus up to a quarter
  * more, by its generation (mini-wasm-batching.inc wj_reframe_hold), so the groups one plan framed do not fall due at once. */
 int mono_wasm_jit_reframe_ms = 3600000;
+/* MONO_WASM_JIT_REFRAME_REQ_MS=<ms>: a REQUIRED re-emission whose displaced body is still correct (WJ_REEMIT_REQ_PRESERVING,
+ * interp-internals.h: an IKVM generation-2 relink, a CHA re-emission) of a member of a group of WJ_REFRAME_MIN or more is
+ * deferred like an optional one, but for at most <ms> from the group's first such request; the drainer's one re-frame
+ * then takes every member deferred meanwhile. A hook (WJ_REEMIT_REQ_HOOK) still re-frames at once. Relinks go on for the
+ * whole session (the N6000 Chromebook, 26.4.1, 2026-12-20: IKVM's in-place count 11,000 at +441 s, 12,000 at +789 s), so a
+ * consolidated group's member is swapped every few seconds in bursts, and each swap re-framed the 1,024-member group:
+ * 1.2-1.75 s on the drainer and a 200-475 ms instantiation on every thread that had it installed, six times in 12 s
+ * (runs/2026-12-20-n6000 g264-1). The saving is NOT measured: that night's four device runs re-framed no group for a member,
+ * and a desktop control that settles in boot (CONSOL_DEADLINE_S=90, runs/2026-12-20-reframe c.sh, n=2 a side) re-framed
+ * 0-2 times a run either way: it holds as designed, but its requests did not arrive close enough together to merge.
+ * `[wasm-jit img]` prints requests deferred / groups held / held re-frames that failed (must read 0); `[wasm-jit slowinst]
+ * deferred re-frame ... required swaps held` is ungated. 0 = re-frame at once, as before. */
+int mono_wasm_jit_reframe_req_ms = 20000;
+gint64 mono_wasm_jit_reframe_req_n [3];
+/* MONO_WASM_JIT_DRAIN_HOT=<ticks>: which threads adopt a NON-PROMPT publication at once (mini-wasm-publish.inc,
+ * wj_drain_defer). Every rendezvous but a hook's republishes bodies whose predecessors stay correct (a B4 group, a re-frame,
+ * an IKVM generation-2 relink, a CHA re-emission), and every thread that had a member installed used to re-instantiate the
+ * whole group at its next poll: on the N6000 (2026-12-20, 26.4.1, runs/2026-12-20-n6000 dA2) the consolidation settle cost
+ * ~20 threads 2.0-5.4 s each of V8 validation and instantiation (a 1,024-member group is 7.6 MB, 155-1,138 ms a thread),
+ * most of them threads that rarely run JIT code. Now every thread keeps the bodies it has for such a publication (their
+ * generation is recorded as seen) and lists its groups before adopting any, so an adoption's admission walk leaves the
+ * others where they are (wj_walk_keep_deferred) instead of installing every group its callees moved into. A
+ * thread that answered at least <ticks> of the tier-2 sampler's ticks (MONO_WASM_JIT_T2_SAMPLE_MS) within the last ~1-2 s
+ * is running JIT code and adopts the list in slices (DRAIN_BUDGET_MS, DRAIN_PACE_MS); any other thread starts slicing
+ * only once it runs JIT code. A hook's publication (WJ_RV_PROMPT) is adopted at once by every thread. 0 = every thread
+ * adopts every publication at once, as before (no budget either); so does every thread when the sampler is off.
+ * Measured before the walk change (hot threads adopted until the budget, and the walk installed dependency groups;
+ * 2026-12-20, desktop E-cores, 26.4.1 GL, 420 s, n=2 a side): drain time over every thread 9.9-10.8 s against 18.3-25.3 s
+ * with 0, the worst drain 557-655 against 1,106-1,143 ms. The N6000 (n=1 an arm, PL1 drifting): 38.3 against 71.6 s, worst
+ * 3.1 against 4.6 s (findings 2026-12-20 night). */
+int mono_wasm_jit_drain_hot = 25;
+/* MONO_WASM_JIT_DRAIN_BUDGET_MS=<ms>: one slice adopts listed groups until <ms> have passed (at least one group); the
+ * first slice runs at the end of the drain that listed them, so a settle's ~130 groups do not stop the server or render
+ * thread for seconds in one poll. One group is the unit: a 1,024-member group (7.4-8.1 MB) took 156-243 ms on the
+ * desktop's E-cores and 165-1,066 ms on the N6000 (2026-12-20, fH1). 0 = no bound. */
+int mono_wasm_jit_drain_budget_ms = 16;
+/* MONO_WASM_JIT_DRAIN_PACE_MS=<ms>: a thread with listed groups adopts the next slice (DRAIN_BUDGET_MS, at least one group)
+ * at a sampler tick it answers at least <ms> after the last slice, i.e. only while it runs JIT code. */
+int mono_wasm_jit_drain_pace_ms = 100;
+/* MONO_WASM_JIT_DRAIN_PREFETCH: a slice admits a listed group's unadmitted dependencies first, one whole admission at a
+ * time, and stops between two once DRAIN_BUDGET_MS has passed (mini-wasm-publish.inc wj_drain_prefetch). 0 = a slice admits
+ * the group and its whole closure in one admission. Measured with the listing of installed-but-unadmitted descriptors
+ * (build 3lxztqwcid against the 2026-12-20 builds without both, 26.4.1 GL, 420 s, n=1 a build, not a within-binary A/B):
+ * drains of 150 ms or more over every thread, N6000 4 totalling 3.6 s, worst 1.8 s (5.22 W median) against 10-15
+ * totalling 15.9-31.8 s, worst 2.5-4.0 s (5.7-5.95 W); desktop E-cores 8 totalling 1.8 s, worst 474 ms, against 8-13
+ * totalling 3.2-4.4 s, worst 557-893 ms. What remains is one group module (~150-175 ms E-cores, ~300 ms N6000) and a
+ * dependency whose admission takes a cycle of groups whole (380-852 modules); findings 2026-12-20 night. */
+int mono_wasm_jit_drain_prefetch = 1;
+/* MONO_WASM_JIT_WORKER_GC=<s>: at the end of a drain, at most every <s> seconds a thread runs a full GC of its own worker
+ * isolate (mini-wasm-publish.inc wj_worker_gc), if the page exposes one (`--js-flags=--expose-gc`). An INSTRUMENT: it asks
+ * how much of the renderer's VmData is superseded modules and dead instances that a worker isolate, which never returns
+ * to its event loop and holds less than V8's 32 MB initial old-generation limit (heap/heap.cc), never collects. 0 = off. */
+int mono_wasm_jit_worker_gc_s = 0;
+/* [0] groups listed on a cold thread, [1] listed on a hot thread, [2] adopted later by a slice, [3] adopted later but
+ * refused (to the retry list), [4] adopted at once because the list was full, [5] drains that walked the log,
+ * [6] their total ms over every thread, [7] slices run, [8] dependencies an install walk left on the body this thread
+ * kept (wj_walk_keep_deferred), [9] slices that stopped inside a group's closure (wj_drain_prefetch). Read by
+ * `[wasm-jit drain]`. */
+gint64 mono_wasm_jit_drain_n [10];
 /* MONO_WASM_JIT_CONSOL=<pct> (plan v3, findings M70/M71): one-shot hot-set consolidation. B4 frames nothing until the tier
  * SETTLES -- over the last MONO_WASM_JIT_CONSOL_WINDOWS windows of MONO_WASM_JIT_CONSOL_WIN tier-2-body samples together, the
  * edge-carrying tier grew by at most that many times <pct> percent and the registry by that many times 0.5% (an aggregate:
@@ -4424,13 +4489,20 @@ mono_wasm_jit_bytes_forget (const void *bytes)
 	}
 }
 
+/* This pthread's instantiations (single and group modules), read as deltas by the slow-drain line (mini-wasm-publish.inc
+ * mono_wasm_jit_rendezvous_drain): [0] count, [1] of them group modules, [2] ms, [3] group members. */
+static __thread gint64 wj_inst_acc [4];
+
 /* R459: one retry after re-installing a stub a LinkError named (wj_vslow_repair); a failed instantiation installed nothing. */
 int
 mono_wasm_jit_instantiate_local (int e_slot, int f_slot, const void *bytes, int len, char *errbuf, int errcap, double *out_ms, guint32 payload)
 {
+	double t0 = emscripten_get_now ();
 	int ok = wj_instantiate_local_once (e_slot, f_slot, bytes, len, errbuf, errcap, out_ms, payload);
 	if (!ok && errbuf && wj_vslow_repair (errbuf))
 		ok = wj_instantiate_local_once (e_slot, f_slot, bytes, len, errbuf, errcap, out_ms, payload);
+	wj_inst_acc [0]++;
+	wj_inst_acc [2] += (gint64) (emscripten_get_now () - t0);
 	return ok;
 }
 
@@ -4441,6 +4513,10 @@ mono_wasm_jit_instantiate_batch_local (const int *e_slots, const int *f_slots, i
 	int ok = wj_instantiate_batch_local_once (e_slots, f_slots, n, bytes, len, errbuf, errcap, out_ms, payload);
 	if (!ok && errbuf && wj_vslow_repair (errbuf))
 		ok = wj_instantiate_batch_local_once (e_slots, f_slots, n, bytes, len, errbuf, errcap, out_ms, payload);
+	wj_inst_acc [0]++;
+	wj_inst_acc [1]++;
+	wj_inst_acc [2] += mono_msec_ticks () - t0;
+	wj_inst_acc [3] += n;
 	{
 		/* M73: consolidated runs show 0.6-1.1 s GC stop-the-world stalls, a worker answering the suspend "at blocking" after
 		 * ~750 ms; a group module compiled + instantiated synchronously is a candidate. Ungated, rare: slow ones only. */
@@ -4867,6 +4943,8 @@ typedef struct {
 	gint32 *guard;   /* plan2x S1: set to 1 when this generation is superseded or rolled back; NULL = unguarded */
 	guint32 payload; /* W1 C0: the id of `bytes`, immutable; what a member's install test compares against */
 	gint64 framed_ms;   /* when this generation was bound (MONO_WASM_JIT_REFRAME_MS) */
+	gint64 req_ms;      /* when a behaviour-preserving required re-emission first deferred this generation's re-frame
+	                     * (MONO_WASM_JIT_REFRAME_REQ_MS); 0 = none */
 	int reframe_due;    /* a member's re-emission was deferred to this group's next re-frame (the re-emission drainer's) */
 	guint8 unit;        /* MONO_WASM_JIT_T1_UNIT: a tier-1 unit (or a pure re-frame of one), PROVISIONAL: a B4 / CONSOL
 	                     * plan that takes one member absorbs the whole unit into its edge group (mini-wasm-batching.inc) */
@@ -6088,6 +6166,10 @@ static __thread guint8 *wj_desc_state;
  * mechanism (imported dependencies mid-DFS, WJ_ADMIT_DEFER_MAX) that R163 deleted along with method
  * imports, and it had drifted onto the wrong variable entirely. */
 static __thread guint32 *wj_desc_generation;
+/* MONO_WASM_JIT_DRAIN_HOT: 1 = this pthread kept the body in this descriptor's slots for a non-prompt publication
+ * (mini-wasm-publish.inc wj_drain_defer); cleared when it installs the descriptor's module. The admission walk lets such
+ * a DEPENDENCY stay on that body (wj_walk_keep_deferred) instead of installing the group it now belongs to. */
+static __thread guint8 *wj_desc_dfr;
 /* How many times THIS worker has seen a descriptor fail permanently (bad bytes at instantiate). A
  * generation bump resets wj_desc_state to 0 so a RE-FRAMED module gets a fresh chance, which is right --
  * but if the re-framing keeps producing the same broken module, "permanent" degrades into an unbounded
@@ -6110,6 +6192,8 @@ wj_desc_state_ensure (int id)
 		wj_desc_state = (guint8 *) wj_realloc_noted (wj_desc_state, cap, "desc_state");
 		wj_desc_generation = (guint32 *) wj_realloc_noted (wj_desc_generation, sizeof (guint32) * cap, "desc_generation");
 		wj_desc_permfail = (guint8 *) wj_realloc_noted (wj_desc_permfail, cap, "desc_permfail");
+		wj_desc_dfr = (guint8 *) wj_realloc_noted (wj_desc_dfr, cap, "desc_dfr");
+		memset (wj_desc_dfr + old, 0, cap - old);
 		memset (wj_desc_state + old, 0, cap - old);
 		memset (wj_desc_generation + old, 0, sizeof (guint32) * (cap - old));
 		memset (wj_desc_permfail + old, 0, cap - old);
@@ -6595,6 +6679,7 @@ wj_admit_install_only (int desc_id, WjRegEntry *re, WjBatchDesc *snap_batch, voi
 	/* W1 C0: the module in this pthread's slots, not the generation it last admitted, decides the install. */
 	if (snap_payload && wj_slot_payload_at (re->e) == snap_payload && wj_slot_payload_at (re->f) == snap_payload) {
 		wj_desc_generation [desc_id] = gen;
+		wj_desc_dfr [desc_id] = 0;
 		return TRUE;
 	}
 	eb [0] = 0;
@@ -6627,6 +6712,16 @@ wj_admit_install_only (int desc_id, WjRegEntry *re, WjBatchDesc *snap_batch, voi
 	}
 	/* The snapshot, not a fresh read -- see the note at the top of this function. */
 	wj_desc_generation [desc_id] = gen;
+	/* every member's slots now hold this module: none of them is on a kept body any more */
+	if (snap_batch) {
+		int k;
+		for (k = 0; k < snap_batch->n; ++k) {
+			int m = snap_batch->desc [k];
+			if (m > 0 && m < wj_desc_state_cap)
+				wj_desc_dfr [m] = 0;
+		}
+	}
+	wj_desc_dfr [desc_id] = 0;
 	return TRUE;
 }
 
@@ -6980,8 +7075,9 @@ wj_walk_enter (int desc_id, gboolean *res)
 /* MONO_WASM_JIT_WALK_POLL_MS (M78): a walk over a large group's closure ran 0.4-2 s without answering a GC suspend (it answered only
  * at the next instantiate's GC-safe entry), stalling every thread's stop-the-world. Every 256 nodes, once that many ms have passed,
  * pass through the same GC-safe bracket the instantiates use: the walk is already suspendable there, and the drain run on leaving it
- * refuses to nest inside a walk (RV_DRAIN_IN_ADMIT). Called per node by both walks (the recursive one, MONO_WASM_JIT_ADMIT_WALK bit
- * 1 clear, is the default: the first build polled only the iterative one and read gc_polls=0). */
+ * refuses to nest inside a walk (RV_DRAIN_IN_ADMIT). Called per node by both walks, the iterative one (MONO_WASM_JIT_ADMIT_WALK bit
+ * 1) and the recursive one (bit 1 clear; the default when this was written, and a first build that polled only the iterative
+ * walk read gc_polls=0). */
 static inline void
 wj_walk_gc_poll (void)
 {
@@ -6997,6 +7093,33 @@ wj_walk_gc_poll (void)
 			mono_wasm_jit_counters [WJC_WALK_GC_POLLS]++;
 		}
 	}
+}
+
+/* MONO_WASM_JIT_DRAIN_HOT: may the walk leave DEPENDENCY `d` on the body in its slots instead of entering it? Yes when this
+ * pthread kept that body for a non-prompt publication (wj_desc_dfr, set by wj_drain_defer), its slots still hold it, and
+ * the walk has not entered `d` in this generation, as admission's own recursion does through admit's fast path (a kept
+ * body's generation is recorded as seen). This walk is admission's cycle break (and SINGLE_WRITER's): without the test it
+ * installed the new group of every kept dependency it reached (63,052 edges left in one desktop run, kN1, 2026-12-20).
+ * Sound because the kept body is a correct body of the same method (WJ_RV_PROMPT's argument) whose own closure was installed
+ * when it was admitted, and because it is asked only for dependency edges: a batch's sibling expansion never asks, and the
+ * node is not stamped, so if the walk does install `d`'s group (it reached a member that has no body here), that group's
+ * expansion still enters `d` and walks the new body's dependencies before the walk ends. Only the iterative walk
+ * (MONO_WASM_JIT_ADMIT_WALK bit 1) asks. */
+static gboolean
+wj_walk_keep_deferred (int d)
+{
+	extern gint64 mono_wasm_jit_drain_n [10];
+	WjRegEntry *re;
+	if (d <= 0 || d >= wj_desc_state_cap || !wj_desc_dfr [d])
+		return FALSE;
+	wj_inst_stamp_ensure (d + 1);
+	if (wj_inst_stamp [d] == wj_inst_gen)
+		return FALSE;                    /* entered already: wj_walk_enter answers from the stamp */
+	re = wj_reg_at (d - 1);
+	if (!re || re->orphaned || re->hooked || !wj_slot_is_installed (re->e) || !wj_slot_is_installed (re->f))
+		return FALSE;
+	mono_atomic_inc_i64 (&mono_wasm_jit_drain_n [8]);
+	return TRUE;
 }
 
 static gboolean
@@ -7024,6 +7147,8 @@ wj_install_closure_iter (int root)
 					continue;
 				}
 				child = wj_desc_for_fslot (slot);
+				if (child > 0 && wj_walk_keep_deferred (child))
+					child = 0;               /* satisfied by the body this thread kept */
 				if (child > 0)
 					break;
 				child = 0;
