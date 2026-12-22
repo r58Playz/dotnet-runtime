@@ -286,6 +286,10 @@ typedef struct {
 #define MONO_WASM_SW_C_WALKFULL 3
 #define MONO_WASM_SW_C_EXC 4
 int mono_wasm_stackwalk_begin (int consumer, int want, MonoWasmSwFrame **out);
+gboolean mono_wasm_stackwalk_last_cut (void);
+void mono_wasm_stackwalk_note_exc_extend (void);
+void mono_wasm_stackwalk_note_exc_reused (void);
+void mono_wasm_exc_note_fresh_throw (MonoException *mex);
 void mono_wasm_stackwalk_end (void);
 int mono_wasm_stackwalk_verify_on (void);
 void mono_wasm_stackwalk_verify_result (int ok);

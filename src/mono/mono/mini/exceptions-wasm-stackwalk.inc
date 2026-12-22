@@ -75,6 +75,8 @@ enum {
 	WJSW_C_AOT_NOTED, WJSW_C_AOT_MAPPED, WJSW_C_AOT_AMBIG, WJSW_C_AOT_BUILDS, WJSW_C_AOT_US,
 	WJSW_C_MODS, WJSW_C_MODS_BAD, WJSW_C_VERIFY_OK, WJSW_C_VERIFY_FAIL,
 	WJSW_C_SITES, WJSW_C_SITE_KEYED, WJSW_C_SITE_HIT, WJSW_C_SITE_KEY, WJSW_C_SITE_MISS, WJSW_C_INLINED,
+	WJSW_C_PREFIX, WJSW_C_PREFIX_CUT, WJSW_C_EXC_EXTEND,   /* bounded walks (want < 0), the ones cut short, and exception pass 1's extensions */
+	WJSW_C_EXC_REUSED,   /* exceptions pass 1 traced the legacy way because the object was thrown before (MONO_WASM_EXC_REUSED): no walk */
 	WJSW_C_N
 };
 static gint64 wjsw_c [WJSW_C_N];
@@ -99,7 +101,7 @@ mono_wasm_stackwalk_print_stats (void)
 		" | phantom ok=%lld drop=%lld rec ok=%lld drop=%lld plain_drop=%lld ifr_dup=%lld clause_dup=%lld thunk=%lld"
 		" | fallback off=%lld depth=%lld capture=%lld norec=%lld noseg=%lld extraseg=%lld badlmf=%lld aotbusy=%lld size=%lld"
 		" | aot noted=%lld mapped=%lld ambig=%lld builds=%lld us=%lld | modules=%lld bad=%lld | verify ok=%lld fail=%lld"
-		" | jit sites=%lld keyed=%lld hit=%lld key=%lld miss=%lld inlined_frames=%lld\n",
+		" | jit sites=%lld keyed=%lld hit=%lld key=%lld miss=%lld inlined_frames=%lld | bounded=%lld cut=%lld exc_extend=%lld exc_reused=%lld\n",
 		mono_wasm_stackwalk_v8, c [WJSW_C_WALKS], c [WJSW_C_FRAMEINFO], c [WJSW_C_TRACE], c [WJSW_C_WALKFULL], c [WJSW_C_EXC],
 		c [WJSW_C_CAPTURES], c [WJSW_C_RECAPTURE], c [WJSW_C_V8_FRAMES], c [WJSW_C_OUT_FRAMES], c [WJSW_C_JIT], c [WJSW_C_AOT],
 		c [WJSW_C_INTERP], c [WJSW_C_EXEC], c [WJSW_C_US],
@@ -110,7 +112,7 @@ mono_wasm_stackwalk_print_stats (void)
 		c [WJSW_C_AOT_NOTED], c [WJSW_C_AOT_MAPPED], c [WJSW_C_AOT_AMBIG], c [WJSW_C_AOT_BUILDS], c [WJSW_C_AOT_US],
 		c [WJSW_C_MODS], c [WJSW_C_MODS_BAD], c [WJSW_C_VERIFY_OK], c [WJSW_C_VERIFY_FAIL],
 		c [WJSW_C_SITES], c [WJSW_C_SITE_KEYED], c [WJSW_C_SITE_HIT], c [WJSW_C_SITE_KEY], c [WJSW_C_SITE_MISS],
-		c [WJSW_C_INLINED]);
+		c [WJSW_C_INLINED], c [WJSW_C_PREFIX], c [WJSW_C_PREFIX_CUT], c [WJSW_C_EXC_EXTEND], c [WJSW_C_EXC_REUSED]);
 }
 
 /* --- JIT module records, keyed by payload id -----------------------------------------------------------------------
@@ -1018,9 +1020,9 @@ wjsw_merge (WjswScratch *s, int nv, int nitems, gboolean truncated, int *reason)
 	}
 	for (; li < nitems; ++li) {
 		int k = s->items [li].kind;
+		if (truncated)
+			break;   /* the capture stopped short of the rest: the result is a prefix, and what is left is not dropped */
 		if (k == WJSW_L_SEG) {
-			if (truncated)
-				break;   /* the capture stopped short of this segment's activation: the result is a prefix */
 			*reason = WJSW_C_F_EXTRASEG;
 			return -1;
 		}
@@ -1048,10 +1050,33 @@ wjsw_capture (WjswScratch *s, int limit, gboolean *truncated)
 	return r;
 }
 
+static __thread gboolean wjsw_last_cut;
+
+/* Whether the last successful bounded walk (want < 0) stopped short of the bottom of the stack. */
+gboolean
+mono_wasm_stackwalk_last_cut (void)
+{
+	return wjsw_last_cut;
+}
+
+void
+mono_wasm_stackwalk_note_exc_extend (void)
+{
+	WJSW_COUNT (WJSW_C_EXC_EXTEND);
+}
+
+void
+mono_wasm_stackwalk_note_exc_reused (void)
+{
+	WJSW_COUNT (WJSW_C_EXC_REUSED);
+}
+
 /*
  * Walk the current thread's managed stack, top first. Returns the frame count with *out pointing at them -- valid
  * until the matching mono_wasm_stackwalk_end () -- or -1, and then the caller takes its legacy walk (and must NOT call
- * _end). `want` > 0 is how many MANAGED frames the caller needs (a prefix is enough, the capture can stop early); 0 = all.
+ * _end). `want` > 0 is how many MANAGED frames the caller needs (a prefix is enough, the capture can stop early); 0 = all;
+ * < 0 = ONE capture of -want V8 frames, merged as far as it reaches, and mono_wasm_stackwalk_last_cut () says whether the
+ * result is a prefix (exception pass 1, which extends to a full walk only when its unwinder gets past the prefix).
  * consumer: WJSW_C_FRAMEINFO / _TRACE / _WALKFULL / _EXC, counted.
  */
 int
@@ -1090,7 +1115,10 @@ mono_wasm_stackwalk_begin (int consumer, int want, MonoWasmSwFrame **out)
 	wjsw_mark_dups (s, nitems, nifr);
 	/* A prefix request starts small: the top of the stack is ~10-30 native frames (this walker, the icall, the EM_JS
 	 * wrapper) before the first managed one. A full one takes everything up to pass 1's cap. */
-	limit = want > 0 ? 64 + want * 4 : 4096;
+	limit = want > 0 ? 64 + want * 4 : want < 0 ? MIN (-want, 4096) : 4096;
+	wjsw_last_cut = FALSE;
+	if (want < 0)
+		WJSW_COUNT (WJSW_C_PREFIX);
 	for (;;) {
 		nv = wjsw_capture (s, limit, &truncated);
 		if (nv < 0) {
@@ -1106,9 +1134,13 @@ mono_wasm_stackwalk_begin (int consumer, int want, MonoWasmSwFrame **out)
 		limit = MIN (limit * 4, 4096);
 		WJSW_COUNT (WJSW_C_RECAPTURE);
 	}
-	if (truncated && want <= 0) {
+	if (truncated && want == 0) {
 		reason = WJSW_C_F_SIZE;   /* deeper than the cap: say so rather than hand back a silent prefix */
 		goto fail;
+	}
+	if (truncated && want < 0) {
+		wjsw_last_cut = TRUE;
+		WJSW_COUNT (WJSW_C_PREFIX_CUT);
 	}
 	wjsw_c [WJSW_C_OUT_FRAMES] += n;
 	wjsw_c [WJSW_C_US] += (mono_100ns_ticks () - t0) / 10;

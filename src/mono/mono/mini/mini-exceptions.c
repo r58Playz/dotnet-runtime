@@ -1257,23 +1257,147 @@ typedef struct {
 	MonoWasmSwFrame *frames;
 	int n, next;
 	gboolean on;
+	gboolean cut;   /* frames is the top of the stack only: past its end, wasm_sw_exc_extend takes the full walk */
 } WasmSwExc;
+
+/* MONO_WASM_EXC_SW_PREFIX: V8 frames in pass 1's first capture; 0 = capture the whole stack at every throw. A throw costs
+ * a V8 capture of every frame it takes (~4 us a frame on the desktop E-cores: V8 summarizes each wasm frame by walking its
+ * code's source positions, frames.cc WasmFrame::Summarize), but a caught exception's trace ends at its handler, which is
+ * usually near the top: 26.4.1's RunningOnDifferentThreadException, thrown ~300 times a second in game on the Netty
+ * threads, is caught ~8 managed frames up a 48-164-frame stack (2026-12-21, MONO_WASM_EXC_SAMPLE). Per walk, 26.4.1 GL in
+ * game, desktop E-cores, n=1 each (findings 2026-12-21): whole stack 455 us; 48 frames 178 us, 0 of 96,876 extended;
+ * 24 frames 104 us, 5 extended; 16 frames 95 us, 3,661 extended (each extension is a second, whole capture). */
+static int wasm_exc_sw_prefix = 24;
+
+/* MONO_WASM_EXC_REUSED: 1 = a fresh throw (`throw x`, not a rethrow) of an exception object that an earlier throw left a
+ * trace on is traced by mono's own unwinder, which sees interpreter frames and frames with clauses (every trace before
+ * R516), and takes no V8 capture; 0 = the V8-assisted trace for these too. Throwing one instance again and again is how
+ * Java code throws a stackless exception: 26.4.1's PacketUtils throws the singleton
+ * RunningOnDifferentThreadException.RUNNING_ON_DIFFERENT_THREAD for every packet that arrives on a Netty thread, ~300 a
+ * second in game. IKVM reads a Java throwable's CLR trace only while its Java trace is unassigned
+ * (ExceptionHelper.MapException), and the first catch that uses an instance assigns it. What reads the shorter trace:
+ * a .NET `throw ex` of a caught instance (Exception.StackTrace), and a Java throwable that only catches which ignored it
+ * have seen so far. An ExceptionDispatchInfo throw keeps the V8 trace (captured_traces is set). */
+static int wasm_exc_reused_legacy = 1;
+static gint32 wasm_exc_knobs_read;
+static __thread MonoException *wasm_exc_reused;   /* compared, never dereferenced */
+
+static void
+wasm_exc_read_knobs (void)
+{
+	const char *v;
+	if (wasm_exc_knobs_read)
+		return;
+	v = g_getenv ("MONO_WASM_EXC_SW_PREFIX");
+	if (v && *v)
+		wasm_exc_sw_prefix = MAX (atoi (v), 0);
+	v = g_getenv ("MONO_WASM_EXC_REUSED");
+	if (v && *v)
+		wasm_exc_reused_legacy = atoi (v) != 0;
+	wasm_exc_knobs_read = 1;
+}
+
+/* Called by the interpreter's and the JIT's throw paths for a fresh throw, BEFORE they clear the object's trace. The
+ * llvmonly (AOT) throw clears nothing, so its re-thrown instances already reach pass 1 with initial_trace_ips set. */
+void
+mono_wasm_exc_note_fresh_throw (MonoException *mex)
+{
+	wasm_exc_reused = (mex->trace_ips && !mex->captured_traces) ? mex : NULL;
+}
+
+/* Whether pass 1 for mono_ex should skip the V8 capture because mono_wasm_exc_note_fresh_throw saw it thrown before. */
+static gboolean
+wasm_exc_take_reused (MonoException *mono_ex)
+{
+	MonoException *r = wasm_exc_reused;
+	wasm_exc_reused = NULL;
+	if (!mono_ex || r != mono_ex)
+		return FALSE;
+	wasm_exc_read_knobs ();
+	if (!wasm_exc_reused_legacy)
+		return FALSE;
+	mono_wasm_stackwalk_note_exc_reused ();
+	return TRUE;
+}
+
+static gboolean
+wasm_sw_exc_capture (WasmSwExc *x, int want)
+{
+	MonoWasmSwFrame *sw;
+	int n = mono_wasm_stackwalk_begin (MONO_WASM_SW_C_EXC, want, &sw);
+	if (n < 0)
+		return FALSE;
+	g_free (x->frames);
+	x->frames = (MonoWasmSwFrame *) g_memdup (sw, (guint) (sizeof (MonoWasmSwFrame) * (gsize) MAX (n, 1)));
+	x->n = n;
+	x->cut = want < 0 && mono_wasm_stackwalk_last_cut ();
+	mono_wasm_stackwalk_end ();
+	return TRUE;
+}
+
+/* The unwinder got past a cut capture: take the whole stack. The frames already recorded are the same top frames in the
+ * full walk (both merge top down), so x->next stays a valid cursor. FALSE = the full walk failed, and the caller hands the
+ * rest of the trace to the legacy recording, as it does for any frame out of step. */
+static gboolean
+wasm_sw_exc_extend (WasmSwExc *x)
+{
+	if (!x->cut)
+		return FALSE;
+	mono_wasm_stackwalk_note_exc_extend ();
+	x->cut = FALSE;
+	return wasm_sw_exc_capture (x, 0);
+}
+
+/* MONO_WASM_EXC_SAMPLE=<N>: every Nth exception dispatched (process-wide) prints `[wasm-exc] #k <class> <thread>` and its
+ * first frames from the V8-assisted walk. Diagnostic: 0 = off. Asks which exceptions the game throws in steady state
+ * (2026-12-21: ~475 a second on 264n in game, nearly every `[wasm-jit stackwalk]` walk). */
+static int wasm_exc_sample = -1;
+static gint32 wasm_exc_seq;
+
+static void
+wasm_exc_sample_print (MonoException *mono_ex, MonoWasmSwFrame *sw, int n)
+{
+	gint32 k;
+	if (wasm_exc_sample < 0) {
+		const char *v = g_getenv ("MONO_WASM_EXC_SAMPLE");
+		wasm_exc_sample = (v && *v) ? MAX (atoi (v), 0) : 0;
+	}
+	if (wasm_exc_sample <= 0)
+		return;
+	k = mono_atomic_inc_i32 (&wasm_exc_seq);
+	if (k % wasm_exc_sample != 1 % wasm_exc_sample)
+		return;
+	MonoClass *klass = mono_ex->object.vtable->klass;
+	GString *s = g_string_new (NULL);
+	char *tname = mono_thread_get_name_utf8 (mono_thread_current ());
+	g_string_append_printf (s, "[wasm-exc] #%d %s.%s thread=%s n=%d |", k, m_class_get_name_space (klass), m_class_get_name (klass),
+		tname ? tname : "?", n);
+	g_free (tname);
+	for (int i = 0; i < n && i < 10; ++i) {
+		MonoMethod *m = sw [i].sfi.actual_method ? sw [i].sfi.actual_method : sw [i].sfi.method;
+		if (!m && sw [i].sfi.ji)
+			m = jinfo_get_method (sw [i].sfi.ji);
+		if (m)
+			g_string_append_printf (s, " %c:%s.%s::%s", sw [i].src == MONO_WASM_SW_SRC_INTERP ? 'i' : sw [i].src == MONO_WASM_SW_SRC_JIT ? 'j' : 'a',
+				m_class_get_name_space (m->klass), m_class_get_name (m->klass), m->name);
+		else
+			g_string_append (s, " ?");
+	}
+	printf ("%s\n", s->str);
+	g_string_free (s, TRUE);
+}
 
 static void
 wasm_sw_exc_begin (WasmSwExc *x, MonoException *mono_ex)
 {
-	MonoWasmSwFrame *sw;
-	int n;
 	memset (x, 0, sizeof (*x));
 	if (!mono_ex)
 		return;
-	n = mono_wasm_stackwalk_begin (MONO_WASM_SW_C_EXC, 0, &sw);
-	if (n < 0)
+	wasm_exc_read_knobs ();
+	if (!wasm_sw_exc_capture (x, wasm_exc_sw_prefix > 0 ? -wasm_exc_sw_prefix : 0))
 		return;
-	x->frames = (MonoWasmSwFrame *) g_memdup (sw, (guint) (sizeof (MonoWasmSwFrame) * (gsize) MAX (n, 1)));
-	x->n = n;
 	x->on = TRUE;
-	mono_wasm_stackwalk_end ();
+	wasm_exc_sample_print (mono_ex, x->frames, x->n);
 }
 
 static void
@@ -2408,9 +2532,10 @@ handle_exception_first_pass (MonoContext *ctx, MonoObject *obj, gint32 *out_filt
 	unwinder_init (&unwinder);
 #ifdef HOST_BROWSER
 	/* R516: the trace names the JIT and AOT frames this unwinder cannot see, from the V8-assisted walk. A continuation
-	 * (a rethrow, whose trace so far was handed in) keeps the legacy recording. */
+	 * (a rethrow, whose trace so far was handed in) and a re-thrown instance (MONO_WASM_EXC_REUSED) keep the legacy
+	 * recording. */
 	WasmSwExc swx;
-	wasm_sw_exc_begin (&swx, initial_trace_ips ? NULL : mono_ex);
+	wasm_sw_exc_begin (&swx, initial_trace_ips || wasm_exc_take_reused (mono_ex) ? NULL : mono_ex);
 #endif
 
 	while (1) {
@@ -2426,6 +2551,8 @@ handle_exception_first_pass (MonoContext *ctx, MonoObject *obj, gint32 *out_filt
 		unwind_res = unwinder_unwind_frame (&unwinder, jit_tls, NULL, ctx, &new_ctx, NULL, &lmf, NULL, &frame);
 		if (!unwind_res) {
 #ifdef HOST_BROWSER
+			if (swx.on && swx.cut && !wasm_sw_exc_extend (&swx))
+				swx.on = FALSE;
 			if (swx.on)   /* the frames below the last one this unwinder reached */
 				trace_ips = wasm_sw_exc_record (&swx, swx.n, FALSE, trace_ips, &dynamic_methods, &frame_count);
 			wasm_sw_exc_end (&swx);
@@ -2480,6 +2607,8 @@ handle_exception_first_pass (MonoContext *ctx, MonoObject *obj, gint32 *out_filt
 #ifdef HOST_BROWSER
 		if (swx.on && mono_ex) {
 			int k = wasm_sw_exc_find (&swx, &frame, method);
+			if (k < 0 && swx.cut && wasm_sw_exc_extend (&swx))
+				k = wasm_sw_exc_find (&swx, &frame, method);
 			if (k >= 0) {
 				trace_ips = wasm_sw_exc_record (&swx, k, method->wrapper_type != MONO_WRAPPER_RUNTIME_INVOKE, trace_ips, &dynamic_methods, &frame_count);
 				sw_recorded = TRUE;

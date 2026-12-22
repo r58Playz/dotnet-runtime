@@ -6356,6 +6356,9 @@ interp_throw (ThreadContext *context, MonoException *ex, InterpFrame *frame, con
 	if (mono_object_isinst_checked ((MonoObject *) ex, mono_defaults.exception_class, error)) {
 		MonoException *mono_ex = ex;
 		if (!rethrow) {
+#ifdef HOST_BROWSER
+			mono_wasm_exc_note_fresh_throw (mono_ex);
+#endif
 			mono_ex->stack_trace = NULL;
 			mono_ex->trace_ips = NULL;
 		}
@@ -10972,6 +10975,7 @@ wasm_jit_throw_internal (MonoObject *exc, gboolean rethrow)
 	 * original throw (mirrors interp_rethrow / mini_llvmonly_rethrow_exception, which skip the rebuild). */
 	if (!rethrow && mono_object_isinst_checked (exc, mono_defaults.exception_class, error)) {
 		MonoException *mex = (MonoException *) exc;
+		mono_wasm_exc_note_fresh_throw (mex);
 		mex->stack_trace = NULL;
 		mex->trace_ips = NULL;
 	}

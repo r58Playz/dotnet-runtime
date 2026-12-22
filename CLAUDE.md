@@ -198,6 +198,10 @@ call"). Line numbers drift: if something surprising turns up, re-check the tree 
   anything that only wants an assembly on the LMF walk (`Type.GetType` walks ~1 M times a boot; as V8 walks that was
   47.6 s). A phantom INTERP_EXIT push must be marked (`interp_lmf_mark_phantom`). In `[wasm-jit stackwalk]` every
   `fallback` and `verify fail` must read 0; `MONO_WASM_STACKWALK_VERIFY=1` checks each walk against the legacy one.
+  V8 summarizes every wasm frame it captures (~4 us each, `frames.cc` WasmFrame::Summarize), so an exception's walk
+  captures only `MONO_WASM_EXC_SW_PREFIX` frames and extends past them only when the handler is further down, and a
+  fresh throw of an object thrown before (Java's stackless singletons) keeps the LMF trace (`MONO_WASM_EXC_REUSED`,
+  `exc_reused=`): 26.4.1's Netty threads throw one ~440 times a second (findings 2026-12-21).
 
 ## Architecture invariants -- check a design against these before building it
 
