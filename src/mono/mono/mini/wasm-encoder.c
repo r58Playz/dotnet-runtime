@@ -142,6 +142,14 @@ wasm_const_note (WasmBuf *b, guint32 off, guint32 val, guint8 enc)
 	c.op = cs->op;
 	if (c.kind == WASM_CONST_PLAIN || (!c.kind && !cs->find (cs->ctx, &c)))
 		return;
+	if (c.val != val) {   /* a stand-in (WJ_STAND_IN): find put in the number it stands for */
+		b->len = off;
+		if (enc == WASM_CONST_MEMARG)
+			wasm_uleb (b, c.val);
+		else
+			wasm_sleb (b, enc == WASM_CONST_I32 ? (gint64) (gint32) c.val : (gint64) c.val);
+		c.len = (guint8) (b->len - off);
+	}
 	if (cs->n == cs->cap) {
 		cs->cap = cs->cap ? cs->cap * 2 : 16;
 		cs->v = (WasmConst *) g_realloc (cs->v, sizeof (WasmConst) * (gsize) cs->cap);

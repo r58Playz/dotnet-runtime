@@ -14056,9 +14056,9 @@ calli_end:
 					idx = offset & 0x3f;
 
 					array_reg = alloc_ireg (cfg);
-					MONO_EMIT_NEW_LOAD_MEMBASE (cfg, array_reg, static_data_reg, idx * TARGET_SIZEOF_VOID_P);
+					MONO_EMIT_NEW_LOAD_MEMBASE (cfg, array_reg, static_data_reg, WJ_STAND_IN (cfg, idx * TARGET_SIZEOF_VOID_P, WJ_SYM_TLS_ARRAY, field));
 					dreg = alloc_ireg (cfg);
-					EMIT_NEW_BIALU_IMM (cfg, ins, OP_ADD_IMM, dreg, array_reg, ((offset >> 6) & 0x1ffffff));
+					EMIT_NEW_BIALU_IMM (cfg, ins, OP_ADD_IMM, dreg, array_reg, WJ_STAND_IN (cfg, (offset >> 6) & 0x1ffffff, WJ_SYM_TLS_OFFSET, field));
 				}
 			} else if ((cfg->compile_aot && is_special_static) ||
 					(context_used && is_special_static)) {

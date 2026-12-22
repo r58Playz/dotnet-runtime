@@ -1945,6 +1945,8 @@ typedef enum {
 	WJ_SYM_DEP_WORD,      /* this body's MONO_WASM_JIT_CHA_DEP word */
 	WJ_SYM_RETIRED,       /* this body's MONO_WASM_JIT_CHA_RETIRED word */
 	WJ_SYM_SPECIAL_STATIC, /* a thread-static field's offset */
+	WJ_SYM_TLS_ARRAY,     /* ... the part of it that picks the array in the thread's static_data, in bytes */
+	WJ_SYM_TLS_OFFSET,    /* ... and the place in that array */
 	WJ_SYM_PATCH = 0x100, /* + a MonoJumpInfoType: what mono's AOT compiler would have written a patch for */
 	WJ_SYM_CLASS = WJ_SYM_PATCH + MONO_PATCH_INFO_CLASS,
 	WJ_SYM_VTABLE = WJ_SYM_PATCH + MONO_PATCH_INFO_VTABLE,
@@ -1958,6 +1960,7 @@ typedef enum {
 void mono_wasm_jit_syms_begin (MonoCompile *cfg);
 void mono_wasm_jit_sym (MonoCompile *cfg, gconstpointer p, guint32 size, int kind, gconstpointer sym);
 void mono_wasm_jit_sym_ins (MonoCompile *cfg, MonoInst *ins, guint32 val, int kind, gconstpointer sym);
+guint32 mono_wasm_jit_stand_in (MonoCompile *cfg, guint32 val, int kind, gconstpointer sym);
 /* What the code being compiled takes for true that another session has to find true before it runs the code. */
 typedef enum {
 	WJ_ASSUME_INIT,       /* sym, a class with a static constructor, is initialized */
@@ -1976,6 +1979,8 @@ wj_named (MonoCompile *cfg, gconstpointer p, int kind, gconstpointer sym)
 	return (gpointer) p;
 }
 #define WJ_NAMED(cfg,p,kind,sym) (wj_named ((cfg), (p), (kind), (sym)))
+/* VAL, a run-specific small number of SYM's that a pass can fold into another immediate or copy with its instruction, which WJ_NAME_INS would not follow. */
+#define WJ_STAND_IN(cfg,val,kind,sym) (G_UNLIKELY ((cfg)->wasm_jit_syms != NULL) ? mono_wasm_jit_stand_in ((cfg), (val), (kind), (sym)) : (guint32) (val))
 #define WJ_NAME_INS(cfg,ins,val,kind,sym) do { if (G_UNLIKELY ((cfg)->wasm_jit_syms != NULL)) mono_wasm_jit_sym_ins ((cfg), (ins), (val), (kind), (sym)); } while (0)
 #define WJ_ASSUME(cfg,kind,sym,val) do { if (G_UNLIKELY ((cfg)->wasm_jit_syms != NULL)) mono_wasm_jit_assume ((cfg), (kind), (sym), (val)); } while (0)
 /* Where a pointer constant nobody named was made. */
@@ -1987,6 +1992,7 @@ wj_named (MonoCompile *cfg, gconstpointer p, int kind, gconstpointer sym)
 #define WJ_ORIGIN(cfg,p) do { } while (0)
 #define WJ_NAMED(cfg,p,kind,sym) ((gpointer) (p))
 #define WJ_NAME_INS(cfg,ins,val,kind,sym) do { } while (0)
+#define WJ_STAND_IN(cfg,val,kind,sym) ((guint32) (val))
 #endif
 
 

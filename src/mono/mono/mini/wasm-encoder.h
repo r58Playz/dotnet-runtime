@@ -474,7 +474,8 @@ typedef struct {
 typedef struct _WasmConsts {
 	WasmConst *v;
 	guint32    n, cap;
-	/* What `val` is: fills c->kind, c->sym and c->delta, or returns FALSE for a value that is the same in every session. */
+	/* What `val` is: fills c->kind, c->sym and c->delta, or returns FALSE for a value that is the same in every session. Where `val`
+	 * only stands for a number, it puts that in c->val, and that is what the code gets. */
 	gboolean (*find) (gpointer ctx, WasmConst *c);
 	gpointer   ctx;
 	WasmConst  next [4];   /* wasm_const_name's, not written yet */

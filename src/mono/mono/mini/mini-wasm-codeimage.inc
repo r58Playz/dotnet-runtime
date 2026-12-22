@@ -39,9 +39,16 @@ typedef struct {
 	guint32    n, cap;
 	WjSymIns  *in;       /* instructions with a small run-specific immediate (an interface id) */
 	guint32    nin, cin;
+	WjSymIns  *st;       /* stand-ins (mono_wasm_jit_stand_in) */
+	guint32    nst, cst;
 	WjAssume  *as;
 	guint32    nas, cas;
 } WjSymTab;
+
+/* The k-th stand-in of a compile is this + k * the step; what a pass adds to it (a field's place in a struct) stays below the step. */
+#define WJ_STAND_IN_BASE 0x7c5a2000u
+#define WJ_STAND_IN_STEP 0x2000u
+#define WJ_STAND_IN_MAX  1024
 
 static const char *
 wj_sym_kind_name (int k)
@@ -49,7 +56,7 @@ wj_sym_kind_name (int k)
 	static const char * const nm [] = { "UNNAMED", "plain", "imethod", "statics", "literal", "signature", "word", "ic-virtual",
 		"ic-aot", "ic-delegate", "eh-table", "vslow", "site-id", "site-vpic", "site-dpic", "fslot", "iid-byte", "iid-bit", "iid",
 		"rgctx", "method-hash", "s2-count", "handle", "osr", "ptr", "cha", "wrapper",
-		"cha-own", "dep-word", "retired", "thread-static" };
+		"cha-own", "dep-word", "retired", "thread-static", "tls-array", "tls-offset" };
 	static char other [32];
 	if (k >= 0 && k < (int) G_N_ELEMENTS (nm))
 		return nm [k];
@@ -62,6 +69,8 @@ mono_wasm_jit_syms_begin (MonoCompile *cfg)
 {
 	WjSymTab *t;
 	if (G_LIKELY (!mono_wasm_jit_code_image))
+		return;
+	if (emscripten_get_heap_size () > WJ_STAND_IN_BASE)   /* a stand-in would look like an address: this body is not recorded */
 		return;
 	t = (WjSymTab *) mono_mempool_alloc0 (cfg->mempool, sizeof (WjSymTab));
 	t->cfg = cfg;
@@ -144,6 +153,31 @@ mono_wasm_jit_sym_ins (MonoCompile *cfg, MonoInst *ins, guint32 val, int kind, g
 	t->nin++;
 }
 
+/* A number that no address and hardly an integer of the program is, to be compiled in place of VAL: whatever becomes of it (added to a load's
+ * offset, copied with it), the encoder finds it in the immediate it ends in and writes VAL there (wj_sym_find). */
+guint32
+mono_wasm_jit_stand_in (MonoCompile *cfg, guint32 val, int kind, gconstpointer sym)
+{
+	WjSymTab *t = (WjSymTab *) cfg->wasm_jit_syms;
+	guint32 k;
+	for (k = 0; k < t->nst; ++k)
+		if (t->st [k].sym == sym && t->st [k].kind == kind)
+			return WJ_STAND_IN_BASE + k * WJ_STAND_IN_STEP;
+	g_assert (t->nst < WJ_STAND_IN_MAX);   /* of thread-static fields in one method */
+	if (t->nst == t->cst) {
+		guint32 cap = t->cst ? t->cst * 2 : 16;
+		WjSymIns *v = (WjSymIns *) mono_mempool_alloc0 (cfg->mempool, sizeof (WjSymIns) * cap);
+		if (t->nst)
+			memcpy (v, t->st, sizeof (WjSymIns) * t->nst);
+		t->st = v;
+		t->cst = cap;
+	}
+	t->st [t->nst].val = val;
+	t->st [t->nst].kind = (guint16) kind;
+	t->st [t->nst].sym = sym;
+	return WJ_STAND_IN_BASE + t->nst++ * WJ_STAND_IN_STEP;
+}
+
 /* The emitter is about to write INS. */
 static void
 wj_sym_at_ins (WasmBuf *b, MonoCompile *cfg, MonoInst *ins)
@@ -166,6 +200,14 @@ wj_sym_find (gpointer ctx, WasmConst *c)
 	const WjSym *hit = NULL, *origin = NULL;
 	int ck;
 
+	if (v - WJ_STAND_IN_BASE < t->nst * WJ_STAND_IN_STEP) {
+		const WjSymIns *s = &t->st [(v - WJ_STAND_IN_BASE) / WJ_STAND_IN_STEP];
+		c->kind = s->kind;
+		c->sym = (gpointer) s->sym;
+		c->delta = (v - WJ_STAND_IN_BASE) % WJ_STAND_IN_STEP;
+		c->val = s->val + c->delta;
+		return TRUE;
+	}
 	if (v < (guint32) (gsize) &__heap_base || v >= (guint32) emscripten_get_heap_size ())
 		return FALSE;
 	for (k = t->n; k-- > 0;) {
@@ -237,7 +279,8 @@ wj_sym_describe (const WasmConst *c)
 		return mono_type_get_full_name (((MonoVTable *) c->sym)->klass);
 	case WJ_SYM_PATCH + MONO_PATCH_INFO_CLASS: case WJ_SYM_STATICS: case WJ_SYM_IID: case WJ_SYM_IID_BYTE: case WJ_SYM_IID_BIT:
 		return mono_type_get_full_name ((MonoClass *) c->sym);
-	case WJ_SYM_SPECIAL_STATIC: case WJ_SYM_PATCH + MONO_PATCH_INFO_FIELD: case WJ_SYM_PATCH + MONO_PATCH_INFO_SFLDA:
+	case WJ_SYM_SPECIAL_STATIC: case WJ_SYM_TLS_ARRAY: case WJ_SYM_TLS_OFFSET:
+	case WJ_SYM_PATCH + MONO_PATCH_INFO_FIELD: case WJ_SYM_PATCH + MONO_PATCH_INFO_SFLDA:
 		return mono_field_full_name ((MonoClassField *) c->sym);
 	default:
 		return NULL;
@@ -494,7 +537,7 @@ cw_sym_payload (WjCiw *w, int kind, gconstpointer sym, guint32 base)
 	case WJ_SYM_PATCH + MONO_PATCH_INFO_FIELD:
 		cw_field (w, (MonoClassField *) p);
 		break;
-	case WJ_SYM_SFLDA: case WJ_SYM_SPECIAL_STATIC:
+	case WJ_SYM_SFLDA: case WJ_SYM_SPECIAL_STATIC: case WJ_SYM_TLS_ARRAY: case WJ_SYM_TLS_OFFSET:
 		cw_field (w, (MonoClassField *) sym);
 		break;
 	case WJ_SYM_LITERAL: {
@@ -609,6 +652,7 @@ wj_ci_kind_is_number (int kind)
 	switch (kind) {
 	case WJ_SYM_IID: case WJ_SYM_IID_BYTE: case WJ_SYM_IID_BIT: case WJ_SYM_METHOD_HASH: case WJ_SYM_FSLOT:
 	case WJ_SYM_SITE_ID: case WJ_SYM_SITE_VPIC: case WJ_SYM_SITE_DPIC: case WJ_SYM_SPECIAL_STATIC:
+	case WJ_SYM_TLS_ARRAY: case WJ_SYM_TLS_OFFSET:
 		return TRUE;
 	default:
 		return FALSE;
@@ -1548,11 +1592,17 @@ cr_sym_value (WjCir *r, int kind, const guint32 *val, guint32 nval)
 		MonoVTable *vt = cr_vtable (r, f ? m_field_get_parent (f) : NULL);
 		return vt ? (guint32) (gsize) mono_static_field_get_addr (vt, f) : 0;
 	}
-	case WJ_SYM_SPECIAL_STATIC: {
+	case WJ_SYM_SPECIAL_STATIC: case WJ_SYM_TLS_ARRAY: case WJ_SYM_TLS_OFFSET: {
 		MonoClassField *f = cr_field (r);
 		MonoVTable *vt = cr_vtable (r, f ? m_field_get_parent (f) : NULL);
 		guint32 v = vt ? GPOINTER_TO_UINT (mono_special_static_field_get_offset (f, error)) : 0;
-		return cr_failed (r, error) ? 0 : v;
+		if (cr_failed (r, error))
+			return 0;
+		if (kind != WJ_SYM_SPECIAL_STATIC && (v & 0x80000000)) {   /* a context-static: not in the thread's data */
+			r->no = "field is not thread-static";
+			return 0;
+		}
+		return kind == WJ_SYM_TLS_ARRAY ? (v & 0x3f) * TARGET_SIZEOF_VOID_P : kind == WJ_SYM_TLS_OFFSET ? (v >> 6) & 0x1ffffff : v;
 	}
 	case WJ_SYM_LITERAL: {
 		extern gpointer mono_wasm_jit_intern_literal (MonoObject *o);

@@ -23,6 +23,9 @@ typedef void    *gpointer;
 #define g_free(p)        free(p)
 #define g_new(t,n)       ((t*)malloc(sizeof(t)*(size_t)(n)))
 #define g_new0(t,n)      ((t*)calloc((size_t)(n),sizeof(t)))
+#define G_LIKELY(c)      __builtin_expect(!!(c),1)
+#define G_UNLIKELY(c)    __builtin_expect(!!(c),0)
+#define G_N_ELEMENTS(a)  (sizeof(a)/sizeof((a)[0]))
 #define g_snprintf       snprintf
 #define g_assert(c)      do { if (!(c)) { fprintf(stderr,"assert %s:%d: %s\n",__FILE__,__LINE__,#c); abort(); } } while (0)
 #define g_assertf(c,...) do { if (!(c)) { fprintf(stderr,"assert %s:%d: ",__FILE__,__LINE__); fprintf(stderr,__VA_ARGS__); fputc('\n',stderr); abort(); } } while (0)
