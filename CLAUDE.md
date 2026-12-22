@@ -819,8 +819,23 @@ unread (below), 2026-12-22: FO 19.8 s against 29.2 compared, 262n 13.1 against 1
   to provoke it: one a loader defines (`world.level.block.Block`; `util.Mth` is reached by compiled code alone, and nothing notices).
 * **A transform inserted with `JavaMoveType.Before` at a jump's target is dead code**: it lands in front of the label. Use `AfterLabels`, and look at the transformed class
   (`~/fna-wasm/xrt-build/knotform/go.sh` does it for Fabric's loader without a deploy).
-* Saved tier-2 code (`mini-wasm-codeimage.inc`, `MONO_WASM_JIT_CODE_IMAGE_FILE`, `wjharness/ledger/codeimage.py`) is a separate
-  mechanism, off by default: 1.0-1.8 s off the first frame of 262n on top of class images (2026-12-21).
+* **Saved code** (`mini-wasm-codeimage.inc`, `MONO_WASM_JIT_CODE_IMAGE_FILE=/code/<file>`, off by default) is a separate mechanism: a
+  session records its JIT'd bodies (`MONO_WASM_JIT_CODE_IMAGE=5`), `wjharness/ledger/codeimage.py pack` makes a file of them, and a
+  body is bound once what it assumes holds. **A file fits one build and one set of `MONO_*` knobs**: record again after any runtime build.
+  `codeimage.py unit` frames the tier-0 bodies into one module whose bytes never change (`wjharness/codeunit`; run its `check.py` on a new
+  unit), so Chromium keeps its compiled code on disk. FO from Play with classes unread, returning player, against no saved code (2026-12-22): first
+  frame 14.7-15.1 s against 18.2-18.7 and title 22.2 against 28.2 on the P-cores (n=2 a side); 53.8-55.7 against 66.2-66.8 and 86.6-88.4
+  against 111.3-111.8 on the N6000 (n=2 a side), whose starts are limited by energy (6 W): only less CPU over ALL threads helps there.
+  262n on the P-cores: 10.2-10.6 against 12.1 and 13.2-13.6 against 16.6-16.7 (n=2 a side). Without its module (missing, another one, cut short) the
+  start goes on without the unit.
+* **Code in the unit reads what is this session's own from `wj_cu_word`**, never from an immediate. A new emitter constant that differs
+  between starts needs a symbol, or it is baked wrong into every later start.
+* **Chromium caches neither a response nor the compiled wasm of one whose certificate it was told to ignore** (`--ignore-certificate-errors`,
+  or a warning clicked through): it writes the code and never reads it back. Measure warm starts with `bootcheck --cache DIR` (the harness
+  accepts the dev server's key) or from `http://localhost`, and the unit's URL needs `immutable`.
+* **The preparing thread** (`interp-prepare.inc`, `IKVM_PREPARE_METHODS`) makes the interpreter code of the methods the last start called, on
+  a second thread; the page turns it on only where there are more than 4 CPUs, so not on the N6000. In its `[interp prepare]` line `failed`, `late` and `stale` should read ~0; no line at the title means it is still looking for images
+  that never loaded.
 
 ## The GL stack: mesa-wink, GL on the main thread (R477)
 
