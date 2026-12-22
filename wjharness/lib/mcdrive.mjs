@@ -51,11 +51,12 @@
 // then only ever tightens.
 import { spawn, execSync, spawnSync } from "child_process";
 import { mkdirSync, rmSync, existsSync, openSync, readSync, writeSync, closeSync, statSync, writeFileSync, appendFileSync, readFileSync, readdirSync, renameSync } from "fs";
+import { createHash, X509Certificate } from "crypto";
 import { join, resolve } from "path";
 import { connect, attachPage, blockedHostArgs } from "./browser.mjs";
 import { readPartitionStats } from "./partition-alloc.mjs";
 import { SEEDS, resolveSeed, seedFromArgs } from "./seeds.mjs";
-import { serveUrl, IS_DARWIN, cloneCopyArgs, angleBackend } from "./paths.mjs";
+import { serveUrl, IS_DARWIN, cloneCopyArgs, angleBackend, cfg } from "./paths.mjs";
 export { SEEDS, resolveSeed, seedFromArgs };
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1257,6 +1258,13 @@ export function buildUrl ({ base = serveUrl(), knobs = {}, runtimeOptions = {}, 
  * glfwCreateWindow with GLFW error 65544, killing the game before the title screen (faults.sh scores that
  * as VOID for exactly this reason).
  */
+function devServerKeyArgs () {
+  const app = cfg("IKVMCRAFT"), pem = join(app || "", "frontend/node_modules/.vite/basic-ssl/_cert.pem");
+  if (!app || !existsSync(pem) || process.env.MC_NO_KEY === "1") return [];
+  const der = new X509Certificate(readFileSync(pem)).publicKey.export({ type: "spki", format: "der" });
+  return [`--ignore-certificate-errors-spki-list=${createHash("sha256").update(der).digest("base64")}`];
+}
+
 export function launchGame ({ url, profile, logPath, jsFlags = null, extraArgs = [], headless = true, chromeBin = null }) {
   const bin = chromeBin || process.env.CHROME_BIN || "/usr/bin/chromium";
   const cdpPort = process.env.MC_CDP_PORT || 9333;
@@ -1281,6 +1289,9 @@ export function launchGame ({ url, profile, logPath, jsFlags = null, extraArgs =
      * it is for memory validation only, never for a profiling run. */
     ...(process.env.MC_SANDBOX === "1" ? [] : ["--no-sandbox"]),
     "--ignore-certificate-errors",
+    /* Accepted by key as well, which leaves no error on its responses: Chromium neither keeps a response with one in its HTTP
+     * cache nor uses the compiled wasm it cached for it, so without this a warm start measures as a cold one (2026-12-22). */
+    ...devServerKeyArgs(),
     "--unlimited-storage",
     /* WebGPU: the GL backend is mesa-wink (Mesa's OpenGL on WebGPU, plan swirling-moore GL3), and Linux Chromium
      * exposes navigator.gpu only behind --enable-unsafe-webgpu with Vulkan enabled (the flags mesa-wink's own

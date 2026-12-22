@@ -19,7 +19,7 @@
 import { launchGame, buildUrl, seedProfile, sleep, markersFor, seedFromArgs, cdpConnect, driveLauncher, launcherState, monotonic } from "../lib/mcdrive.mjs";
 import { attachPage } from "../lib/browser.mjs";
 import { classifyLine, ENV } from "../lib/verdict.mjs";
-import { mkdirSync, readFileSync, existsSync, readdirSync, writeFileSync } from "fs";
+import { mkdirSync, readFileSync, existsSync, readdirSync, writeFileSync, cpSync, rmSync, statSync } from "fs";
 import { spawn, spawnSync } from "child_process";
 import { join, resolve } from "path";
 import { defaultOut, HARNESS } from "../lib/paths.mjs";
@@ -61,6 +61,18 @@ const OUT = defaultOut("bootcheck", str("out", null));
 
 const profile = seedProfile(join(OUT, `profile-${TAG}`), { seed: SEED });
 const logPath = join(OUT, `${TAG}.log`);
+/* --cache DIR: start with the browser's HTTP and code caches of the last start that named DIR, and leave this one's there: what
+ * a returning player has, on a profile that is otherwise fresh. */
+const CACHE = str("cache", null), CACHES = ["Cache", "Code Cache"];
+const copyCaches = (from, to) => {
+  for (const c of CACHES)
+    if (existsSync(join(from, c))) {
+      rmSync(join(to, c), { recursive: true, force: true });
+      mkdirSync(to, { recursive: true });
+      cpSync(join(from, c), join(to, c), { recursive: true });
+    }
+};
+if (CACHE) copyCaches(CACHE, join(profile, "Default"));
 /* --jprop K=V: a Java system property (index.ts ?jprop.), e.g. fabric.debug.logClassLoad=true for a class-load census */
 const JPROPS = args.flatMap((a, i) => (a === "--jprop" ? [args[i + 1]] : []));
 const url = (() => { const u = new URL(buildUrl({ knobs: KNOBS, seed: SEED }));
@@ -97,16 +109,31 @@ const isFail = (line) => {
 /* CPU-seconds the browser has used so far, every process and thread of it: what a boot costs a device that its power limit holds back
  * (the N6000's boots all average 5.4-5.9 W under a 6 W limit, findings 2026-12-22), where a helper thread's work costs as much as the game's. */
 const cpuSeconds = () => {
-  let ticks = 0;
+  const by = {};
   for (const d of readdirSync("/proc")) {
     if (!/^\d+$/.test(d)) continue;
     try {
-      if (!readFileSync(`/proc/${d}/cmdline`, "utf8").includes(profile)) continue;
+      const cl = readFileSync(`/proc/${d}/cmdline`, "utf8");
+      if (!cl.includes(profile)) continue;
+      const kind = /--utility-sub-type=\w*\.mojom\.(\w+)/.exec(cl)?.[1] ?? /--type=([\w-]+)/.exec(cl)?.[1] ?? "browser";
       const st = readFileSync(`/proc/${d}/stat`, "utf8"), f = st.slice(st.lastIndexOf(")") + 2).split(" ");
-      if (+d !== process.pid) ticks += +f[11] + +f[12];
+      if (+d === process.pid) continue;
+      let left = (+f[11] + +f[12]) / 100;
+      if (kind === "renderer")   /* by thread name; what stays under the process's own is of threads that have ended */
+        for (const t of readdirSync(`/proc/${d}/task`))
+          try {
+            const ts = readFileSync(`/proc/${d}/task/${t}/stat`, "utf8"), q = ts.lastIndexOf(")"), g = ts.slice(q + 2).split(" ");
+            const name = `renderer/${ts.slice(ts.indexOf("(") + 1, q)}`, s = (+g[11] + +g[12]) / 100;
+            by[name] = (by[name] ?? 0) + s; left -= s;
+          } catch {}
+      by[kind] = (by[kind] ?? 0) + left;
     } catch {}
   }
-  return ticks / 100;
+  return by;
+};
+const cpuSince = (a) => {
+  const b = cpuSeconds(), d = Object.keys(b).map((k) => [k, b[k] - (a[k] ?? 0)]).sort((x, y) => y[1] - x[1]);
+  return `${d.reduce((s, x) => s + x[1], 0).toFixed(1)} s, all threads, since Play: ${d.filter((x) => x[1] >= 0.1).map(([k, v]) => `${k} ${v.toFixed(1)}`).join(", ")}`;
 };
 
 /* MC_JS_FLAGS: more V8 flags (--perf-basic-prof names the code; its map stays in /tmp for whoever asked) */
@@ -145,7 +172,7 @@ try {
         if (!seen.has(m.name) && m.rx.test(line)) {
           seen.add(m.name);
           console.log(`  ${((Date.now() - t0) / 1000).toFixed(1).padStart(6)}s  ${m.name}`);
-          if (m.name === "firstFrame" || m.name === "titleReady") console.log(`  cpu ${m.name} ${(cpuSeconds() - cpu0).toFixed(1)} s, all threads, since Play`);
+          if (m.name === "firstFrame" || m.name === "titleReady") console.log(`  cpu ${m.name} ${cpuSince(cpu0)}`);
         }
       }
       if (!verdict && READY.test(line)) verdict = failClass ? "PASS-FAULTED" : "PASS";
@@ -239,9 +266,18 @@ try {
   }
   console.log(`\n${TAG}: ${verdict}${failClass ? ` [${failClass}]` : ""}${detail ? "\n  " + detail : ""}`);
 } finally {
+  if (CACHE && conn) {   /* an orderly exit, which writes what is still in memory */
+    try { await Promise.race([conn.send("Browser.close"), sleep(3000)]); } catch { }
+    await sleep(4000);
+  }
   try { conn?.close?.(); } catch { }
   try { game.kill(); } catch { }
   await sleep(2000);
+  if (CACHE) {
+    copyCaches(join(profile, "Default"), CACHE);
+    const mb = (d) => { let s = 0; try { for (const e of readdirSync(d, { recursive: true, withFileTypes: true })) if (e.isFile()) s += statSync(join(e.parentPath, e.name)).size; } catch { } return (s / 1e6).toFixed(0); };
+    console.log(`caches kept in ${CACHE}: ${CACHES.map((c) => `${c} ${mb(join(CACHE, c))} MB`).join(", ")}, of it wasm ${mb(join(CACHE, "Code Cache/wasm"))} MB`);
+  }
 }
 /* node v26's process.exit() can deadlock in its own platform teardown -- R498 caught one live: main, the last V8Worker
  * and SignalInspector all in __futex_wait, no children, ~1 boot in 15 -- and the caller's timeout then reaps it minutes
