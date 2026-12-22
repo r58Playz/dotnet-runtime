@@ -788,6 +788,30 @@ number.
 | ikvmc static compilation of Minecraft | out of scope: runtime version loading and drop-in mods are requirements |
 | IKVM lazy class loading off (`IKVM_LAZY_CLASS_LOADING=0`) as a speed lever | stays ON: eager linking works only for mod sets that happen to load under IKVM's eager loading, and full mod compatibility is a requirement (2026-11-08). Its cost (x1.25 cycles on CoreCLR even with every relink; R527's erased signatures on jbox2d) is won back inside lazy mode. Measuring it off as an instrument is fine; proposing to ship it is not |
 
+## Class images: classes compiled ahead of time
+
+A class image is a .NET assembly `ikvmc` made of Java classes, one per library jar, and optionally one of a game with its mods
+(`IKVM_GAME_IMAGE=<name>.dll`; it holds Mojang's code, so it is git-ignored and off by default). The jars stay on the class path; IKVM
+takes the image's class where the bytes a loader defines are the ones it was compiled from (`ikvm.lang.ClassImagePolicy`,
+IKVM `src/IKVM.Runtime/ClassImages/`; ikvmcraft `loader/ClassImages.cs`). `IKVM_CLASS_IMAGES=0` translates everything.
+P-cores, from Play, 2026-12-21: 26.2 + Fabulously Optimized first frame 28.2 s against 66.8 without images (n=3); 262n 15.1 s
+against 31.5 with the libraries' alone (n=6 / n=3), its server tick -4.5% cycles against no images (n=3 a side, disjoint).
+
+* **Read `excluded=` in the last `[IKVM classimage]` line; a pass says nothing about it.** It is under 100 when the image is in use. A
+  class that differs takes every class that refers to it along: one wrong name excluded 5,260, without an error.
+* **IKVM compares a class only when a Java loader defines it** (a few hundred of ~6,000). Compiled code that calls X reaches the image's
+  X with no comparison, so what an image was made from is checked before it is used: IKVM's module ids, and for the game's the class
+  path, the mods by name and size, the mixins that apply, and the library images it was compiled against.
+* **Build order**, after any change to IKVM: `wj ikvm-runtime --java --install`, deploy, a recorded session (`IKVM_CLASS_IMAGE_PRINT=1`),
+  `build-images.py --session <log>`, **a second recorded session, which uses those**, then `build-game-image.py`. A session recorded
+  while the libraries' images are refused puts their classes into the game's image, and the game crashes; the builder refuses its log.
+* **The way back** (`frontend/src/dotnet/classimages.ts`): after a mismatch, or a crash as the game starts, the page starts it again
+  without the image, and remembers it as refused (localStorage `ikvmcraft-class-images`; a crash or a dead page has to happen twice).
+  So a run on a reused profile may not be using its image. `IKVM_CLASS_IMAGE_TEST_CHANGE=<class>` defines one class from other bytes,
+  to provoke it: one a loader defines (`world.level.block.Block`; `util.Mth` is reached by compiled code alone, and nothing notices).
+* Saved tier-2 code (`mini-wasm-codeimage.inc`, `MONO_WASM_JIT_CODE_IMAGE_FILE`, `wjharness/ledger/codeimage.py`) is a separate
+  mechanism, off by default: 1.0-1.8 s off the first frame of 262n on top of class images (2026-12-21).
+
 ## The GL stack: mesa-wink, GL on the main thread (R477)
 
 Mesa's GL on the `gex_wgpu` Gallium driver over WebGPU. In the mesa-wink checkout, `bash wink/build.sh --variant=mt
