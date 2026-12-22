@@ -212,7 +212,7 @@ mono_interp_prepare_run (const char *path, int ms)
 	WjPrepMethod *methods = NULL;
 	MonoImage **images = NULL;   /* once their methods can be made */
 	guint8 *done = NULL;
-	int made = 0, called = 0, failed = 0, first = 0, left;
+	int made = 0, called = 0, failed = 0, first = 0, left, since, nap = 20;
 	gint64 start = mono_msec_ticks (), busy = 0;
 	FILE *f = fopen (path, "rb");
 
@@ -238,10 +238,13 @@ mono_interp_prepare_run (const char *path, int ms)
 		gint64 pass = mono_msec_ticks ();
 		gboolean again = FALSE;
 		left = 0;
+		since = 1024;
 		for (int i = first; i < (int) h.nmethods && !again; ++i) {
 			WjPrepMethod *m = &methods [i];
-			/* a newly loaded image's come first: the calls are about to reach them */
-			if ((i & 1023) == 0 || i == first) {
+			/* A newly loaded image's come first: the calls are about to reach them. Looked for once in as many methods made, not
+			 * passed: a list from before an update names images that never come, and going over it is then all this thread does. */
+			if (since >= 1024) {
+				since = 0;
 				MONO_ENTER_GC_UNSAFE;
 				GPtrArray *all = mono_alc_get_all_loaded_assemblies ();
 				for (guint k = 0; k < h.nimages; ++k) {
@@ -251,6 +254,7 @@ mono_interp_prepare_run (const char *path, int ms)
 						if (wj_prep_closed (image, seen)) {
 							images [k] = image;
 							again = i != first;
+							nap = 20;
 						}
 						g_hash_table_destroy (seen);
 					}
@@ -267,6 +271,7 @@ mono_interp_prepare_run (const char *path, int ms)
 				continue;
 			}
 			done [i] = 1;
+			since++;
 			MONO_ENTER_GC_UNSAFE;
 			{
 				ERROR_DECL (error);
@@ -290,8 +295,10 @@ mono_interp_prepare_run (const char *path, int ms)
 		busy += mono_msec_ticks () - pass;
 		if (again)
 			left = 1;
-		else if (left)
-			g_usleep (20 * 1000);
+		else if (left) {
+			g_usleep (nap * 1000);
+			nap = MIN (nap * 2, 320);
+		}
 	} while (left && mono_msec_ticks () - start < ms);
 
 	printf ("[interp prepare] %d of %u made in %d ms of %d, %d called before their turn, %d failed, %d not for lack of an assembly; so far %d taken, %d late, %d stale\n", made, h.nmethods,
