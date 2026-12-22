@@ -770,6 +770,7 @@ number.
 | WasmGC as a redesign target | slower than linear memory in TeaVM (R180) and no faster than JS in CheerpJ (R526); mono's heap, metadata and AOT half share linear-memory objects with JIT code |
 | exception handling as a cost | 0.24% self. `mono_llvm_cpp_catch_exception` on 92.5% of stacks is a wrapper frame, not an exception in flight. What does cost is the R353 record every activation of an EH method pays (3.0 M a tick on 26.2, 2026-11-07). |
 | inlining methods with clauses (`MONO_WASM_JIT_EH_INLINE`) | three Q60 A/Bs on 1.16.1 (2026-11-06): +3.6% cycles at 39, +1.5% at 35, +3.5% at 423 with the hot callee (DataTracker.getEntry) admitted, calls flat. A clause-free caller that takes an EH callee becomes an EH root and pays the record itself. It pays only if a root can gain clauses without a per-activation record (E4, unbuilt) |
+| mono's C at `-O3` (upstream builds it for browsers with `-Os`) | mctick P 6.12 and 6.12 ms/tick at `-Os`, 6.18 and 6.11 at `-O3` (n=2 a side, 2026-12-22); a start on the N6000 the same (n=3 a side); main module +0.4 MiB. `-Oz` on the AOT code is under 1% smaller |
 | the interpreter on the hot path | `mono_interp_exec_method` 1.12x per stack; 72% of stacks hold only the thread-entry frame |
 | Liftoff / V8 tiering | 98.4% of the tier's time is TurboFan; the residue is ~1.8%, and `compilationPriority` is experimental (R370) |
 | local renaming, coalescing, `local.tee`, copy chains (`MONO_WASM_JIT_COALESCE`) | local ops are free in V8; wire size only |
@@ -812,6 +813,8 @@ unread (below), 2026-12-22: FO 19.8 s against 29.2 compared, 262n 13.1 against 1
 
 * **Read `excluded=` in the last `[IKVM classimage]` line; a pass says nothing about it.** It is under 100 when the image is in use. A
   class that differs takes every class that refers to it along: one wrong name excluded 5,260, without an error.
+* **A stack walk must not load a class** (IKVM `RuntimeJavaType.FrameClassObject`): an image's code can run a class before its loader defined it, and a load from
+  inside a walk re-enters whatever is loading. Mixin logs while it transforms, the logger walks the stack: `ReEntrantTransformerError`, 2 of 2 FO starts on the N6000.
 * **IKVM compares a class only when a Java loader defines it** (a few hundred of ~6,000). Compiled code that calls X reaches the image's
   X with no comparison, so what an image was made from is checked before it is used: IKVM's module ids, and for the game's the class
   path, the mods by name and size, the mixins that apply, and the library images it was compiled against.
@@ -912,6 +915,9 @@ inlined away). Prove a revert both ways: the new marker present and the reverted
   the packaged `libc++.so.1` / `libc++abi.so.1` on `LD_LIBRARY_PATH`; `MONO_PATH` needs the runtime pack's `native/`
   and `lib/net11.0/` and the app's DLLs), so an IR pattern can be iterated without the 9-minute build. It segfaults
   after a few dozen methods: target one name at a time (findings 2026-12-08, MONO_WASM_JIT_FILL).
+* **`make publish` ships the main module without its functions' names** (100.5 -> 75.8 MiB; ikvmcraft `split-resources.py --strip-names`); the page fetches them after a
+  crash (`frontend/src/dotnet/names.ts`). `make build` and `wj deploy` keep them, since every profile needs them; `WJ_STRIP_NAMES=1 wj deploy <marker>` deploys what is
+  published. Three names stay in, the ones `exceptions-wasm-stackwalk.inc` looks for: a new lookup by name there needs its name in `KEPT_NAMES`.
 * **The product is mixed-AOT: `make build AOT=true`** in ikvmcraft. `make build` alone does not boot (a `loader.c:1826`
   assertion ~44 s in, or an OOB). That is the missing AOT half, not a regression: check the build command before
   believing a boot failure.

@@ -226,7 +226,8 @@ done
 # batch failed at page load after a deploy). After the marker check (which reads the whole wasm), before the vite
 # restart below (vite caches the public/ listing).
 if [ -f split-resources.py ]; then
-	python3 split-resources.py || { echo "deploy: FAIL — split-resources.py" >&2; exit 1; }
+	# WJ_STRIP_NAMES=1: the main module as `make publish` makes it, without its function names. A profile needs them.
+	python3 split-resources.py ${WJ_STRIP_NAMES:+--strip-names} || { echo "deploy: FAIL — split-resources.py" >&2; exit 1; }
 	echo "  split OK       split-resources.py -> _framework/split-resources.json"
 fi
 
