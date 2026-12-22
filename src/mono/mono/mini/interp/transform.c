@@ -10402,6 +10402,88 @@ mono_wasm_jit_callee_perm_unjittable (MonoMethod *method)
 
 #endif
 
+#if HOST_BROWSER
+/* A transform made ahead of the method's first call: the copy generate () filled, and what it returned. */
+typedef struct {
+	InterpMethod imethod;
+	GSList *data_items;
+} InterpPrepared;
+
+/* prepared copies a first call took; made when the call had already transformed the method; dropped as its IL was replaced since */
+gint32 mono_interp_prepare_taken, mono_interp_prepare_late, mono_interp_prepare_stale;
+
+/*
+ * Transforms a method for its first call to find, on a thread of its own. Nothing is published: the call still does everything it
+ * did, in its order -- running the class initializer first above all -- but for generate (). An unoptimized transform reads a class's
+ * `initialized` only to leave out checks and to fold statics, so one made earlier is correct, with the checks in.
+ */
+gboolean
+mono_interp_prepare_method (InterpMethod *imethod, MonoError *error)
+{
+	MonoMethod *method = imethod->method;
+	MonoMethodHeader *header;
+	MonoGenericContext *generic_context = NULL;
+	InterpPrepared *prepared;
+
+	error_init (error);
+	if (imethod->transformed || imethod->prepared || imethod->optimized || imethod->bound_header)
+		return FALSE;
+	if ((method->iflags & (METHOD_IMPL_ATTRIBUTE_INTERNAL_CALL | METHOD_IMPL_ATTRIBUTE_RUNTIME)) ||
+	    (method->flags & (METHOD_ATTRIBUTE_PINVOKE_IMPL | METHOD_ATTRIBUTE_ABSTRACT)) || method->wrapper_type != MONO_WRAPPER_NONE)
+		return FALSE;
+	if (mono_class_is_open_constructed_type (m_class_get_byval_arg (method->klass)))
+		return FALSE;
+	mono_class_vtable_checked (method->klass, error);
+	return_val_if_nok (error, FALSE);
+	if (mono_method_signature_internal (method)->is_inflated)
+		generic_context = mono_method_get_context (method);
+	else {
+		MonoGenericContainer *generic_container = mono_method_get_generic_container (method);
+		if (generic_container)
+			generic_context = &generic_container->context;
+	}
+	header = mono_method_get_header_checked (method, error);
+	return_val_if_nok (error, FALSE);
+	if (!header)
+		return FALSE;
+
+	prepared = g_new0 (InterpPrepared, 1);
+	memcpy (&prepared->imethod, imethod, sizeof (InterpMethod));
+	prepared->data_items = generate (method, header, &prepared->imethod, generic_context, error);
+	mono_metadata_free_mh (header);
+	if (!is_ok (error)) {
+		g_free (prepared);
+		return FALSE;
+	}
+	if (imethod->transformed) {
+		mono_atomic_inc_i32 (&mono_interp_prepare_late);
+	} else {
+		mono_memory_barrier ();
+		if (!mono_atomic_cas_ptr (&imethod->prepared, prepared, NULL))
+			return TRUE;
+	}
+	g_slist_free (prepared->data_items);
+	g_free (prepared);
+	return FALSE;
+}
+
+static InterpPrepared *
+interp_take_prepared (InterpMethod *imethod)
+{
+	InterpPrepared *prepared = (InterpPrepared *)mono_atomic_xchg_ptr (&imethod->prepared, NULL);
+
+	/* A body swap binds the displaced compilation to its IL (tiering.c): from then on the method's header, which the copy was made
+	 * from, may have been the new one. Before it, the copy is of the IL this compilation is for. */
+	if (prepared && (imethod->bound_header || imethod->optimized)) {
+		mono_atomic_inc_i32 (&mono_interp_prepare_stale);
+		g_slist_free (prepared->data_items);
+		g_free (prepared);
+		prepared = NULL;
+	}
+	return prepared;
+}
+#endif
+
 void
 mono_interp_transform_method (InterpMethod *imethod, ThreadContext *context, MonoError *error)
 {
@@ -10531,8 +10613,24 @@ mono_interp_transform_method (InterpMethod *imethod, ThreadContext *context, Mon
 		return_if_nok (error);
 	}
 
-	int accessor_kind = -1;
-	char *member_name = NULL;
+	GSList *imethod_data_items;
+#if HOST_BROWSER
+	if (imethod->prepared && method == imethod->method && !header) {
+		InterpPrepared *prepared = interp_take_prepared (imethod);
+		if (prepared) {
+			memcpy (&tmp_imethod, &prepared->imethod, sizeof (InterpMethod));
+			imethod_data_items = prepared->data_items;
+			g_free (prepared);
+			mono_atomic_inc_i32 (&mono_interp_prepare_taken);
+			goto publish;
+		}
+	}
+#endif
+
+	int accessor_kind;
+	char *member_name;
+	accessor_kind = -1;
+	member_name = NULL;
 	if (!header && mono_method_get_unsafe_accessor_attr_data (method, &accessor_kind, &member_name, error)) {
 		method = mono_marshal_get_unsafe_accessor_wrapper (method, (MonoUnsafeAccessorKind)accessor_kind, member_name);
 		g_assert (method);
@@ -10559,7 +10657,6 @@ mono_interp_transform_method (InterpMethod *imethod, ThreadContext *context, Mon
 	memcpy (&tmp_imethod, imethod, sizeof (InterpMethod));
 	imethod = &tmp_imethod;
 
-	GSList *imethod_data_items;
 	MONO_TIME_TRACK (mono_interp_stats.transform_time, imethod_data_items = generate (method, header, imethod, generic_context, error));
 
 	mono_metadata_free_mh (header);
@@ -10568,14 +10665,19 @@ mono_interp_transform_method (InterpMethod *imethod, ThreadContext *context, Mon
 
 	/* Copy changes back */
 	imethod = real_imethod;
+#if HOST_BROWSER
+publish: ;
+#endif
 
 	/* COPY BACK ONLY WHAT THE TRANSFORM PRODUCED, under the METHOD's jit_mm lock (the one tiering.c's body swap holds;
 	 * the default jit_mm is a different lock for a dynamic method, so the two used not to exclude each other).
 	 * Upstream memcpy'd the whole snapshot back, which wrote the values every OTHER writer had stored while the
 	 * transform ran back to their stale snapshot: a body swap's retired/replaced_by, a tier-up's optimized_imethod,
 	 * the wasm JIT's slot/desc/fslot, the lazily built arg_offsets / ftndesc / jit_entry. */
-	gboolean published = FALSE;
-	MonoJitMemoryManager *own_mm = jit_mm_for_method (imethod->method);
+	gboolean published;
+	MonoJitMemoryManager *own_mm;
+	published = FALSE;
+	own_mm = jit_mm_for_method (imethod->method);
 	jit_mm_lock (own_mm);
 	if (!imethod->transformed) {
 		imethod->code = tmp_imethod.code;
@@ -10612,6 +10714,10 @@ mono_interp_transform_method (InterpMethod *imethod, ThreadContext *context, Mon
 	}
 	jit_mm_unlock (own_mm);
 
+#if HOST_BROWSER
+	if (published)
+		mono_interp_prepare_note (imethod->method);
+#endif
 	if (published) {
 		// FIXME Publishing of seq points seems to be racy with tiereing. We can have both tiered and untiered method
 		// running at the same time. We could therefore get the optimized imethod seq points for the unoptimized method.

@@ -319,6 +319,11 @@ struct InterpMethod {
 	//
 	// Since we have both positive and negative keys in this array, we use G_MAXINTRE as terminator.
 	int *patchpoint_data;
+#if HOST_BROWSER
+	/* What a transform on another thread made of this method ahead of its first call (interp-prepare.inc), until that call takes
+	 * it. NULL: nothing. */
+	gpointer prepared;
+#endif
 	unsigned int init_locals : 1;
 	unsigned int vararg : 1;
 	unsigned int optimized : 1;
@@ -513,6 +518,16 @@ extern GSList *mono_interp_jit_classes;
 
 void
 mono_interp_transform_method (InterpMethod *imethod, ThreadContext *context, MonoError *error);
+
+#if HOST_BROWSER
+gboolean
+mono_interp_prepare_method (InterpMethod *imethod, MonoError *error);
+
+void
+mono_interp_prepare_note (MonoMethod *method);
+
+extern gint32 mono_interp_prepare_taken, mono_interp_prepare_late, mono_interp_prepare_stale;
+#endif
 
 void
 mono_interp_transform_init (void);
