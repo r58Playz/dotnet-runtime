@@ -1226,8 +1226,13 @@ fold_ins (MonoCompile *cfg, MonoBasicBlock *bb, MonoInst *ins, MonoInst **carray
 			/* COMPILE_WASM: a MANAGED OBJECT constant (STACK_OBJ pconst) carries its GC literal-table slot in inst_p1
 			 * (method-to-ir.c, the ldstr site); the folded copy must keep it, or the backend meets a movable pointer
 			 * with no slot and bails ("managed pconst not interned", 10 tier-2 roots per run under plan2x S0). */
-			if (COMPILE_WASM (cfg) && carray [ins->dreg]->type == STACK_OBJ && carray [ins->dreg]->inst_p0)
+			if (COMPILE_WASM (cfg) && carray [ins->dreg]->type == STACK_OBJ && carray [ins->dreg]->inst_p0) {
 				ins->inst_p1 = carray [ins->dreg]->inst_p1;
+				/* the emitter goes by the type: without it the slot was ignored and the object's address baked, which is safe
+				 * only for a pinned one (an interned string; a dynamic method's is not) */
+				ins->type = STACK_OBJ;
+				ins->klass = carray [ins->dreg]->klass;
+			}
 			MONO_INST_NULLIFY_SREGS (ins);
 		} else if (num_sregs == 2 && carray [ins->sreg2] &&
 		           /* COMPILE_WASM: never turn a managed-object constant into an immediate -- the object can move, and

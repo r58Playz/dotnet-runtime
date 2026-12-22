@@ -278,6 +278,10 @@ mono_constant_fold_ins (MonoCompile *cfg, MonoInst *ins, MonoInst *arg1, MonoIns
 			 * GC literal-table slot in inst_p1 — the clone must keep it or the backend sees a
 			 * movable pointer with no trackable slot. Unused (never read) for scalar consts. */
 			dest->inst_p1 = arg1->inst_p1;
+			if (arg1->type == STACK_OBJ && arg1->inst_p1) {   /* ... and the type the backend goes by (ssa.c fold_ins) */
+				dest->type = STACK_OBJ;
+				dest->klass = arg1->klass;
+			}
 		}
 		break;
 	case OP_FMOVE:
