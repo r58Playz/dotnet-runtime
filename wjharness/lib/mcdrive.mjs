@@ -1264,7 +1264,8 @@ export function launchGame ({ url, profile, logPath, jsFlags = null, extraArgs =
     if (!/^\d+$/.test(d)) continue;
     let cmd;
     try { cmd = readFileSync(`/proc/${d}/cmdline`, "utf8"); } catch { continue; }
-    if (cmd.includes(`--remote-debugging-port=${cdpPort}\0`) && !cmd.includes("--type="))
+    /* chromium rewrites its own command line with spaces for the NULs */
+    if (new RegExp(`--remote-debugging-port=${cdpPort}(?!\\d)`).test(cmd) && /chrom/.test(cmd) && !cmd.includes("--type="))
       throw new Error(`CDP port ${cdpPort} is held by browser pid ${d}; stop that browser before launching a run`);
   }
   const args = [
