@@ -847,8 +847,11 @@ unread (below), 2026-12-22: FO 19.8 s against 29.2 compared, 262n 13.1 against 1
   - 262n from Play, P-cores, nothing of V8's kept, classes unread, 2026-12-22, first frame / title: 10.9 / 15.1 s with it (n=3), 12.6 / 17.1 without (n=2, an older build). With V8's code kept too (n=2 a
     side): FO 14.7-15.1 / 22.2 against 18.2-18.7 / 28.2, on the N6000 53.8-55.7 / 86.6-88.4 against 66.2-66.8 / 111.3-111.8. The N6000's starts are limited by energy (6 W): only less CPU over ALL threads helps there.
 * **A start can do without mono's AOT** (`-p:IkvmWasmManagedAot=false`; `PUBLISH_EXTRA=` for `wj deploy`), which takes the main module from 75.8 to 38.6 MiB without names. 262n as above, both with units of their
-  own build, n=3 a side, alternating, 2026-12-22: 12.6 / 17.0 s against AOT's 10.9 / 15.1. What the JIT refuses then runs in the interpreter, and that is what to look at first: `wj bootcheck --dump-at-title
+  own build, n=3 a side, alternating, 2026-12-22: 12.6 / 17.0 s against AOT's 10.9 / 15.1, and on the N6000 45.1 / 72.9 against 39.3 / 65.1, with 11% more energy. The server's tick and jbox2d do not differ.
+  A first visit has 4.9 MiB less to fetch (compressed), which pays for that below ~24 Mbit/s and ~7 Mbit/s. What the JIT refuses then runs in the interpreter, and that is what to look at first: `wj bootcheck --dump-at-title
   --knob MONO_WASM_JIT_STATS=1`, `[wasm-jit iroute top]` (5.1 M calls before the refusals were fixed, 0.3 M after). SIMD is off in that build: the interpreter says `Vector128.IsHardwareAccelerated` and the JIT does not.
+* **Comparing two builds from a page's cache**: files get new dates when a build is put in place, the dev server's ETag is size and date, and the browser then fetches 300-400 MB again (~13 s of a start on the N6000). Date
+  files by their contents (`runs/2026-12-22-noaot/dates.py`), and read `classes are not read` in every log: the key differs between machines, and a wrong one compares without a word of complaint.
 * **C# reaches the JIT with IR that Java never makes** (stackalloc, checked arithmetic, spans by value, nested finally). After touching how one is emitted run `wj bench/conform/build` (~20 s, no page): it compares
   with .NET's answers and fails if a method was not compiled. **A struct argument made in an earlier block than its call is dead code to mono's passes** unless it is a variable that is INDIRECT and VOLATILE
   (`mono_wasm_emit_call`).
