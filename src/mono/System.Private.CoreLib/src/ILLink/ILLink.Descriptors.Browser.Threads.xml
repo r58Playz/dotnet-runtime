@@ -1,0 +1,8 @@
+<linker>
+	<assembly fullname="System.Private.CoreLib">
+		<!-- mini/fork-wasm.c: fork_runtime -->
+		<type fullname="System.Threading.ThreadPool">
+			<method name="ResetAfterFork" />
+		</type>
+	</assembly>
+</linker>

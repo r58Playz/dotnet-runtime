@@ -37,12 +37,24 @@ addToLibrary({
         owner: new Map(),       // of a proxied call in progress: the thread it was proxied to
         spare: [],              // stacks for the UI thread's second activity and up
         ui: 0,                  // the UI thread's own stack is in use by an activity
+        // Fork. JavaScript that has state of its own beside the heap: { name, busy?(): string, save?(transfer), restore?(value) }.
+        // save's value is posted to the child, whose restore gets it before any wasm runs there; while busy() names something,
+        // the program is not forked.
+        atFork: [],
+        peers: new Map(),       // by pid, 0 the parent: { port, queues, code }
+        children: 0,
+        why: "",
+        startChild: null,       // dotnet.runtime.js: (message, transfer) => the child's Worker
 
         init() {
             const x = wasmExports;
             Coop.main = x["mono_wasm_coop_ui_thread"]();
             x["mono_wasm_coop_init"](0);
             Coop.threads.set(Coop.main, { tid: Coop.main, stack: 0, size: 0, tls: x["mono_wasm_coop_ui_tls"](), busy: 0, mail: false, name: "UI" });
+            Coop.start();
+        },
+        start() {
+            const x = wasmExports;
             if (typeof _emscripten_proxy_finish !== "undefined") {
                 const finish = _emscripten_proxy_finish;
                 _emscripten_proxy_finish = (ctx) => {
@@ -131,6 +143,7 @@ addToLibrary({
                         stack = spare + size;
                     }
                 }
+                t.at = id;
                 x["mono_wasm_coop_enter"](t.tid, stack, size, t.tls);
                 let p;
                 try { p = run(); } catch (e) { done(e); return; }
@@ -193,6 +206,91 @@ addToLibrary({
         drain(t) {
             Coop.spawn(t, () => { t.mail = false; return Coop.promising("mono_wasm_coop_check_mailbox")(); });
         },
+
+        // What a copy of the heap would hold one half of.
+        unquiet() {
+            if (Coop.owner.size) return `${Coop.owner.size} proxied calls`;
+            for (const t of Coop.threads.values()) {
+                if (t.mail) return `mail for ${t.name}`;
+                if (t.tid === Coop.main && t.busy) return "the UI thread";
+            }
+            for (const h of Coop.atFork) {
+                const what = h.busy?.();
+                if (what) return `${h.name}: ${what}`;
+            }
+            return "";
+        },
+        fork(child, arg, end) {
+            Coop.why = Coop.unquiet();
+            if (Coop.why) return 0;
+            const begin = performance.now(), pid = ++Coop.children, chunks = [], state = {}, piece = 1 << 26;
+            for (let at = 0; at < end; at += piece) chunks.push(HEAPU8.slice(at, Math.min(end, at + piece)).buffer);
+            const transfer = [...chunks];
+            for (const h of Coop.atFork) if (h.save) state[h.name] = h.save(transfer);
+            const threads = [...Coop.threads.values()].map(({ tid, stack, size, tls, busy, at, name }) => ({ tid, stack, size, tls, busy, at, name }));
+            const self = wasmExports["mono_wasm_coop_self"]();
+            const port = Coop.startChild({ pid, child, arg, end, chunks, state, threads, self, main: Coop.main, module: wasmModule }, transfer);
+            Coop.link(pid, port);
+            port.onerror = (ev) => { err(`[fork] child ${pid}: ${ev.message || "its worker failed"}`); Coop.ended(pid, 134); };
+            out(`[fork] child ${pid}: ${(end / 1048576).toFixed(0)} MiB and ${threads.length} threads in ${(performance.now() - begin).toFixed(0)} ms, for ${threads.find((t) => t.tid === self)?.name}`);
+            return pid;
+        },
+        // The child's half of init: `m` is what fork posted, and the heap is already the copy.
+        adopt(m) {
+            const x = wasmExports;
+            Coop.main = m.main;
+            for (const t of m.threads) Coop.threads.set(t.tid, { ...t, busy: 0, mail: false });
+            Coop.start();
+            x["mono_wasm_coop_fork_init"]();
+            Coop.link(0, globalThis);
+            for (const data of m.backlog) Coop.peers.get(0).port.onmessage({ data });
+            for (const h of Coop.atFork) h.restore?.(m.state[h.name]);
+            Coop.sync(m.self, () => x["mono_wasm_coop_fork_self"]());
+            for (const { tid, busy, at, stack, size, tls } of m.threads) {
+                if (!busy || tid === m.self) continue;
+                const t = Coop.threads.get(tid);
+                t.busy = 1;             // it frees itself on its own stack
+                x["mono_wasm_coop_fork_abandon"](tid, at, stack, size, tls);
+                t.busy = 0;
+                if (t.dead) Coop.free(t);
+            }
+        },
+        // before the instance is made: its memory is the parent's
+        adoptMemory(m) {
+            const need = Math.ceil(m.end / 65536) - (wasmMemory.buffer.byteLength / 65536);
+            if (need > 0) wasmMemory.grow(need);
+            updateMemoryViews();
+            let at = 0;
+            while (m.chunks.length) {
+                const chunk = new Uint8Array(m.chunks.shift());
+                HEAPU8.set(chunk, at);
+                at += chunk.length;
+            }
+        },
+        link(pid, port) {
+            const peer = { port, queues: new Map(), code: undefined };
+            Coop.peers.set(pid, peer);
+            port.onmessage = ({ data }) => {
+                if (data.ipc) {
+                    const [channel, bytes] = data.ipc;
+                    if (!peer.queues.has(channel)) peer.queues.set(channel, []);
+                    peer.queues.get(channel).push(bytes);
+                    wasmExports["mono_wasm_coop_ipc_wake"](pid, channel);
+                } else if (data.print !== undefined) {
+                    (data.error ? err : out)(data.print);
+                } else if (data.exit !== undefined) {
+                    Coop.ended(pid, data.exit);
+                }
+            };
+        },
+        ended(pid, code) {
+            const peer = Coop.peers.get(pid);
+            if (peer.code !== undefined) return;
+            peer.code = code;
+            peer.port.terminate?.();
+            wasmExports["mono_wasm_coop_ipc_wake"](pid, -1);
+        },
+
         stats() {
             const a = wasmExports["mono_wasm_coop_stats_addr"]();
             return { switches: Number(HEAP64[a >> 3]), preempted: Number(HEAP64[(a + 8) >> 3]), noSwitchBroken: Number(HEAP64[(a + 16) >> 3]),
@@ -214,6 +312,41 @@ addToLibrary({
     coop_note_tls__deps: ["$Coop"],
     coop_note_tls__sig: "vpp",
     coop_note_tls: (tid, tls) => { Coop.threads.get(tid).tls = tls; },
+
+    coop_fork__deps: ["$Coop"],
+    coop_fork__sig: "ippp",
+    coop_fork: (child, arg, end) => Coop.fork(child, arg, end >>> 0),
+    coop_fork_refused__deps: ["$Coop"],
+    coop_fork_refused__sig: "v",
+    coop_fork_refused: () => err(`[fork] refused: ${Coop.why || "other threads were still running"}`),
+    coop_child_status__deps: ["$Coop"],
+    coop_child_status__sig: "iip",
+    coop_child_status: (pid, code) => {
+        const peer = Coop.peers.get(pid);
+        if (!peer) return -{{{ cDefs.ESRCH }}};
+        if (peer.code === undefined) return 0;
+        if (code) HEAP32[code >> 2] = peer.code;
+        return 1;
+    },
+    coop_ipc_post__deps: ["$Coop"],
+    coop_ipc_post__sig: "iiipi",
+    coop_ipc_post: (pid, channel, data, length) => {
+        const peer = Coop.peers.get(pid);
+        if (!peer || peer.code !== undefined) return -{{{ cDefs.EPIPE }}};
+        const bytes = HEAPU8.slice(data >>> 0, (data >>> 0) + length).buffer;
+        peer.port.postMessage({ ipc: [channel, bytes] }, [bytes]);
+        return 0;
+    },
+    coop_ipc_take__deps: ["$Coop", "malloc"],
+    coop_ipc_take__sig: "iiip",
+    coop_ipc_take: (pid, channel, data) => {
+        const peer = Coop.peers.get(pid), queue = peer?.queues.get(channel);
+        if (!queue?.length) return !peer || peer.code !== undefined ? -{{{ cDefs.EPIPE }}} : -{{{ cDefs.EAGAIN }}};
+        const bytes = new Uint8Array(queue.shift()), copy = bytes.length ? _malloc(bytes.length) : 0;
+        if (copy) HEAPU8.set(bytes, copy);
+        HEAPU32[data >> 2] = copy;
+        return bytes.length;
+    },
 
     // ---- libpthread.js ----
     __pthread_create_js__deps: ["$Coop"],

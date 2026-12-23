@@ -137,6 +137,27 @@ namespace System.Threading
             }
         }
 
+#if FEATURE_WASM_MANAGED_THREADS
+        /// <summary>
+        /// In a forked child, which has the timers but not the thread that fires them.
+        /// </summary>
+        internal static void ResetAfterFork()
+        {
+            if (s_scheduledTimers == null)
+            {
+                return;
+            }
+
+            Thread timerThread = new Thread(TimerThread)
+            {
+                Name = ".NET Timer",
+                IsBackground = true
+            };
+            timerThread.UnsafeStart();
+            s_timerEvent.Set();
+        }
+#endif
+
         void IThreadPoolWorkItem.Execute() => FireNextTimers();
     }
 }

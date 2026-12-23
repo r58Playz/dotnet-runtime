@@ -8460,6 +8460,10 @@ wj_scratch_init (void)
 {
 	wj_scratch_fill ();
 	mono_wasm_coop_set_switch_hooks (wj_scratch_out, wj_scratch_in);
+	{
+		extern void mono_wasm_fork_init (void);
+		mono_wasm_fork_init ();
+	}
 }
 #endif
 
@@ -11501,6 +11505,28 @@ wj_finally_trim (int baseline)
 			mono_gchandle_free_internal (h);
 	}
 }
+
+#if MONO_WASM_REALM_SHARED
+/* A forked child: this thread forked, from inside managed code, and goes on with nothing on its stack (fork-wasm.c). */
+void mono_interp_wasm_fork_child (void);
+void
+mono_interp_wasm_fork_child (void)
+{
+	ThreadContext *context = (ThreadContext *) mono_native_tls_get_value (thread_context_id);
+	if (context) {
+		context->has_resume_state = FALSE;
+		context->handler_frame = NULL;
+		context->stack_pointer = context->stack_start + MINT_STACK_ALIGNMENT;
+		context->data_stack.current = context->data_stack.first;
+		context->data_stack.first->pos = (guint8 *) &context->data_stack.first->data;
+		context->data_stack.infos_len = 0;
+	}
+	wj_finally_trim (0);
+	wj_island_sp = 0;
+	mono_wasm_jit_cur_island_il_state = NULL;
+	wj_vcall_miss_frame_depth = 0;
+}
+#endif
 
 /* --- EH frame records (MONO_WASM_JIT_EH_REC, R353) -------------------------------------------------------
  * The island's job, done by the method itself: its prologue fills a WjEhRec IN ITS OWN C-stack frame and links

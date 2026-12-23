@@ -570,6 +570,29 @@ namespace System.Threading
             }
 #endif
 
+#if FEATURE_WASM_MANAGED_THREADS
+            /// <summary>
+            /// For a thread that a forked child does not have (ThreadPool.ResetAfterFork). A signal must not go to it: it was
+            /// waiting when the program forked, and nobody will find that the wait was satisfied.
+            /// </summary>
+            public void ResetAfterFork()
+            {
+                s_lock.Acquire();
+                try
+                {
+                    if (_waitedCount != 0)
+                    {
+                        UnregisterWait();
+                    }
+                }
+                finally
+                {
+                    s_lock.Release();
+                }
+                OnThreadExiting();
+            }
+#endif
+
             public void OnThreadExiting()
             {
                 // Abandon locked mutexes. Acquired mutexes are prepended to the linked list, so the mutexes are abandoned in

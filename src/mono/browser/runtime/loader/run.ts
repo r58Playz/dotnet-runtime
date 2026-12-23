@@ -2,12 +2,13 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 import BuildConfiguration from "consts:configuration";
+import WasmCoopThreads from "consts:wasmCoopThreads";
 
 import { type MonoConfig, type DotnetHostBuilder, type DotnetModuleConfig, type RuntimeAPI, type LoadBootResourceCallback } from "../types";
 import type { EmscriptenModuleInternal, RuntimeModuleExportsInternal, NativeModuleExportsInternal, DiagnosticModuleExportsInternal } from "../types/internal";
 
-import { ENVIRONMENT_IS_WEB, ENVIRONMENT_IS_WORKER, emscriptenModule, exportedRuntimeAPI, globalObjectsRoot, monoConfig, mono_assert } from "./globals";
-import { deep_merge_config, deep_merge_module, mono_wasm_load_config } from "./config";
+import { ENVIRONMENT_IS_SIDECAR, ENVIRONMENT_IS_WEB, ENVIRONMENT_IS_WORKER, emscriptenModule, exportedRuntimeAPI, globalObjectsRoot, monoConfig, mono_assert } from "./globals";
+import { deep_merge_config, deep_merge_module, mono_wasm_load_config, normalizeConfig } from "./config";
 import { installUnhandledErrorHandler, mono_exit, registerEmscriptenExitHandlers } from "./exit";
 import { setup_proxy_console, mono_log_info, mono_log_debug } from "./logging";
 import { mono_download_assets, preloadWorkers, prepareAssets, prepareAssetsWorker, resolve_single_asset_path, streamingCompileWasm, try_resolve_single_asset_path } from "./assets";
@@ -481,6 +482,36 @@ async function createEmscriptenWorker (): Promise<EmscriptenModuleInternal> {
     return emscriptenModule;
 }
 
-if (ENVIRONMENT_IS_WORKER) {
+// A forked child (es6/dotnet.es6.coop.lib.js, Coop.fork): the modules are imported as the page did, and startup.ts gives
+// them the parent's heap in place of a start of their own.
+async function createEmscriptenFork (): Promise<void> {
+    const backlog: any[] = [];
+    const fork = await new Promise<any>((resolve) => {
+        globalThis.onmessage = (ev: MessageEvent) => {
+            if (ev.data.fork) resolve(ev.data.fork); else backlog.push(ev.data);
+        };
+    });
+    fork.backlog = backlog;
+    loaderHelpers.fork = fork;
+    // read by driver.c mono_wasm_webcil_range_read_js and mini-wasm-codeimage.inc, as in a thread's worker
+    (globalThis as any).__monoWebcilModules = fork.webcilModules;
+    (globalThis as any).__monoCodeUnit = fork.codeUnit;
+    emscriptenModule.print = (text: string) => globalThis.postMessage({ print: text });
+    emscriptenModule.printErr = (text: string) => globalThis.postMessage({ print: text, error: true });
+    deep_merge_config(loaderHelpers.config, JSON.parse(fork.config));
+    normalizeConfig();
+    loaderHelpers.afterConfigLoaded.promise_control.resolve(loaderHelpers.config);
+
+    prepareAssetsWorker();
+    await detect_features_and_polyfill(emscriptenModule);
+    await initializeModules(await Promise.all(importModules()) as any);
+}
+
+if (WasmCoopThreads && ENVIRONMENT_IS_SIDECAR && (globalThis as any).name?.startsWith("dotnet-fork-")) {
+    void createEmscriptenFork().catch((err) => {
+        globalThis.postMessage({ print: `[fork] the child did not start: ${err?.stack || err}`, error: true });
+        globalThis.postMessage({ exit: 1 });
+    });
+} else if (ENVIRONMENT_IS_WORKER) {
     void createEmscriptenWorker().catch((err) => mono_exit(1, err));
 }

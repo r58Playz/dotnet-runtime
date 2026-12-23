@@ -33,6 +33,7 @@
 #include <mono/utils/atomic.h>
 #include <mono/utils/w32api.h>
 #include <mono/utils/mono-os-wait.h>
+#include <mono/utils/mono-wasm-coop.h>
 #include "external-only.h"
 #include "icall-decl.h"
 
@@ -313,6 +314,34 @@ mono_locks_dump (gboolean include_untaken)
 	g_print ("Total locks (in %d array(s)): %d, used: %d, on freelist: %d, to recycle: %d\n",
 		num_arrays, total, used, on_freelist, to_recycle);
 }
+
+#if MONO_WASM_REALM_SHARED
+/* A forked child (mini/fork-wasm.c): whoever waited for a monitor is gone. A pulse must not go to an event nobody waits for,
+ * and an exit has nobody to wake. A monitor that one of the dead held stays held: what it guards is half done. */
+void mono_monitor_wasm_fork_child (void);
+void
+mono_monitor_wasm_fork_child (void)
+{
+	int held = 0, self = mono_thread_info_get_small_id ();
+	mono_monitor_allocator_lock ();
+	for (MonitorArray *marray = monitor_allocated; marray; marray = marray->next) {
+		for (int i = 0; i < marray->num_monitors; ++i) {
+			MonoThreadsSync *mon = &marray->monitors [i];
+			/* on the freelist, data links the monitors */
+			if (mon->data == NULL || monitor_is_on_freelist ((MonoThreadsSync *) mon->data))
+				continue;
+			int owner = mon_status_get_owner (mon->status);
+			mon->status = mon_status_init_entry_count (mon->status);
+			g_slist_free (mon->wait_list);     /* the events are the dead threads' to close */
+			mon->wait_list = NULL;
+			held += owner && owner != self;
+		}
+	}
+	mono_monitor_allocator_unlock ();
+	if (held)
+		printf ("[fork] %d monitors were held by threads that the child does not have\n", held);
+}
+#endif
 
 /* LOCKING: this is called with monitor_mutex held */
 static void

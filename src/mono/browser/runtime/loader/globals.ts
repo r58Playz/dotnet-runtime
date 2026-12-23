@@ -5,6 +5,7 @@
 /// <reference path="../types/sidecar.d.ts" />
 
 import WasmEnableThreads from "consts:wasmEnableThreads";
+import WasmCoopThreads from "consts:wasmCoopThreads";
 
 import { simd, relaxedSimd, exceptionsFinal } from "wasm-feature-detect";
 
@@ -19,8 +20,9 @@ import { mono_log_error, set_thread_prefix, setup_proxy_console } from "./loggin
 import { invokeLibraryInitializers } from "./libraryInitializers";
 import { deep_merge_config, isDebuggingSupported } from "./config";
 
-// If we are a single-threaded build running in a web worker, we are expected to become the sidecar
-if (typeof importScripts === "function" && (!WasmEnableThreads)) {
+// If we are a single-threaded build running in a web worker, we are expected to become the sidecar.
+// A coop build has no thread workers either: in a worker it is the program, or a child that the program forked.
+if (typeof importScripts === "function" && (!WasmEnableThreads || WasmCoopThreads)) {
     (globalThis as any).dotnetSidecar = true;
 }
 

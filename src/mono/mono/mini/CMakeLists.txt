@@ -186,6 +186,7 @@ set(wasm_sources
     mini-wasm.c
     tramp-wasm.c
     exceptions-wasm.c
+    fork-wasm.c
     wasm-encoder.c
     wasm-encoder.h
     cpu-wasm.h)

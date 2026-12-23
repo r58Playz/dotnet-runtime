@@ -43,6 +43,7 @@
 #include <mono/utils/mono-os-wait.h>
 #include <mono/utils/mono-lazy-init.h>
 #include <mono/utils/mono-threads-wasm.h>
+#include <mono/utils/mono-wasm-coop.h>
 #ifndef HOST_WIN32
 #include <pthread.h>
 #endif
@@ -921,6 +922,19 @@ init_finalizer_thread (void)
 	gc_thread = mono_thread_create_internal ((MonoThreadStart)finalizer_thread, NULL, MONO_THREAD_CREATE_FLAGS_NONE, error);
 	mono_error_assert_ok (error);
 }
+
+#if MONO_WASM_REALM_SHARED
+/* A forked child (mini/fork-wasm.c) has no finalizer thread. */
+void mono_gc_wasm_fork_child (void);
+void
+mono_gc_wasm_fork_child (void)
+{
+	if (!gc_thread)
+		return;
+	finalizer_thread_exited = FALSE;
+	init_finalizer_thread ();
+}
+#endif
 
 /**
  * mono_gc_init_finalizer_thread:

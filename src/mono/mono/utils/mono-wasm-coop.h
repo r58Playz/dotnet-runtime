@@ -15,7 +15,8 @@
  * of them installs, all of them can call. MONO_WASM_REALM_SHARED is for code that ends a pthread's state with the pthread.
  */
 #if defined (HOST_BROWSER) && defined (MONO_WASM_COOP_THREADS)
-#define MONO_WASM_REALM
+/* A section of their own, all zero to begin with: a forked child has a new realm and zeroes the section (below). */
+#define MONO_WASM_REALM __attribute__ ((section ("mono_wasm_realm")))
 #define MONO_WASM_REALM_SHARED 1
 #else
 #define MONO_WASM_REALM __thread
@@ -60,6 +61,35 @@ extern volatile int32_t mono_wasm_coop_no_switch;
  * CPU, in () brings it back for the one that is resuming. Both run with that thread's TLS. */
 typedef void (*MonoWasmCoopHook) (void);
 void mono_wasm_coop_set_switch_hooks (MonoWasmCoopHook out, MonoWasmCoopHook in);
+
+/*
+ * FORK: a child is a copy of the heap in a worker, with a new instance of the module and one thread, the one that forked,
+ * running a function of its own on an empty stack. mono-wasm-coop.c describes it. mono_wasm_fork and what is below it are
+ * for the application, called as P/Invokes or from its C.
+ */
+
+/* Runs in the child. SELF: as the thread that forked, before anything else is run, and it must not allocate managed
+ * memory. RUNTIME: every other thread is gone, and managed code may run. */
+typedef enum {
+	MONO_WASM_FORK_SELF,
+	MONO_WASM_FORK_RUNTIME
+} MonoWasmForkPhase;
+typedef void (*MonoWasmForkHook) (MonoWasmForkPhase phase);
+void mono_wasm_coop_set_fork_hook (MonoWasmForkHook hook);
+/* a dead thread is exiting in the child: what it held stays held, by an owner that is never seen again */
+extern int32_t mono_wasm_coop_burying;
+
+/* Copies the program. Waits up to timeout_ms for a moment at which every other thread is blocked, in a wait rather than in
+ * the middle of something, and no proxied call or storage request is unanswered. Returns the child's id, or -EAGAIN if
+ * there was none; in the child, `child (arg)` runs instead, and what it returns is the child's exit code. */
+int mono_wasm_fork (int (*child) (void *), void *arg, int timeout_ms);
+/* The exit code of a child through `code`: 0, or -ETIMEDOUT or -ESRCH */
+int mono_wasm_fork_wait (int pid, int *code, int timeout_ms);
+/* Messages between a program and its children: ordered in a channel, never dropped, not bounded. pid 0 is the parent.
+ * send returns 0, or -EPIPE when the other is gone. receive returns the length and a malloc'ed copy (NULL for an empty one), or
+ * -ETIMEDOUT, or -EPIPE when the other is gone and everything it sent was received; timeout_ms -1 waits. */
+int mono_wasm_ipc_send (int pid, int channel, const void *data, int length);
+int mono_wasm_ipc_receive (int pid, int channel, void **data, int timeout_ms);
 
 typedef struct {
 	int64_t switches;

@@ -247,6 +247,15 @@ namespace System.Threading
                 }
             }
 
+#if FEATURE_WASM_MANAGED_THREADS
+            /// <summary>In a forked child, where the next worker thread starts one.</summary>
+            internal static void ResetAfterFork(PortableThreadPool threadPoolInstance)
+            {
+                threadPoolInstance._separated.gateThreadRunningState = 0;
+                RunGateThreadEvent.Set();
+            }
+#endif
+
             private static int GetRunningStateForNumRuns(int numRuns)
             {
                 Debug.Assert(numRuns >= 0);

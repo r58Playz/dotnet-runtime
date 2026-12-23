@@ -2248,7 +2248,9 @@ function interp_entry_table_size (table: JiterpreterTable, aotTableSize: number)
     return Math.max(1, aotTableSize >>> 6);
 }
 
-export function jiterpreter_allocate_tables () {
+// at: where the tables start in the heap this realm was given (a forked child). They go to the end of the function table, and
+// the module's own part of it is the same in every realm, but the page may have added functions before the runtime started.
+export function jiterpreter_allocate_tables (at?: number) {
     if (jiterpreter_tables_allocated)
         return;
     jiterpreter_tables_allocated = true;
@@ -2273,7 +2275,11 @@ export function jiterpreter_allocate_tables () {
     for (let table = JiterpreterTable.InterpEntryStatic0; table <= JiterpreterTable.LAST; table++)
         interpEntryTotal += interp_entry_table_size(table, interpEntryTableSize);
     const totalSize = traceTableSize + jitCallTableSize + interpEntryTotal + 1;
+    if (at !== undefined && wasmTable.length < at)
+        wasmTable.grow(at - wasmTable.length);
     let base = wasmTable.length;
+    mono_assert(at === undefined || at === base, () => `the function table has ${base} entries where ${at} were expected`);
+    runtimeHelpers.jiterpreterTableBase = base;
     const beforeGrow = performance.now();
     wasmTable.grow(totalSize);
     const afterGrow = performance.now();

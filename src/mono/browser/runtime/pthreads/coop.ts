@@ -29,6 +29,20 @@ export function init_coop_threads (): void {
     mono_assert(runtimeHelpers.coop, "This build of dotnet runs its threads as coroutines: dotnet.native.js must be linked with -sJSPI.");
     runtimeHelpers.coop.init();
     runtimeHelpers.coop.failed = (err: any) => fail("A thread", err);
+    runtimeHelpers.coop.startChild = start_fork_child;
+}
+
+// A forked child is this script in a worker of its own (loader/run.ts createEmscriptenFork, startup.ts configureForkStartup).
+export function start_fork_child (message: any, transfer: Transferable[]): Worker {
+    const G = globalThis as any;
+    const worker = new Worker(loaderHelpers.scriptUrl, { name: "dotnet-fork-" + message.pid, type: "module" });
+    message.config = JSON.stringify(runtimeHelpers.config);
+    message.webcilModules = G.__monoWebcilModules;
+    const { managedThreadTID, ioThreadTID, jiterpreterTableBase } = runtimeHelpers;
+    message.helpers = { managedThreadTID, ioThreadTID, jiterpreterTableBase };
+    // what the page put there may be a promise, resolved long ago
+    Promise.resolve(G.__monoCodeUnit).then((codeUnit) => worker.postMessage({ fork: { ...message, codeUnit } }, transfer));
+    return worker;
 }
 
 // The deputy's start routine: the thread stays, with nothing on its stack, for what coop.call sends it.

@@ -26,7 +26,7 @@ import { mono_log_debug, mono_log_error, mono_log_info, mono_log_warn } from "./
 // threads
 import { populateEmscriptenPool, mono_wasm_init_threads } from "./pthreads";
 import { currentWorkerThreadEvents, dotnetPthreadCreated, initWorkerThreadEvents, monoThreadInfo } from "./pthreads";
-import { init_coop_threads, update_thread_info } from "./pthreads";
+import { init_coop_threads, start_fork_child, update_thread_info } from "./pthreads";
 import { jiterpreter_allocate_tables } from "./jiterpreter-support";
 import { localHeapViewU8, malloc, setU32, fixupPointer } from "./memory";
 import { assertNoProxies } from "./gc-handles";
@@ -73,6 +73,10 @@ export async function configureRuntimeStartup (module: DotnetModuleInternal): Pr
 // we are making emscripten startup async friendly
 // emscripten is executing the events without awaiting it and so we need to block progress via PromiseControllers above
 export function configureEmscriptenStartup (module: DotnetModuleInternal): void {
+    if (WasmCoopThreads && loaderHelpers.fork) {
+        configureForkStartup(module);
+        return;
+    }
     const startMark = startMeasure();
 
     if (!module.locateFile) {
@@ -616,6 +620,53 @@ export async function start_runtime_coop (): Promise<void> {
     });
     runtimeHelpers.runtimeReady = true;
     runtimeHelpers.afterMonoStarted.promise_control.resolve();
+}
+
+// The start of a forked child: the module is instantiated over a copy of the parent's heap, in which the runtime has started
+// long ago. What is left to do is what every realm needs: exports, imports, function tables, marshalers.
+function configureForkStartup (module: DotnetModuleInternal): void {
+    const fork = loaderHelpers.fork;
+    module.instantiateWasm = (imports: WebAssembly.Imports, successCallback: InstantiateWasmSuccessCallback): any => {
+        replace_linker_placeholders(imports);
+        runtimeHelpers.coop.adoptMemory(fork);
+        const instance = new WebAssembly.Instance(fork.module, imports);
+        // the constructors ran in the parent
+        // eslint-disable-next-line @typescript-eslint/no-empty-function
+        const exports = { ...instance.exports, __wasm_call_ctors: () => { } };
+        successCallback({ exports } as any, fork.module);
+        return [];
+    };
+    module.preRun = [];
+    module.postRun = [];
+    module.onRuntimeInitialized = () => void run_fork_child(fork);
+}
+
+async function run_fork_child (fork: any): Promise<void> {
+    const exit = (code: number, error?: any) => {
+        if (error) globalThis.postMessage({ print: `[fork] ${error.stack || error}`, error: true });
+        globalThis.postMessage({ exit: code });
+        globalThis.close();
+    };
+    try {
+        const coop = runtimeHelpers.coop;
+        init_c_exports();
+        cwraps_internal(INTERNAL);
+        runtimeHelpers.nativeExit = nativeExit;
+        runtimeHelpers.nativeAbort = nativeAbort;
+        loaderHelpers.mono_exit = (code: number, reason?: any) => exit(code, reason);
+        coop.failed = (error: any) => exit(1, error);
+        coop.startChild = start_fork_child;
+        Object.assign(runtimeHelpers, fork.helpers);
+        coop.adopt(fork);
+        coop.sync(fork.self, () => {
+            jiterpreter_allocate_tables(fork.helpers.jiterpreterTableBase);
+            bindings_init();
+        });
+        runtimeHelpers.runtimeReady = true;
+        exit(await coop.call(fork.self, "mono_wasm_coop_fork_main", fork.child, fork.arg));
+    } catch (error: any) {
+        exit(typeof error?.status === "number" ? error.status : 1, typeof error?.status === "number" ? undefined : error);
+    }
 }
 
 export function bindings_init (): void {

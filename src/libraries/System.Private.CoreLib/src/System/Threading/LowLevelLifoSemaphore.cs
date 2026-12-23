@@ -65,6 +65,19 @@ namespace System.Threading
         // the releasers are the hot threads that do the actual work (as opposed to threads who are parking/unparking).
         private int _pendingWake;
 
+#if FEATURE_WASM_MANAGED_THREADS
+        /// <summary>
+        /// In a forked child: none of the threads that wait on this one is there.
+        /// </summary>
+        internal void ResetAfterFork()
+        {
+            _separated = default;
+            _blockerStack = null;
+            _racingUnblocks = 0;
+            _pendingWake = 0;
+        }
+#endif
+
         public LowLevelLifoSemaphore(Action onWait)
         {
             _separated = default;

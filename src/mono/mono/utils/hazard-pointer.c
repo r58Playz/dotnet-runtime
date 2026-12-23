@@ -23,6 +23,7 @@
 #include <mono/utils/mono-mmap.h>
 #include <mono/utils/mono-threads.h>
 #include <mono/utils/mono-counters.h>
+#include <mono/utils/mono-wasm-coop.h>
 #endif
 
 #if _MSC_VER
@@ -154,6 +155,11 @@ mono_thread_small_id_alloc (void)
 void
 mono_thread_small_id_free (int id)
 {
+#if MONO_WASM_REALM_SHARED
+	/* a thread that a forked child does not have: a lock it held has its id for an owner, which must not be anyone's again */
+	if (mono_wasm_coop_burying)
+		return;
+#endif
 	/* MonoBitSet operations are not atomic. */
 	mono_os_mutex_lock (&small_id_mutex);
 

@@ -20,7 +20,7 @@ export {
     dotnetPthreadCreated, initWorkerThreadEvents, replaceEmscriptenTLSInit, pthread_self
 } from "./worker-thread";
 
-export { init_coop_threads } from "./coop";
+export { init_coop_threads, start_fork_child } from "./coop";
 export { mono_wasm_start_deputy_thread_async } from "./deputy-thread";
 export { mono_wasm_start_io_thread_async } from "./io-thread";
 

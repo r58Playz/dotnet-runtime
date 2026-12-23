@@ -114,6 +114,7 @@ export interface AssetEntryInternal extends AssetEntry {
 }
 
 export type LoaderHelpers = {
+    fork?: any, // in a forked child: what $Coop.fork posted (pthreads/coop.ts)
     gitHash: string,
     config: MonoConfigInternal;
     diagnosticTracing: boolean;
@@ -179,6 +180,7 @@ export type LoaderHelpers = {
     relaxedSimd: () => Promise<boolean>,
 }
 export type RuntimeHelpers = {
+    jiterpreterTableBase?: number,
     emscriptenBuildOptions: EmscriptenBuildOptions,
     gitHash: string,
     config: MonoConfigInternal;
@@ -282,7 +284,11 @@ export interface CoopThreads {
     main: PThreadPtr,
     threads: Map<PThreadPtr, { tid: PThreadPtr, name: string, busy: number }>,
     failed?: (error: any) => void,
+    // what a forked child is started with: a Worker, or whatever has its postMessage, onmessage and terminate
+    startChild: ((message: any, transfer: Transferable[]) => Worker) | null,
     init(): void,
+    adopt(message: any): void,
+    adoptMemory(message: any): void,
     call(tid: PThreadPtr, name: string, ...args: any[]): Promise<any>,
     sync<T>(tid: PThreadPtr, fn: () => T): T,
     stats(): any,

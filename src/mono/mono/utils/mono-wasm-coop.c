@@ -17,6 +17,18 @@
  * A wasm frame can be suspended only if no JavaScript frame lies between it and the activity's start. A wait below one
  * (a C callback out of a JavaScript library function) is a SuspendError; a wait from an event handler, with no activity at
  * all, is reported by coop_cannot_wait.
+ *
+ * FORK. One realm has one CPU. A second is had by copying the program into a worker (mono_wasm_fork), as an operating
+ * system without threads would: memory is not shared afterwards, and what the two have to say to each other goes through
+ * messages. The heap is copied and the module instantiated again, so every address and function pointer means the same. A
+ * suspended stack is V8's and cannot be copied, which decides the rest:
+ *   - the thread that forked goes on in a function of its own, on an empty stack;
+ *   - a thread that was inside something is gone. Its exit runs in the child (coop_abandon), below the frames it was
+ *     suspended in, so that the runtime forgets it; its locks stay locked;
+ *   - a thread between two activities has nothing on its stack and lives on: WasmFS's, which answer proxied calls.
+ * The child's realm is new: its function table holds what the module puts there, and the JIT's per-realm state
+ * (MONO_WASM_REALM) is zeroed to say so. It installs what it calls from the bytes in the heap, as a new worker does in the
+ * threaded build.
  */
 
 #include "config.h"
@@ -33,6 +45,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <emscripten.h>
 #include <emscripten/stack.h>
@@ -138,6 +151,7 @@ static int coop_ring [COOP_MAX];
 static unsigned coop_head, coop_tail;
 static int coop_free_id [COOP_MAX], coop_nfree, coop_next_id = 1;
 static int coop_nwait;                     /* waits in the buckets */
+static uintptr_t coop_parked_sp [COOP_MAX]; /* by activity: its stack pointer where it is suspended */
 static int coop_cur;                       /* the running activity, 0 between activities */
 static gboolean coop_idle = TRUE;          /* the pump found nothing: a wake must kick it */
 static double coop_slice_start;            /* when the running activity was resumed */
@@ -248,6 +262,7 @@ coop_switch (void)
 		coop_hook_out ();
 	if (r.base == coop_ui.base)
 		coop_ui.sp = r.sp;         /* on the UI thread's own stack: an event handler's calls go below it */
+	coop_parked_sp [id] = r.sp;
 	coop_cur = 0;
 	regs_load (&coop_ui);
 	coop_park (id);
@@ -379,14 +394,77 @@ emscripten_sleep (unsigned int ms)
 	usleep (ms * 1000);
 }
 
+/*
+ * Condition variables. musl links the waiters of one through nodes on their stacks, and a signal goes to the oldest: in a
+ * forked child that is a thread that is gone, on a stack that has been freed. These are a sequence number and a futex, musl's
+ * own scheme for a process-shared one. Nothing can come between reading the number and waiting on it here.
+ */
+#define COND_SEQ(c) (((volatile int32_t *) (c)) + 2)       /* _c_seq */
+#define COND_CLOCK(c) (((int32_t *) (c)) [4])              /* _c_clock */
+
+int
+__pthread_cond_timedwait (pthread_cond_t *restrict c, pthread_mutex_t *restrict m, const struct timespec *restrict ts)
+{
+	double ms = INFINITY;
+	int r = 0;
+	if (ts) {
+		struct timespec now;
+		if (ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000 || clock_gettime (COND_CLOCK (c), &now))
+			return EINVAL;
+		ms = (double) (ts->tv_sec - now.tv_sec) * 1000 + (double) (ts->tv_nsec - now.tv_nsec) / 1e6;
+	}
+	int32_t seq = *COND_SEQ (c);
+	int e = pthread_mutex_unlock (m);
+	if (e)
+		return e;
+	if (ms > 0)
+		r = emscripten_futex_wait (COND_SEQ (c), (uint32_t) seq, ms) == -ETIMEDOUT ? ETIMEDOUT : 0;
+	else
+		r = ETIMEDOUT;
+	e = pthread_mutex_lock (m);
+	return e ? e : r;
+}
+
+int
+pthread_cond_timedwait (pthread_cond_t *restrict c, pthread_mutex_t *restrict m, const struct timespec *restrict ts)
+{
+	return __pthread_cond_timedwait (c, m, ts);
+}
+
+int
+__private_cond_signal (pthread_cond_t *c, int n)
+{
+	++*COND_SEQ (c);
+	emscripten_futex_wake (COND_SEQ (c), n < 0 ? INT_MAX : n);
+	return 0;
+}
+
+int
+pthread_cond_signal (pthread_cond_t *c)
+{
+	return __private_cond_signal (c, 1);
+}
+
+int
+pthread_cond_broadcast (pthread_cond_t *c)
+{
+	return __private_cond_signal (c, -1);
+}
+
 /* ---- the pump's half (called from JavaScript with no wasm on the stack) ---- */
 
-EMSCRIPTEN_KEEPALIVE void
-mono_wasm_coop_init (double slice_ms)
+static void
+waits_init (void)
 {
 	for (int i = 0; i < COOP_BUCKETS; i++)
 		coop_bucket [i].next = coop_bucket [i].prev = &coop_bucket [i];
 	coop_timers.tnext = coop_timers.tprev = &coop_timers;
+}
+
+EMSCRIPTEN_KEEPALIVE void
+mono_wasm_coop_init (double slice_ms)
+{
+	waits_init ();
 	regs_save (&coop_ui);
 	coop_ui_top = coop_ui.sp;
 	if (slice_ms > 0)
@@ -535,6 +613,171 @@ mono_wasm_coop_stats_addr (void)
 	coop_stats.waiting = coop_nwait;
 	coop_stats.ready = coop_tail - coop_head;
 	return &coop_stats;
+}
+
+/* ---- fork ---- */
+
+extern int coop_fork (int (*child) (void *), void *arg, void *end);   /* copies [0, end). The child's id, or 0: not now */
+extern void coop_fork_refused (void);                          /* says what it was waiting for */
+extern int coop_child_status (int pid, int *code);             /* 1 it exited, 0 it runs, or -ESRCH */
+extern int coop_ipc_post (int pid, int channel, const void *data, int length);
+extern int coop_ipc_take (int pid, int channel, void **data);  /* the length, or -EAGAIN or -EPIPE */
+
+static MonoWasmForkHook coop_fork_hook;
+int32_t mono_wasm_coop_burying;
+
+/* The page wakes a receiver through one of these: a message for (pid, channel), or the end of pid, which is all of them. */
+#define COOP_IPC_WORDS 64
+static volatile int32_t coop_ipc_seq [COOP_IPC_WORDS];
+
+EMSCRIPTEN_KEEPALIVE volatile int32_t *
+mono_wasm_coop_ipc_word (int pid, int channel)
+{
+	return &coop_ipc_seq [((unsigned) pid * 7 + (unsigned) channel) % COOP_IPC_WORDS];
+}
+
+EMSCRIPTEN_KEEPALIVE void
+mono_wasm_coop_ipc_wake (int pid, int channel)
+{
+	for (int i = 0; i < COOP_IPC_WORDS; i++) {
+		volatile int32_t *word = &coop_ipc_seq [i];
+		if (channel >= 0 && word != mono_wasm_coop_ipc_word (pid, channel))
+			continue;
+		++*word;
+		emscripten_futex_wake (word, INT_MAX);
+	}
+}
+
+void
+mono_wasm_coop_set_fork_hook (MonoWasmForkHook hook)
+{
+	coop_fork_hook = hook;
+}
+
+EMSCRIPTEN_KEEPALIVE int
+mono_wasm_fork (int (*child) (void *), void *arg, int timeout_ms)
+{
+	static volatile int32_t never;
+	double until = emscripten_get_now () + timeout_ms;
+	if (G_UNLIKELY (!coop_cur))
+		coop_cannot_wait (&never);
+	for (;;) {
+		double now = emscripten_get_now ();
+		timers_run (now);
+		if (coop_head == coop_tail) {
+			/* the copy finds this thread's own state where a switch would have left it */
+			if (coop_hook_out)
+				coop_hook_out ();
+			int pid = coop_fork (child, arg, sbrk (0));
+			if (pid)
+				return pid;
+		}
+		if (now >= until) {
+			coop_fork_refused ();
+			return -EAGAIN;
+		}
+		emscripten_futex_wait (&never, 0, 1);
+	}
+}
+
+/* The child's first instructions, in an instance that has only been made: its data is the copy, its registers are not set. */
+EMSCRIPTEN_KEEPALIVE void
+mono_wasm_coop_fork_init (void)
+{
+	extern char __start_mono_wasm_realm [], __stop_mono_wasm_realm [];
+	coop_ui.sp = coop_ui_top;
+	regs_load (&coop_ui);
+	waits_init ();
+	coop_head = coop_tail = 0;
+	coop_nfree = 0;
+	coop_next_id = 1;
+	coop_nwait = 0;
+	coop_cur = 0;
+	coop_idle = TRUE;
+	coop_ui_in = FALSE;
+	coop_loop_start = coop_slice_start = 0;
+	mono_wasm_coop_no_switch = 0;
+	mono_wasm_coop_poll.action = 0;
+	mono_wasm_coop_poll.countdown = 0;
+	memset (&coop_stats, 0, sizeof (coop_stats));
+	memset (__start_mono_wasm_realm, 0, __stop_mono_wasm_realm - __start_mono_wasm_realm);
+	/* the hooks' shared state was the realm's too: the first activity brings its thread's in */
+}
+
+/* As the thread that forked, inside Coop.sync. */
+EMSCRIPTEN_KEEPALIVE void
+mono_wasm_coop_fork_self (void)
+{
+	if (coop_fork_hook)
+		coop_fork_hook (MONO_WASM_FORK_SELF);
+}
+
+/* A thread that was suspended when the program forked exits, below the frames it was suspended in: cleanup handlers and
+ * whatever else they hold are still there. */
+EMSCRIPTEN_KEEPALIVE void
+mono_wasm_coop_fork_abandon (pthread_t tid, int id, uintptr_t stack, uintptr_t size, void *tls)
+{
+	static CoopRegs saved;
+	CoopRegs r = { (coop_parked_sp [id] - 256) & ~(uintptr_t) 15, stack, stack - size, tls, tid };
+	if (!tls)
+		return;                    /* it had not run yet */
+	regs_save (&saved);
+	regs_load (&r);
+	if (coop_hook_in)
+		coop_hook_in ();
+	mono_wasm_coop_burying = 1;
+	_emscripten_thread_exit (NULL);
+	mono_wasm_coop_burying = 0;
+	regs_load (&saved);
+}
+
+EMSCRIPTEN_KEEPALIVE int
+mono_wasm_coop_fork_main (int (*child) (void *), void *arg)
+{
+	if (coop_fork_hook)
+		coop_fork_hook (MONO_WASM_FORK_RUNTIME);
+	return child (arg);
+}
+
+static gboolean
+ipc_wait (int pid, int channel, int32_t seq, double until)
+{
+	double ms = until - emscripten_get_now ();
+	return ms > 0 && emscripten_futex_wait (mono_wasm_coop_ipc_word (pid, channel), (uint32_t) seq, ms) != -ETIMEDOUT;
+}
+
+EMSCRIPTEN_KEEPALIVE int
+mono_wasm_fork_wait (int pid, int *code, int timeout_ms)
+{
+	double until = timeout_ms < 0 ? INFINITY : emscripten_get_now () + timeout_ms;
+	for (;;) {
+		int32_t seq = *mono_wasm_coop_ipc_word (pid, 0);
+		int r = coop_child_status (pid, code);
+		if (r)
+			return r < 0 ? r : 0;
+		if (!ipc_wait (pid, 0, seq, until))
+			return -ETIMEDOUT;
+	}
+}
+
+EMSCRIPTEN_KEEPALIVE int
+mono_wasm_ipc_send (int pid, int channel, const void *data, int length)
+{
+	return coop_ipc_post (pid, channel, data, length);
+}
+
+EMSCRIPTEN_KEEPALIVE int
+mono_wasm_ipc_receive (int pid, int channel, void **data, int timeout_ms)
+{
+	double until = timeout_ms < 0 ? INFINITY : emscripten_get_now () + timeout_ms;
+	for (;;) {
+		int32_t seq = *mono_wasm_coop_ipc_word (pid, channel);
+		int n = coop_ipc_take (pid, channel, data);
+		if (n != -EAGAIN)
+			return n;
+		if (!ipc_wait (pid, channel, seq, until))
+			return -ETIMEDOUT;
+	}
 }
 
 #else
