@@ -861,6 +861,31 @@ unread (below), 2026-12-22: FO 19.8 s against 29.2 compared, 262n 13.1 against 1
   a second thread; the page turns it on only where there are more than 4 CPUs, so not on the N6000. In its `[interp prepare]` line `failed`, `late` and `stale` should read ~0; no line at the title means it is still looking for images
   that never loaded.
 
+## Coop threads, fork, and the server in a process of its own (branch `wasm-jit-coop-11.0.0`)
+
+`WasmCoopThreads=true` builds a runtime whose pthreads are JSPI coroutines in one realm, so a page needs no COOP/COEP; ikvmcraft links it with
+`COOP=true` (its branch `claude/coop-no-sab`). `mono/utils/mono-wasm-coop.c` has the design, `es6/dotnet.es6.coop.lib.js` its JavaScript half
+(`$Coop`), `browser/runtime/pthreads/coop.ts` what `dotnet.runtime.js` does differently. A second CPU is had by `mono_wasm_fork`: a worker with a
+copy of the heap. ikvmcraft's `loader/coop/ServerSplit*.cs` forks the integrated server that way as a world opens; the client keeps the server
+object it had, which no longer ticks, for the mods that look into it. `IKVM_SERVER_SPLIT=0` keeps the server in the page.
+
+* **`wjharness/bench/coop` is the check to run after touching any of it**: `wj bench/coop/build`, then `wj bench/coop/run` (five configurations, ~40 s),
+  and with `--threads` the same threading checks on the threaded runtime, which shares the code. It does not replace playing: open a world with a map
+  mod, quit, and wait for `[split] the server has stopped`.
+* **Only `coop_park` suspends, and never below a JavaScript frame.** A blocking wait in a C callback out of a JavaScript library function is a
+  SuspendError, one from an event handler `[coop] a blocking wait ... outside an activity`. So JavaScript that answers a blocked caller does it later,
+  with `Coop.finish` or a proxy context (`Coop.owned`), and nothing that runs from the event loop may wait, C's exit handlers included.
+* **What the toolchain keeps once per worker is a register here.** A `__thread` variable that another object file uses goes through a wasm global that
+  holds its address (`GOT.data.internal`); a switch has to set it (`tls_globals_load`). `loader/coop/check-tls.py` runs in ikvmcraft's build and fails on
+  one that is in neither list.
+* **A thread that has exited is there until it is joined**: its `Coop.threads` entry, its pthread struct and no mailbox. Ask before running anything as it.
+* **JavaScript with state of its own beside the heap does not survive a fork by itself**: it needs an entry in `Coop.atFork`. A thread that was inside
+  something when the program forked is gone in the child, its locks still locked.
+* **The heap is copied, so the child costs its size again** (1.6-1.8 GB for 26.2, with and without JourneyMap, in 180-360 ms; n=5, 2026-12-23, M4), and what a mod writes
+  into the frozen server afterwards (its SavedData, say) is not saved: the child's copy is.
+* `make file` packs the app for a `file://` URL (ikvmcraft `frontend/file`). Chrome gives such a page no fetch, no import, no module worker and no OPFS, so
+  all four are replaced. **A fast disk cache hides what a first open does**: test it with `file/test.mjs`, whose parts load slowly and in any order.
+
 ## The GL stack: mesa-wink, GL on the main thread (R477)
 
 Mesa's GL on the `gex_wgpu` Gallium driver over WebGPU. In the mesa-wink checkout, `bash wink/build.sh --variant=mt
