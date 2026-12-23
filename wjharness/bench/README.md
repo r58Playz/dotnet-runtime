@@ -22,6 +22,8 @@ bench/
   mathx/              an edge-value check for IKVM_MATH_INTRINSICS (floor / ceil and the bit counts), see "mathx"
   conform/            C# the JIT gets from .NET and IKVM but not from Java: checked arithmetic, stackalloc, structs, finally. `wj bench/conform/build`
                       runs it in Node against the served app, ~20 s
+  coop/               threads, collections, files, fork and messages in a page without SharedArrayBuffer (WasmCoopThreads), and the same threads
+                      on the ordinary runtime. `wj bench/coop/build [--threads]`, then `wj bench/coop/run [DIR]`: five configurations, ~40 s
   chaflip/            a late-flip litmus for CHA: a class that overrides a hot inlined call loads mid-run, see "chaflip"
   dnperf/             dotnet/performance's MicroBenchmarks in a browser page: chrome-engine.mjs (a BenchmarkDotNet
                       wasm engine), benchmark-main.mjs (BDN's main.mjs template + hooks), mt-shim/ (see "dnperf")

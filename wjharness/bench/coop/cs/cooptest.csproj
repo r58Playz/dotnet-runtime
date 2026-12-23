@@ -1,0 +1,72 @@
+<Project Sdk="Microsoft.NET.Sdk.WebAssembly">
+	<!-- Built as ikvmcraft's loader/IkvmWasm.csproj is, without AOT: against the runtime pack in $(PackDir), with the emsdk in $(EmsdkRoot) (build.sh).
+	     Directory.Build.targets is the app's as well: the pack's own build tasks. -->
+	<PropertyGroup>
+		<TargetFramework>net11.0</TargetFramework>
+		<AssemblyName>cooptest</AssemblyName>
+		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+		<LangVersion>preview</LangVersion>
+		<NoWarn>$(NoWarn);CA1416;CA2022;SYSLIB1100</NoWarn>
+		<CompressionEnabled>false</CompressionEnabled>
+		<PublishTrimmed>false</PublishTrimmed>
+		<RunAOTCompilation>false</RunAOTCompilation>
+		<ValidateExecutableReferencesMatchSelfContained>false</ValidateExecutableReferencesMatchSelfContained>
+
+		<WasmBuildNative>true</WasmBuildNative>
+		<WasmEnableThreads>true</WasmEnableThreads>
+		<WasmEnableSIMD>true</WasmEnableSIMD>
+		<WasmEnableExceptionHandling>true</WasmEnableExceptionHandling>
+		<WasmNativeStrip>false</WasmNativeStrip>
+		<WasmNativeDebugSymbols>false</WasmNativeDebugSymbols>
+		<EmccExtraLDFlags>-sWASMFS -sMAXIMUM_MEMORY=4294901760 -sSTACK_SIZE=1MB -sDEFAULT_PTHREAD_STACK_SIZE=1MB -sMALLOC=dlmalloc -sSUPPORT_LONGJMP=wasm</EmccExtraLDFlags>
+		<EmccExtraLDFlags>$(EmccExtraLDFlags) -sMIN_FIREFOX_VERSION=2147483647 -sMIN_SAFARI_VERSION=2147483647 -Wl,--export=__stack_pointer</EmccExtraLDFlags>
+		<EmccLinkOptimizationFlag>-O3</EmccLinkOptimizationFlag>
+		<EmccCompileOptimizationFlag>-O3</EmccCompileOptimizationFlag>
+		<EmccEnvironment>web,worker</EmccEnvironment>
+
+		<MicrosoftNetCoreAppRuntimePackDir>$(PackDir)</MicrosoftNetCoreAppRuntimePackDir>
+		<MicrosoftNetCoreAppRuntimePackRidDir>$(PackDir)/runtimes/browser-wasm</MicrosoftNetCoreAppRuntimePackRidDir>
+		<WasmCachePath>$(EmsdkRoot)/emscripten/cache/</WasmCachePath>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<NativeFileReference Include="cooptest.c" />
+	</ItemGroup>
+
+	<Target Name="OurPack" AfterTargets="ResolveFrameworkReferences">
+		<ItemGroup>
+			<ResolvedRuntimePack PackageDirectory="$(PackDir)" Condition="'%(ResolvedRuntimePack.FrameworkName)' == 'Microsoft.NETCore.App'" />
+		</ItemGroup>
+	</Target>
+
+	<!-- the workload points these at its own emsdk, and does so again later -->
+	<Target Name="OurEmsdk" DependsOnTargets="_InitializeCommonProperties" BeforeTargets="_SetupEmscripten">
+		<PropertyGroup>
+			<EmscriptenSdkToolsPath>$(EmsdkRoot)/</EmscriptenSdkToolsPath>
+			<EmscriptenUpstreamBinPath>$(EmsdkRoot)/bin/</EmscriptenUpstreamBinPath>
+			<EmscriptenUpstreamEmscriptenPath>$(EmsdkRoot)/emscripten/</EmscriptenUpstreamEmscriptenPath>
+			<EmscriptenNodeToolsPath>$(EmsdkRoot)/node/bin/node</EmscriptenNodeToolsPath>
+			<EmscriptenCacheSdkCacheDir>$(WasmCachePath)</EmscriptenCacheSdkCacheDir>
+			<WasmClang>$(EmsdkRoot)/emscripten/emcc</WasmClang>
+		</PropertyGroup>
+		<ItemGroup>
+			<EmscriptenPrependPATH Remove="@(EmscriptenPrependPATH)" />
+			<EmscriptenPrependPATH Include="$(EmsdkRoot)/;$(EmsdkRoot)/bin/;$(EmsdkRoot)/emscripten/;$(EmsdkRoot)/node/bin/" />
+		</ItemGroup>
+	</Target>
+	<Target Name="OurEmsdkAgain" DependsOnTargets="_GenerateManagedToNative" BeforeTargets="_WasmCompileNativeSourceFiles">
+		<PropertyGroup>
+			<EmscriptenSdkToolsPath>$(EmsdkRoot)/</EmscriptenSdkToolsPath>
+			<EmscriptenUpstreamBinPath>$(EmsdkRoot)/bin/</EmscriptenUpstreamBinPath>
+			<EmscriptenUpstreamEmscriptenPath>$(EmsdkRoot)/emscripten/</EmscriptenUpstreamEmscriptenPath>
+			<EmscriptenNodeToolsPath>$(EmsdkRoot)/node/bin/node</EmscriptenNodeToolsPath>
+			<EmscriptenCacheSdkCacheDir>$(WasmCachePath)</EmscriptenCacheSdkCacheDir>
+			<WasmClang>$(EmsdkRoot)/emscripten/emcc</WasmClang>
+		</PropertyGroup>
+		<ItemGroup>
+			<EmscriptenPrependPATH Remove="@(EmscriptenPrependPATH)" />
+			<EmscriptenPrependPATH Include="$(EmsdkRoot)/;$(EmsdkRoot)/bin/;$(EmsdkRoot)/emscripten/;$(EmsdkRoot)/node/bin/" />
+			<EmscriptenEnvVars Include="PATH=$(EmsdkRoot)/:$(EmsdkRoot)/bin/:$(EmsdkRoot)/emscripten/:$(EmsdkRoot)/node/bin/:$(PATH)" />
+		</ItemGroup>
+	</Target>
+</Project>
