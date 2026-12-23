@@ -36,7 +36,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 # ---- osrcs.dll (cs/ carries empty Directory.Build.* so the runtime repo's settings do not apply)
 cp -r "$HERE/cs" "$TMP/cs"
-( cd "$TMP/cs" && dotnet build -c Release -o "$TMP/cs/out" >"$TMP/cs.log" 2>&1 ) || { tail -20 "$TMP/cs.log" >&2; exit 1; }
+( cd "$TMP/cs" && dotnet build --disable-build-servers -c Release -o "$TMP/cs/out" >"$TMP/cs.log" 2>&1 ) || { tail -20 "$TMP/cs.log" >&2; exit 1; }
 
 # ---- osrtest.jar
 mkdir -p "$TMP/classes"

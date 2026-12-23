@@ -11,7 +11,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 APP=$(need IKVMCRAFT); OUT="$WJ_STATE/arms/conform"; mkdir -p "$OUT"
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 cp -r "$HERE/cs" "$TMP/cs"
-(cd "$TMP/cs" && dotnet build -c Release -o "$TMP/out" > "$TMP/log" 2>&1) || { tail -20 "$TMP/log" >&2; exit 1; }
+(cd "$TMP/cs" && dotnet build --disable-build-servers -c Release -o "$TMP/out" > "$TMP/log" 2>&1) || { tail -20 "$TMP/log" >&2; exit 1; }
 cp "$TMP/out/conform.dll" "$OUT/"
 (cd "$TMP" && dotnet out/conform.dll) > "$OUT/expected.txt"
 "$APP/statics/emsdk/node/bin/node" --experimental-wasm-exnref --stack-size=4000 "$HERE/run.mjs" "$APP/frontend/public" "$OUT/conform.dll" "$APP" MONO_WASM_JIT_VERBOSE=1 "$@" > "$OUT/ours.log" 2>&1 || true
