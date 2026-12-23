@@ -7,7 +7,7 @@
 # on ours with
 #   wj j2d/run ours <dir> --jar chaflip.jar --no-perf --no-attr --window-batches 1,N --timeout 900
 # and on HotSpot with `java -jar chaflip.jar`: the checksum must be N on both, and must be 0 with
-# MONO_WASM_JIT_CHA_TRUST=1 (the positive control). --install copies the jar to $IKVMCRAFT/frontend/public/chaflip.jar.
+# MONO_WASM_JIT_CHA_TRUST=1 (the positive control). --install copies the jar to $IKVMCRAFT/frontend/private/chaflip.jar.
 # --shape poll writes chaflip-poll.jar (src/round-poll.in): the spinner's only flip point is its loop's poll, so a
 # guard-free body checks the dependency word only in the poll's slow path, and MONO_WASM_JIT_CHA_DEP=3 (no flip wait)
 # can fail it where the default shape (a class-init check before every site) cannot.
@@ -52,6 +52,7 @@ printf 'Main-Class: ChaFlip\n' > "$TMP/manifest"
 echo "$JAR ($ROUNDS rounds, $SHAPE) sha256 $(sha256sum "$OUT/$JAR" | cut -d' ' -f1)"
 if [ $INSTALL = 1 ]; then
   APP=$(need IKVMCRAFT "--install copies the jar to the app's public/")
-  cp "$OUT/$JAR" "$APP/frontend/public/$JAR"
-  echo "installed $APP/frontend/public/$JAR"
+  mkdir -p "${APP:-$(need IKVMCRAFT)}/frontend/private"
+  cp "$OUT/$JAR" "$APP/frontend/private/$JAR"
+  echo "installed $APP/frontend/private/$JAR"
 fi

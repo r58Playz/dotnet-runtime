@@ -677,7 +677,7 @@ if (HS && MC) {
             : `&jprop.mctick.warmup=${SCHED[0]}&jprop.mctick.batchTicks=${SCHED[1]}&jprop.mctick.batches=${SCHED[2]}`)
           + (GEN_STATUS ? `&jprop.mcgen.status=${GEN_STATUS}` : "")
         : (opt("schedule") ? `&jprop.bench.warmup=${SCHED[0]}&jprop.bench.batchSteps=${SCHED[1]}&jprop.bench.batches=${SCHED[2]}` : "")
-          + (opt("jar") ? `&jar=${encodeURIComponent(opt("jar"))}` : ""));   // --jar FILE: another jar from public/ (ours)
+          + (opt("jar") ? `&jar=${encodeURIComponent(opt("jar"))}` : ""));   // --jar FILE: another jar from public/ or private/ (ours)
   } else {
     const port = 8000 + Math.floor(Math.random() * 900);
     server = spawn("node", [tool("serve-coep.mjs"), CJ ? `${join(HERE, "cheerpj")}:${join(ARMS(), "cheerpj")}` : (opt("tv-dir") || TEAVM_DIRS[arm]()), String(port)],

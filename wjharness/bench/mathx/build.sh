@@ -6,7 +6,7 @@
 # Writes DIR/mathx.jar (default DIR = $WJ_STATE/arms/mathx; class files 55, Java 11). Run it on ours with
 #   wj j2d/run ours <dir> --jar mathx.jar --no-perf --no-attr --window-batches 1,20 --timeout 900
 # and on HotSpot with `java -jar mathx.jar`: the checksum must equal HotSpot's, and `[mathx] ... differing from the first: 0`.
-# --install copies the jar to $IKVMCRAFT/frontend/public/mathx.jar.
+# --install copies the jar to $IKVMCRAFT/frontend/private/mathx.jar.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/../../lib/env.sh"
@@ -29,6 +29,7 @@ printf 'Main-Class: Mathx\n' > "$TMP/manifest"
 echo "mathx.jar sha256 $(sha256sum "$OUT/mathx.jar" | cut -d' ' -f1)"
 if [ $INSTALL = 1 ]; then
   APP=$(need IKVMCRAFT "--install copies the jar to the app's public/")
-  cp "$OUT/mathx.jar" "$APP/frontend/public/mathx.jar"
-  echo "installed $APP/frontend/public/mathx.jar"
+  mkdir -p "${APP:-$(need IKVMCRAFT)}/frontend/private"
+  cp "$OUT/mathx.jar" "$APP/frontend/private/mathx.jar"
+  echo "installed $APP/frontend/private/mathx.jar"
 fi

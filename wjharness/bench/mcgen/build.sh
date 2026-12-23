@@ -10,7 +10,7 @@
 #   DIR/mcgen.jar     ours: the same classes, Main-Class wjbench.mctick.Launch, wjbench/mctick/main.txt naming Mcgen
 #   DIR/teavm-full/   TeaVM FULL over mctick's src + src-teavm + mcgen's src + src-teavm (there every executor is
 #                     already the one queue) with mctick's PatchClasses; unless --no-teavm
-# --install copies mcgen.jar to $IKVMCRAFT/frontend/public/ (what ?bench&jar=mcgen.jar serves).
+# --install copies mcgen.jar to $IKVMCRAFT/frontend/private/ (what ?bench&jar=mcgen.jar serves).
 # --collect-libs DIR copies the stage's vanilla library jars into DIR (flat) and stops; --libs-dir DIR builds the JVM
 # class path from the jars in DIR instead of the paths the stage's cp.txt names (needs --no-teavm). For a machine whose
 # stage names another user's home (the N100 proxy box, findings M94): collect on a machine that can read them, copy DIR
@@ -84,5 +84,6 @@ fi
 } | tee "$OUT/BUILD.txt"
 
 if [ $INSTALL = 1 ]; then
-  cp "$OUT/mcgen.jar" "$(need IKVMCRAFT)/frontend/public/mcgen.jar" && echo "installed $IKVMCRAFT/frontend/public/mcgen.jar"
+  mkdir -p "${APP:-$(need IKVMCRAFT)}/frontend/private"
+  cp "$OUT/mcgen.jar" "$(need IKVMCRAFT)/frontend/private/mcgen.jar" && echo "installed $IKVMCRAFT/frontend/private/mcgen.jar"
 fi

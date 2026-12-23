@@ -12,7 +12,7 @@
 #                        wjbench/mctick/classpath.txt = the same libraries as paths under ikvmcraft's libraries/
 #   DIR/teavm-full/      the TeaVM arm (linear-memory wasm, optimization FULL), unless --no-teavm
 #   DIR/BUILD.txt
-# --install copies mctick.jar to $IKVMCRAFT/frontend/public/ (what ?bench&jar=mctick.jar serves).
+# --install copies mctick.jar to $IKVMCRAFT/frontend/private/ (what ?bench&jar=mctick.jar serves).
 #
 # The vanilla library set is the stage's class path minus what only the client or Fabric uses (LWJGL and its natives,
 # Fabric Loader, Mixin, ASM, the intermediary mappings): a server needs none of them.
@@ -76,5 +76,6 @@ fi
 } | tee "$OUT/BUILD.txt"
 
 if [ $INSTALL = 1 ]; then
-  cp "$OUT/mctick.jar" "$(need IKVMCRAFT)/frontend/public/mctick.jar" && echo "installed $IKVMCRAFT/frontend/public/mctick.jar"
+  mkdir -p "${APP:-$(need IKVMCRAFT)}/frontend/private"
+  cp "$OUT/mctick.jar" "$(need IKVMCRAFT)/frontend/private/mctick.jar" && echo "installed $IKVMCRAFT/frontend/private/mctick.jar"
 fi

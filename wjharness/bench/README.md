@@ -256,7 +256,7 @@ with its flip protocol disabled.
 
 ## vsb
 
-`wj bench/vsb/build [--install]` writes `$WJ_STATE/arms/vsb/vsb.jar` (`--install` copies it to the app's `public/`: not
+`wj bench/vsb/build [--install]` writes `$WJ_STATE/arms/vsb/vsb.jar` (`--install` copies it to the app's `private/`: not
 while another run is in flight). One pair of threads runs Dekker's store-buffer test, each round `store X; load Y`
 against `store Y; load X`, the three tests interleaved by round (a pair per test let thread placement set each rate),
 and counts the outcome Java forbids for volatiles (both loads 0). `vh` (a VarHandle array element and

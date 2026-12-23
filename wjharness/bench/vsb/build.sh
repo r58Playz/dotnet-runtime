@@ -6,7 +6,7 @@
 # Writes DIR/vsb.jar (default DIR = $WJ_STATE/arms/vsb; class files 55, Java 11: VarHandle). Run it on ours with
 #   wj j2d/run ours <dir> --jar vsb.jar --no-perf --no-attr --window-batches 1,10 --timeout 900
 # and on HotSpot with `java -jar vsb.jar`: `[vsb] total` must read 0 forbidden for both tests, and the checksum is 0.
-# --install copies the jar to $IKVMCRAFT/frontend/public/vsb.jar.
+# --install copies the jar to $IKVMCRAFT/frontend/private/vsb.jar.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/../../lib/env.sh"
@@ -29,6 +29,7 @@ printf 'Main-Class: Vsb\n' > "$TMP/manifest"
 echo "vsb.jar sha256 $(sha256sum "$OUT/vsb.jar" | cut -d' ' -f1)"
 if [ $INSTALL = 1 ]; then
   APP=$(need IKVMCRAFT "--install copies the jar to the app's public/")
-  cp "$OUT/vsb.jar" "$APP/frontend/public/vsb.jar"
-  echo "installed $APP/frontend/public/vsb.jar"
+  mkdir -p "${APP:-$(need IKVMCRAFT)}/frontend/private"
+  cp "$OUT/vsb.jar" "$APP/frontend/private/vsb.jar"
+  echo "installed $APP/frontend/private/vsb.jar"
 fi

@@ -16,7 +16,7 @@
 #   DIR/expected.txt   the reference: osrcs.dll's [osr-cs] lines on the host's CoreCLR and the jar's checksum on HotSpot.
 #                      A run passes when its checksum and every [osr-cs] line equal these; read [wasm-jit osr] for the
 #                      transfers (interp / tier-1 entered) and the refusals.
-# --install copies osrtest.jar to $IKVMCRAFT/frontend/public/osrtest.jar.
+# --install copies osrtest.jar to $IKVMCRAFT/frontend/private/osrtest.jar.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/../../lib/env.sh"
@@ -50,6 +50,7 @@ printf 'Main-Class: OsrTest\n' > "$TMP/manifest"
 echo "osrtest.jar sha256 $(sha256sum "$OUT/osrtest.jar" | cut -d' ' -f1)"; cat "$OUT/expected.txt"
 if [ $INSTALL = 1 ]; then
   APP=$(need IKVMCRAFT "--install copies the jar to the app's public/")
-  cp "$OUT/osrtest.jar" "$APP/frontend/public/osrtest.jar"
-  echo "installed $APP/frontend/public/osrtest.jar"
+  mkdir -p "${APP:-$(need IKVMCRAFT)}/frontend/private"
+  cp "$OUT/osrtest.jar" "$APP/frontend/private/osrtest.jar"
+  echo "installed $APP/frontend/private/osrtest.jar"
 fi
