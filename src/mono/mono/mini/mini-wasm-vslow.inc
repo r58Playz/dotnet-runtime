@@ -100,7 +100,11 @@ wj_vslow_instantiate (WjVslowStub *s)
 }
 
 /* Invariant 1: every published stub instantiated on this pthread. A stub that fails here (per-worker: an OOM) is
- * retried on the next call rather than skipped, so `done` never counts a stub this pthread does not have. */
+ * retried on the next call rather than skipped, so `done` never counts a stub this pthread does not have.
+ *
+ * Instantiating one leaves a GC-safe region, where the publication drain runs (mono-threads-coop.c), and what that installs comes here again:
+ * `done` may have passed this loop by the time it goes on. Counting up from there counted a stub that did not exist yet, and the thread
+ * never got it (R459's LinkErrors; a trap in a code unit, whose calls name no import). */
 static void
 wj_vslow_ensure_all (void)
 {
@@ -109,10 +113,17 @@ wj_vslow_ensure_all (void)
 		return;
 	mono_memory_barrier ();
 	while (wj_vslow_done < n) {
-		WjVslowStub *s = wj_vslow_stubs [wj_vslow_done];
+		int i = wj_vslow_done;
+		WjVslowStub *s = wj_vslow_stubs [i];
 		if (!s || !wj_vslow_instantiate (s))
 			return;
-		wj_vslow_done++;
+		if (G_LIKELY (wj_vslow_done == i)) {
+			wj_vslow_done = i + 1;
+		} else {
+			static gint32 passed;
+			if (mono_atomic_inc_i32 (&passed) <= 4)
+				printf ("[wasm-jit vslow] stub %d of %d: a drain in between installed up to %d\n", i, n, wj_vslow_done);
+		}
 	}
 }
 
