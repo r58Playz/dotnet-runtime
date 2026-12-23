@@ -3842,19 +3842,19 @@ wj_realloc_noted (gpointer old, gsize n, const char *tag)
 	wj_thread_state_note ();   /* R484: every caller is a __thread array */
 	return p;
 }
-static __thread guint8 *wj_slot_live = NULL;
-static __thread int wj_slot_live_cap = 0;   /* capacity, in slots */
-static __thread guint8 *wj_slot_installed = NULL;
-static __thread int wj_slot_installed_cap = 0;
+static MONO_WASM_REALM guint8 *wj_slot_live = NULL;
+static MONO_WASM_REALM int wj_slot_live_cap = 0;   /* capacity, in slots */
+static MONO_WASM_REALM guint8 *wj_slot_installed = NULL;
+static MONO_WASM_REALM int wj_slot_installed_cap = 0;
 /* W1 C0: per slot, the PAYLOAD (wj_payload_new) of the module THIS pthread installed there; 0 = none. Written only
  * where the table is written (instantiate_local/_batch_local, the lazy alias); a new pthread starts with none, like
  * the bitmaps. Install tests compare it with the payload the registry publishes now (see WjRegEntry.payload). */
-static __thread guint32 *wj_slot_payload = NULL;
-static __thread int wj_slot_payload_cap = 0;   /* entries; entry i is slot wj_slot_payload_lo + i */
+static MONO_WASM_REALM guint32 *wj_slot_payload = NULL;
+static MONO_WASM_REALM int wj_slot_payload_cap = 0;   /* entries; entry i is slot wj_slot_payload_lo + i */
 /* R502: the window's first slot. Indexed from 0 the array paid for every slot below the first JIT slot -- the main
  * module's ~255 k static table entries -- in every pthread that installed anything: 45 MiB at 41 threads of the 26.2
  * world creation, 1-2 MiB each. Only the two accessors below touch the array, so the window is free to move. */
-static __thread int wj_slot_payload_lo = 0;
+static MONO_WASM_REALM int wj_slot_payload_lo = 0;
 static volatile gint32 wj_payload_seq;
 
 /* A fresh payload id for module bytes about to be published. Never 0, never reused. */
@@ -3887,7 +3887,7 @@ wj_payload_window (void)
  * overwritten here means this worker's table no longer reaches its instance, which V8 can then collect; process-wide,
  * WJC_MOD_HELD - WJC_MOD_DROPPED - WJC_MOD_EXIT_DROPPED is the number of (pthread, instance) pairs a table still holds,
  * current modules included ([wasm-jit modfree]). Superseded modules are freed only once every pair is dropped. */
-static __thread GHashTable *wj_payload_refs;
+static MONO_WASM_REALM GHashTable *wj_payload_refs;
 
 /* MODFREE census, process-wide: which pthreads still reach each module (payload -> WjModHold), and when each such
  * pthread last drained a publication (WjModThread), for [wasm-jit modfree] superseded-but-held (mono_wasm_jit_modfree_census).
@@ -4547,7 +4547,7 @@ typedef struct {
 } WjCuToken;
 
 static guint32 wj_cu_payload;           /* names the unit's instances for the stack walk; its members' own payloads say what a slot holds */
-static __thread gint8 wj_cu_here;       /* 1: this pthread has its instance, -1: it cannot have one */
+static MONO_WASM_REALM gint8 wj_cu_here;       /* 1: this pthread has its instance, -1: it cannot have one */
 static gint32 wj_cu_instances, wj_cu_failed;
 
 static gboolean
@@ -6297,16 +6297,16 @@ wj_desc_for_fslot (int fslot)
 
 /* Per-worker admission state. Generated direct calls contain no liveness checks: a root may enter only
  * after this DFS has installed its complete immutable direct-call closure in the worker's table. */
-static __thread guint8 *wj_desc_state;
+static MONO_WASM_REALM guint8 *wj_desc_state;
 /* WHICH GENERATION of each descriptor THIS worker admitted, compared against re->generation to detect a
  * re-framed module. NOT a counter -- the block that used to sit here described a deferral count for a
  * mechanism (imported dependencies mid-DFS, WJ_ADMIT_DEFER_MAX) that R163 deleted along with method
  * imports, and it had drifted onto the wrong variable entirely. */
-static __thread guint32 *wj_desc_generation;
+static MONO_WASM_REALM guint32 *wj_desc_generation;
 /* MONO_WASM_JIT_DRAIN_HOT: 1 = this pthread kept the body in this descriptor's slots for a non-prompt publication
  * (mini-wasm-publish.inc wj_drain_defer); cleared when it installs the descriptor's module. The admission walk lets such
  * a DEPENDENCY stay on that body (wj_walk_keep_deferred) instead of installing the group it now belongs to. */
-static __thread guint8 *wj_desc_dfr;
+static MONO_WASM_REALM guint8 *wj_desc_dfr;
 /* How many times THIS worker has seen a descriptor fail permanently (bad bytes at instantiate). A
  * generation bump resets wj_desc_state to 0 so a RE-FRAMED module gets a fresh chance, which is right --
  * but if the re-framing keeps producing the same broken module, "permanent" degrades into an unbounded
@@ -6314,9 +6314,9 @@ static __thread guint8 *wj_desc_dfr;
  * (Table.set of a non-function) with admitFailPerm at 338,164, and the game ran at 0.02 fps -- a hung
  * frame loop rather than one lost method. Past WJ_PERMFAIL_MAX attempts the verdict stops being
  * revisited on this worker. */
-static __thread guint8 *wj_desc_permfail;
+static MONO_WASM_REALM guint8 *wj_desc_permfail;
 #define WJ_PERMFAIL_MAX 3
-static __thread int wj_desc_state_cap;
+static MONO_WASM_REALM int wj_desc_state_cap;
 
 static void
 wj_desc_state_ensure (int id)
@@ -8411,7 +8411,13 @@ mono_wasm_jit_admit (int desc_id)
 {
 	int result;
 	wj_reg_read_enter ();
+#if MONO_WASM_REALM_SHARED
+	mono_wasm_coop_no_switch++;   /* a half-admitted closure is not callable, and every thread shares the slots */
+#endif
 	result = wj_admit_impl (desc_id);
+#if MONO_WASM_REALM_SHARED
+	mono_wasm_coop_no_switch--;
+#endif
 	wj_reg_read_leave ();
 	if (G_UNLIKELY (wj_walk_epoch_timing) && wj_admit_depth == 0)
 		wj_walk_epoch_end ();
@@ -9399,7 +9405,7 @@ wj_thread_state_free (void *unused)
 	 * emscripten's pool (or never given another pthread) does not keep superseded modules alive. Worker reuse
 	 * (jiterpreter-interp-entry.ts mono_jiterp_wasm_jit_worker_reuse) does the same fill when the NEXT pthread starts; this
 	 * does it when this one ends. Nothing JITted runs on this pthread after its per-thread state is freed below. */
-	if (mono_wasm_jit_exit_release) {
+	if (mono_wasm_jit_exit_release && !MONO_WASM_REALM_SHARED) {
 		extern void mono_jiterp_placeholder_jit_call (void *ret_sp, void *sp, void *ftndesc, gboolean *thrown);
 		int nslots = EM_ASM_INT ({
 			var m = Module.__wjSlotFn;
@@ -9417,7 +9423,7 @@ wj_thread_state_free (void *unused)
 		wj_modfree_gc ();
 	}
 #endif
-	if (wj_payload_refs) {
+	if (wj_payload_refs && !MONO_WASM_REALM_SHARED) {
 		GHashTableIter it;
 		gpointer pk, pv;
 		mono_wasm_jit_add (WJC_MOD_EXIT_DROPPED, g_hash_table_size (wj_payload_refs));
@@ -9432,16 +9438,20 @@ wj_thread_state_free (void *unused)
 		wj_mod_thread_locked ()->exited = 1;
 		mono_os_mutex_unlock (&wj_mod_lock);
 	}
+#if !MONO_WASM_REALM_SHARED
 	wj_slot_live_cap = 0; wj_slot_installed_cap = 0; wj_slot_payload_cap = 0; wj_slot_payload_lo = 0; wj_desc_state_cap = 0;
+#endif
 	wj_clo_cap = 0; wj_clo_n = 0; wj_inst_cap = 0; wj_reach_cap = 0;
 	wj_walk_cap = 0; wj_walk_sp = 0; wj_walk_marks_cap = 0; wj_walk_marks_n = 0; wj_batch_deps_cap = 0; wj_asm_mi_cap = 0; wj_asm_mi_mem = NULL;
 	mono_memory_barrier ();
+#if !MONO_WASM_REALM_SHARED
 	WJ_TFREE (wj_slot_live);
 	WJ_TFREE (wj_slot_installed);
 	WJ_TFREE (wj_slot_payload);
 	WJ_TFREE (wj_desc_state);
 	WJ_TFREE (wj_desc_generation);
 	WJ_TFREE (wj_desc_permfail);
+#endif
 	WJ_TFREE (wj_clo_list);
 	WJ_TFREE (wj_inst_stamp);
 	WJ_TFREE (wj_walk_stack);

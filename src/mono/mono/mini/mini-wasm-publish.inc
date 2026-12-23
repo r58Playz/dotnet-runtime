@@ -61,15 +61,15 @@ wj_rv_at (gint32 i)
 
 /* This thread's position in the log, and the re-entrancy guard. Both __thread: the drain runs on the
  * thread that owns the table it is fixing, and nothing else reads them. */
-static __thread gint32 wj_local_epoch;
+static MONO_WASM_REALM gint32 wj_local_epoch;
 /* H6: the newest rendezvous epoch a hook published (set before its wait scans the threads). A drain that has adopted
  * less than this keeps going before it returns; see the loop at the end of mono_wasm_jit_rendezvous_drain. */
 static volatile gint32 wj_hook_epoch;
-static __thread int    wj_draining;
+static MONO_WASM_REALM int    wj_draining;
 /* Has THIS thread ever drained? Turns the global drain count into a participation count, which is the
  * number the positive control actually needs -- "some thread drained 500 times" and "every thread drained"
  * are different claims and only the second one proves the rendezvous reached the whole fleet. */
-static __thread int    wj_drained_ever;
+static MONO_WASM_REALM int    wj_drained_ever;
 
 /*
  * DESCRIPTORS THIS THREAD OWES A RE-ADMISSION, carried forward instead of pinning the epoch.
@@ -122,11 +122,11 @@ static __thread int    wj_drained_ever;
  * tier on this thread running at safepoint-drain speed forever.
  */
 #define WJ_RV_RETRY_ATTEMPTS 64
-static __thread gint32 wj_rv_retry [WJ_RV_RETRY_MAX];
-static __thread gint32 wj_rv_retry_tries [WJ_RV_RETRY_MAX];
-static __thread int    wj_rv_retry_n;
+static MONO_WASM_REALM gint32 wj_rv_retry [WJ_RV_RETRY_MAX];
+static MONO_WASM_REALM gint32 wj_rv_retry_tries [WJ_RV_RETRY_MAX];
+static MONO_WASM_REALM int    wj_rv_retry_n;
 /* Consecutive safepoint polls that ended with WJ_ACT_PUB still owed. See WJC_ACT_PUB_RERAISE_MAX. */
-static __thread gint32 wj_pub_reraise;
+static MONO_WASM_REALM gint32 wj_pub_reraise;
 
 /*
  * THE PER-WORKER SAFEPOINT ACTION WORD, and why the emitted check reads one word rather than two.
@@ -164,7 +164,7 @@ static __thread gint32 wj_pub_reraise;
  * worker's next LOOP poll. Above the low byte on purpose: in that mode entry polls read the word with i32.load8_u,
  * so the owed sample never sends an entry poll to its helper; only back-edges see it. Raised by the owner. */
 #define WJ_ACT_LOOP_SAMPLE 0x100
-static __thread int wj_sample_defer;   /* loop polls a pending sample request has survived; see the poll */
+static MONO_WASM_REALM int wj_sample_defer;   /* loop polls a pending sample request has survived; see the poll */
 static volatile double wj_edge_tick_ms;   /* emscripten_get_now () at the last sampling tick */
 
 /*
@@ -173,9 +173,9 @@ static volatile double wj_edge_tick_ms;   /* emscripten_get_now () at the last s
  * own "only a thread that was already running" rule. Ticks answered are counted in ~1 s windows (this one and the last),
  * so a thread woken once from a long wait is not hot, and one that runs JIT code a few percent of the time is.
  */
-static __thread double wj_act_last;     /* the last tick answered (its emscripten_get_now) */
-static __thread double wj_act_win;      /* the current window's start */
-static __thread gint32 wj_act_n, wj_act_prev;   /* ticks answered in this window, in the last */
+static MONO_WASM_REALM double wj_act_last;     /* the last tick answered (its emscripten_get_now) */
+static MONO_WASM_REALM double wj_act_win;      /* the current window's start */
+static MONO_WASM_REALM gint32 wj_act_n, wj_act_prev;   /* ticks answered in this window, in the last */
 
 /*
  * GROUPS THIS THREAD KEPT THE OLD BODIES OF (wj_drain_defer), as each one's logged representative. Bounded: past it a
@@ -187,14 +187,14 @@ static __thread gint32 wj_act_n, wj_act_prev;   /* ticks answered in this window
  * a non-prompt one (not deferrable here: state, slots or a full list), [2] groups listed, [3] descriptors skipped (never
  * installed here), [4] slice groups adopted, [5] slice ms, [6] retry-list admissions, [7] the most modules one prefetch
  * admission instantiated, [8] the most one slice's group admission did. Reset as the drain starts. */
-static __thread gint64 wj_dr [9];
+static MONO_WASM_REALM gint64 wj_dr [9];
 #define WJ_DFR_MAX 1024
-static __thread gint32 wj_dfr [WJ_DFR_MAX];
-static __thread gint32 wj_dfr_n;
-static __thread double wj_dfr_last;     /* the last slice */
-static __thread gboolean wj_dfr_due;    /* a slice is owed at this thread's next drain */
+static MONO_WASM_REALM gint32 wj_dfr [WJ_DFR_MAX];
+static MONO_WASM_REALM gint32 wj_dfr_n;
+static MONO_WASM_REALM double wj_dfr_last;     /* the last slice */
+static MONO_WASM_REALM gboolean wj_dfr_due;    /* a slice is owed at this thread's next drain */
 
-static __thread double wj_act_tick_seen;   /* the tick last looked at, so each one counts once */
+static MONO_WASM_REALM double wj_act_tick_seen;   /* the tick last looked at, so each one counts once */
 
 static gboolean
 wj_thread_hot (double now)
@@ -237,8 +237,15 @@ typedef struct { volatile gint32 w; volatile gint32 acked; gint32 pad [14]; } Wj
 static WjActionWord wj_worker_action [WJ_WORKER_MAX];
 static volatile gint32 wj_worker_n;
 static volatile gint32 wj_worker_action_overflow;      /* the shared always-set fallback; see below */
+#if MONO_WASM_REALM_SHARED
+/* One realm, one word, beside the countdown the emitted poll reads (mono-wasm-coop.h). No thread claims a slot, so a hook's
+ * wait (H6) finds nobody to wait for: the realm has adopted what the waiter itself has. */
+static volatile gint32 *const wj_my_action = &mono_wasm_coop_poll.action;
+static volatile gint32 *const wj_my_ack = &wj_worker_action [0].acked;
+#else
 static __thread volatile gint32 *wj_my_action;
 static __thread volatile gint32 *wj_my_ack;   /* &wj_worker_action [mine].acked, NULL for the overflow word */
+#endif
 
 /*
  * This worker's action word, claimed on first use. Called from the instantiate sites' EM_ASM to supply the
@@ -247,6 +254,9 @@ static __thread volatile gint32 *wj_my_ack;   /* &wj_worker_action [mine].acked,
 WJ_KEEPALIVE gint32 *
 mono_wasm_jit_worker_action_addr (void)
 {
+#if MONO_WASM_REALM_SHARED
+	return (gint32 *) wj_my_action;
+#else
 	gint32 idx;
 	if (G_LIKELY (wj_my_action))
 		return (gint32 *) wj_my_action;
@@ -273,6 +283,7 @@ mono_wasm_jit_worker_action_addr (void)
 	 * publisher. One extra helper call on its first safepoint settles it. */
 	mono_atomic_store_i32 (wj_my_action, WJ_ACT_GC | WJ_ACT_PUB);
 	return (gint32 *) wj_my_action;
+#endif
 }
 
 /* mono/utils/atomic.h has no fetch-or; CAS is the portable one every backend here implements. */
@@ -280,6 +291,12 @@ static void
 wj_action_or (volatile gint32 *w, gint32 bit)
 {
 	gint32 old;
+#if MONO_WASM_REALM_SHARED
+	/* The next poll of any kind takes its helper. An owed loop sample (WJ_ACT_LOOP_SAMPLE) is not worth that at every
+	 * entry poll until a loop comes by: a few polls are let through at a time. */
+	if (w == wj_my_action && mono_wasm_coop_poll.countdown > (bit == WJ_ACT_LOOP_SAMPLE ? 16 : 0))
+		mono_wasm_coop_poll.countdown = bit == WJ_ACT_LOOP_SAMPLE ? 16 : 0;
+#endif
 	do {
 		old = mono_atomic_load_i32 (w);
 		if ((old & bit) == bit)
@@ -292,12 +309,16 @@ wj_action_or (volatile gint32 *w, gint32 bit)
 static void
 wj_worker_action_raise_all (gint32 bit)
 {
+#if MONO_WASM_REALM_SHARED
+	wj_action_or (wj_my_action, bit);
+#else
 	gint32 n = mono_atomic_load_i32 (&wj_worker_n), i;
 	if (n > WJ_WORKER_MAX)
 		n = WJ_WORKER_MAX;
 	for (i = 0; i < n; ++i)
 		wj_action_or (&wj_worker_action [i].w, bit);
 	wj_action_or (&wj_worker_action_overflow, bit);
+#endif
 }
 
 /*
@@ -662,7 +683,7 @@ EM_JS (int, wj_js_worker_gc, (void), {
 });
 
 static gint64 wj_wgc_n [3];   /* GCs run, their total us, threads with no gc() */
-static __thread gint64 wj_wgc_last;
+static MONO_WASM_REALM gint64 wj_wgc_last;
 
 static void
 wj_worker_gc (gint64 now)
@@ -750,7 +771,7 @@ mono_wasm_jit_rendezvous_drain (void)
  * once a second. A forced collection runs the NativeModule release synchronously (global-handles.cc), so the renderer's
  * code mappings (j2d/run --codemaps) then show what superseded modules our references still hold, with V8's GC
  * scheduling on workers that allocate little JS taken out. */
-static __thread gint64 wj_modfree_gc_last;
+static MONO_WASM_REALM gint64 wj_modfree_gc_last;
 static void
 wj_modfree_gc (void)
 {
@@ -1054,7 +1075,30 @@ mono_wasm_jit_safepoint_poll (void)
 			}
 		}
 	}
+#if MONO_WASM_REALM_SHARED
+	/* last, with this thread's business done: another thread may run here, and come back with business of its own */
+	mono_wasm_coop_poll_slow ();
+	{
+		gint32 owed = mono_atomic_load_i32 (wj_my_action);
+		if (owed)
+			wj_action_or (wj_my_action, owed == WJ_ACT_LOOP_SAMPLE ? WJ_ACT_LOOP_SAMPLE : owed);
+	}
+#endif
 }
+
+#if MONO_WASM_REALM_SHARED
+/* The samplers' timer. The event loop has no turn while JIT code runs, so a tick is noticed where its sample is taken: at the
+ * end of a countdown, which like a timer's tick falls on whichever poll is executed next. */
+static void
+wj_coop_tick (void)
+{
+	extern int mono_wasm_jit_t2, mono_wasm_jit_t2_sample_ms, mono_wasm_jit_edge_sample;
+	void mono_wasm_jit_edge_tick (void);
+	int ms = mono_wasm_jit_edge_sample > 0 ? mono_wasm_jit_edge_sample : mono_wasm_jit_t2 ? mono_wasm_jit_t2_sample_ms : 0;
+	if (ms > 0 && emscripten_get_now () - wj_edge_tick_ms >= ms)
+		mono_wasm_jit_edge_tick ();
+}
+#endif
 
 /*
  * EXECUTION-WEIGHTED CALL EDGES, ONLINE (MONO_WASM_JIT_EDGE_SAMPLE=<ms>, 0 = off; R295).
@@ -1227,6 +1271,9 @@ wj_edge_sample (void)
 void
 mono_wasm_jit_safepoint_poll_entry (void)
 {
+#if MONO_WASM_REALM_SHARED
+	wj_coop_tick ();
+#endif
 	if (wj_my_action && wj_my_action != &wj_worker_action_overflow &&
 	    (mono_atomic_load_i32 (wj_my_action) & WJ_ACT_SAMPLE)) {
 		gint32 old;
@@ -1259,6 +1306,9 @@ mono_wasm_jit_safepoint_poll_t2 (gpointer imethod)
 	gboolean loop_poll = ((gsize) imethod & 2) != 0;
 	gboolean owe_loop = FALSE;
 	imethod = (gpointer) ((gsize) imethod & ~(gsize) 2);
+#if MONO_WASM_REALM_SHARED
+	wj_coop_tick ();
+#endif
 	if (wj_my_action && wj_my_action != &wj_worker_action_overflow) {
 		gint32 cur = mono_atomic_load_i32 (wj_my_action), old;
 		if (cur & WJ_ACT_SAMPLE) {
@@ -1299,7 +1349,7 @@ void
 mono_wasm_jit_t2_start (void)
 {
 	extern int mono_wasm_jit_t2, mono_wasm_jit_t2_sample_ms, mono_wasm_jit_edge_sample;
-	if (!mono_wasm_jit_t2 || mono_wasm_jit_edge_sample > 0)
+	if (!mono_wasm_jit_t2 || mono_wasm_jit_edge_sample > 0 || MONO_WASM_REALM_SHARED)   /* shared: wj_coop_tick */
 		return;
 	MAIN_THREAD_ASYNC_EM_ASM ({ setInterval (function () { Module._mono_wasm_jit_edge_tick (); }, $0); },
 		mono_wasm_jit_t2_sample_ms);
@@ -1328,6 +1378,8 @@ mono_wasm_jit_edge_start (void)
 	wj_edge_count = (volatile gint32 *) g_new0 (gint32, 1 << WJ_EDGE_BITS);
 	mono_memory_barrier ();
 	wj_edge_callee = (volatile gint32 *) g_new0 (gint32, 1 << WJ_EDGE_BITS);   /* last: it is the "ready" test */
+	if (MONO_WASM_REALM_SHARED)
+		return;   /* wj_coop_tick */
 	MAIN_THREAD_ASYNC_EM_ASM ({ setInterval (function () { Module._mono_wasm_jit_edge_tick (); }, $0); },
 		mono_wasm_jit_edge_sample);
 }

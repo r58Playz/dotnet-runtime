@@ -52,7 +52,7 @@ typedef struct {
 static WjVslowStub *volatile wj_vslow_stubs [WJ_VSLOW_MAX];
 static volatile int wj_vslow_n;
 static gint16 wj_vslow_hash [WJ_VSLOW_HASH];   /* stub index + 1 */
-static __thread int wj_vslow_done;             /* stubs [0, done) are instantiated on THIS pthread */
+static MONO_WASM_REALM int wj_vslow_done;             /* stubs [0, done) are instantiated on THIS pthread */
 
 WJ_KEEPALIVE int mono_wasm_jit_vslow_resolve (MonoObject *this_obj, gpointer desc, guint8 *scratch);
 

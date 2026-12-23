@@ -9107,6 +9107,20 @@ wj_ug_again:
 						wasm_op (&body, WASM_OP_GLOBAL_GET); wasm_uleb (&body, 9); /* s.g = this worker's action word */
 					}
 					{
+#if MONO_WASM_REALM_SHARED
+						/* a countdown that whoever raises a bit sets to 0 (mono-wasm-coop.h) */
+						if (actw_idx >= 0) {
+							wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) actw_idx);
+						} else {
+							wasm_op (&body, WASM_OP_GLOBAL_GET); wasm_uleb (&body, 9);
+						}
+						wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, MONO_WASM_COOP_COUNTDOWN_OFFSET);
+						wasm_i32_const (&body, 1); wasm_op (&body, WASM_OP_I32_SUB);
+						wasm_op_local (&body, WASM_OP_LOCAL_TEE, (guint32) rtmp_idx);
+						wasm_op (&body, WASM_OP_I32_STORE); wasm_memarg (&body, 2, MONO_WASM_COOP_COUNTDOWN_OFFSET);
+						wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) rtmp_idx);
+						wasm_i32_const (&body, 0); wasm_op (&body, WASM_OP_I32_LT_S);
+#else
 						extern int mono_wasm_jit_t2, mono_wasm_jit_t2_sample_loop;
 						/* R355: under T2_SAMPLE_LOOP=2 an ENTRY poll reads only the low byte, so the loop-owed
 						 * sample bit (WJ_ACT_LOOP_SAMPLE, 0x100) never takes it into the helper. Same cost. */
@@ -9115,6 +9129,7 @@ wj_ug_again:
 						} else {
 							wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 0);
 						}
+#endif
 					}
 					WJ_HINT (0);   /* R339: the action word is almost always 0 */
 					wasm_op (&body, WASM_OP_IF); wasm_u8 (&body, 0x40);

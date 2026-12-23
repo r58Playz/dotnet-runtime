@@ -1026,6 +1026,14 @@ setup_jit_tls_data (gpointer stack_start, MonoAbortFunction abort_func)
 		MonoLMF **head = (MonoLMF **) mono_wasm_jit_lmf_head_addr ();
 		mono_set_lmf_addr (head);
 		*head = lmf;
+#if MONO_WASM_REALM_SHARED
+		{   /* the GC reads other threads' heads through this, and coop threads share the address above */
+			extern gpointer mono_wasm_jit_lmf_head_own_addr (void);
+			MonoThreadInfo *info = mono_thread_info_current ();
+			if (info)
+				mono_thread_info_tls_set (info, TLS_KEY_LMF_ADDR, mono_wasm_jit_lmf_head_own_addr ());
+		}
+#endif
 	}
 #else
 	mono_set_lmf_addr (&jit_tls->lmf);

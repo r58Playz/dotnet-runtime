@@ -3030,8 +3030,8 @@ g_static_assert ((sizeof (WjVcallSite) & 7) == 0);
 
 static volatile gint32 wj_vcall_site_count;
 #define WJ_VCALL_SITE_MAX 65536
-static __thread WjLocalVcallPicEntry *wj_vcall_pic;
-static __thread gint32 wj_vcall_pic_cap; /* sites, not entries */
+static MONO_WASM_REALM WjLocalVcallPicEntry *wj_vcall_pic;
+static MONO_WASM_REALM gint32 wj_vcall_pic_cap; /* sites, not entries */
 
 /* R502: a per-thread PIC's new capacity, in sites. Site ids are global (up to WJ_VCALL_SITE_MAX) and the PIC is dense up
  * to the highest one the thread has reached, so doubling to the next power of two held up to 2x that in every thread
@@ -4188,8 +4188,8 @@ g_static_assert (sizeof (WjLocalDelegatePicEntry) == 16);
 extern int mono_wasm_jit_admit (int desc_id);   /* declared locally at several call sites; needed here too */
 extern int mono_wasm_jit_rendezvous_test;      /* MONO_WASM_JIT_RENDEZVOUS_TEST, ships 0 -- see mini-wasm.c */
 
-static __thread WjLocalDelegatePicEntry *wj_delegate_pic;
-static __thread gint32 wj_delegate_pic_cap;   /* sites, not entries */
+static MONO_WASM_REALM WjLocalDelegatePicEntry *wj_delegate_pic;
+static MONO_WASM_REALM gint32 wj_delegate_pic_cap;   /* sites, not entries */
 
 static WjLocalDelegatePicEntry *
 wj_delegate_pic_for_site (gpointer ic, gboolean grow)
@@ -6592,14 +6592,26 @@ do_safepoint (InterpFrame *frame, ThreadContext *context, const guint16 *ip)
 	interp_push_lmf (&ext, frame);
 	/* Poll safepoint */
 	mono_threads_safepoint ();
+#if MONO_WASM_REALM_SHARED
+	mono_wasm_coop_poll_slow ();
+#endif
 	interp_pop_lmf (&ext);
 }
 
+#if MONO_WASM_REALM_SHARED
+/* the countdown is set to 0 with mono_polling_required (mono-wasm-coop.h): one test for both */
+#define SAFEPOINT \
+	do {						\
+		if (G_UNLIKELY (mono_wasm_coop_poll_due ())) \
+			do_safepoint (frame, context, ip);	\
+	} while (0)
+#else
 #define SAFEPOINT \
 	do {						\
 		if (G_UNLIKELY (mono_polling_required)) \
 			do_safepoint (frame, context, ip);	\
 	} while (0)
+#endif
 
 static MonoObject*
 ves_array_create (MonoClass *klass, int param_count, stackval *values, MonoError *error)
@@ -8196,10 +8208,10 @@ mono_wasm_jit_vcall_i4 (MonoObject *this_obj, MonoMethod *base_method)
 	 * Sized for the common mono/bi/poly-morphic case; deeper polymorphism just misses more often. */
 #define WJ_IC_BITS 4
 #define WJ_IC_SIZE (1 << WJ_IC_BITS)
-	static __thread MonoVTable *ic_vt [WJ_IC_SIZE];
-	static __thread MonoMethod *ic_base [WJ_IC_SIZE];
-	static __thread InterpMethod *ic_im [WJ_IC_SIZE];
-	static __thread gint32 ic_fslot [WJ_IC_SIZE];
+	static MONO_WASM_REALM MonoVTable *ic_vt [WJ_IC_SIZE];
+	static MONO_WASM_REALM MonoMethod *ic_base [WJ_IC_SIZE];
+	static MONO_WASM_REALM InterpMethod *ic_im [WJ_IC_SIZE];
+	static MONO_WASM_REALM gint32 ic_fslot [WJ_IC_SIZE];
 
 	MonoVTable *vt = this_obj->vtable;
 	guint idx = (guint) ((((gsize) vt >> 4) ^ ((gsize) base_method >> 5)) & (WJ_IC_SIZE - 1));
@@ -8405,13 +8417,60 @@ mono_wasm_jit_vcall_ic_miss (MonoObject *this_obj, MonoMethod *base_method, gpoi
  *  - the result slot is written then read in strict nested (LIFO) order across reentrancy.
  * Per-thread => MT-safe. The address can't be baked into the emitted module (a __thread address
  * differs per thread), so the JITted code fetches it via mono_wasm_jit_scratch() at each call site. */
-static __thread guint8 wj_scratch [WJ_SCRATCH_SIZE + 56] __attribute__ ((aligned (8)));   /* + the TLAB, thread, LMF-address, finally-depth, census-select and LMF-head slots */
+static MONO_WASM_REALM guint8 wj_scratch [WJ_SCRATCH_SIZE + 56] __attribute__ ((aligned (8)));   /* + the TLAB, thread, LMF-address, finally-depth, census-select and LMF-head slots */
 g_static_assert (WJ_SCRATCH_THREAD_SLOT + 8 <= WJ_SCRATCH_SIZE + 48);
 g_static_assert (WJ_SCRATCH_FINSP_SLOT + 8 <= WJ_SCRATCH_SIZE + 48);
 g_static_assert (WJ_SCRATCH_SITESEL_SLOT + 8 <= WJ_SCRATCH_SIZE + 48);
 g_static_assert (WJ_SCRATCH_LMFHEAD_SLOT + 8 <= WJ_SCRATCH_SIZE + 56);
 g_static_assert (WJ_SCRATCH_SD_SLOT + 8 <= WJ_SCRATCH_SIZE + 56);
 g_static_assert (WJ_SCRATCH_ROLE_OFF + 4 <= WJ_SCRATCH_LMFHEAD_SLOT);
+
+#if MONO_WASM_REALM_SHARED
+/*
+ * Coop threads share the one scratch and the one island word every module imported (s.b, s.i), and own what is in them:
+ * a thread's contents move into its own copy as it leaves the CPU and back as it returns (mono-wasm-coop.h). So nobody may
+ * read ANOTHER thread's LMF head through the address the threads share: mono_wasm_jit_lmf_head_own_addr is what
+ * TLS_KEY_LMF_ADDR holds, and wj_scratch_sync brings the running thread's copy up to date.
+ */
+static __thread guint8 wj_scratch_own [WJ_SCRATCH_SIZE + 56] __attribute__ ((aligned (8)));
+static __thread MonoMethodILState *wj_island_own;
+static __thread gboolean wj_scratch_filled;
+extern MonoMethodILState *mono_wasm_jit_cur_island_il_state;
+static void wj_scratch_fill (void);
+
+static void
+wj_scratch_out (void)
+{
+	memcpy (wj_scratch_own, wj_scratch, sizeof (wj_scratch));
+	wj_island_own = mono_wasm_jit_cur_island_il_state;
+}
+
+static void
+wj_scratch_in (void)
+{
+	memcpy (wj_scratch, wj_scratch_own, sizeof (wj_scratch));
+	mono_wasm_jit_cur_island_il_state = wj_island_own;
+	if (G_UNLIKELY (!wj_scratch_filled))
+		wj_scratch_fill ();
+}
+
+/* mono_ee_interp_init: no thread has run managed code, and what is in the shared scratch is this thread's */
+static void
+wj_scratch_init (void)
+{
+	wj_scratch_fill ();
+	mono_wasm_coop_set_switch_hooks (wj_scratch_out, wj_scratch_in);
+}
+#endif
+
+#if MONO_WASM_REALM_SHARED
+/* The running thread's own copy, up to date: for a reader of every thread's (the GC). */
+static void
+wj_scratch_sync (void)
+{
+	wj_scratch_out ();
+}
+#endif
 
 /* --- MONO_WASM_JIT_ROLES: per-role counters for the lever census (a counting instrument; never in a timing arm) ---
  *
@@ -8721,6 +8780,17 @@ mono_wasm_jit_lmf_head_addr (void)
 {
 	return wj_scratch + WJ_SCRATCH_LMFHEAD_SLOT;
 }
+
+gpointer mono_wasm_jit_lmf_head_own_addr (void);
+gpointer
+mono_wasm_jit_lmf_head_own_addr (void)
+{
+#if MONO_WASM_REALM_SHARED
+	return wj_scratch_own + WJ_SCRATCH_LMFHEAD_SLOT;
+#else
+	return wj_scratch + WJ_SCRATCH_LMFHEAD_SLOT;
+#endif
+}
 /* The 8 bytes past the marshalling area are NOT scratch: they hold the address of this thread's
  * mono_wasm_sgen_tls_info (sgen-mono.c), for OP_WASM_JIT_ALLOC_FAST's inline TLAB bump (R305). The emitter reads
  * it at WJ_SCRATCH_TLAB_SLOT; this pins the two together. */
@@ -8819,10 +8889,10 @@ wj_argshape_ptr (guint8 shape, guint32 mask, MonoMethodSignature *sig, int i)
 	return (mask & (1u << i)) != 0;
 }
 
-gpointer
-mono_wasm_jit_scratch (void)
-{
 #if HOST_BROWSER
+static void
+wj_scratch_fill (void)
+{
 	/* This is what supplies `s.b` to every instantiation, on the instantiating thread -- so the TLAB slot is
 	 * filled before any module that reads it can run here. The value is a per-thread CONSTANT (the address of
 	 * a __thread), and it is safe across detach/re-attach: the variable itself tracks the current
@@ -8843,6 +8913,17 @@ mono_wasm_jit_scratch (void)
 		*(gpointer *) (wj_scratch + WJ_SCRATCH_LMFADDR_SLOT) = mono_wasm_lmf_addr_mirror_addr ();
 		*(gpointer *) (wj_scratch + WJ_SCRATCH_FINSP_SLOT) = mono_wasm_jit_finally_sp_addr ();
 	}
+#if MONO_WASM_REALM_SHARED
+	wj_scratch_filled = TRUE;
+#endif
+}
+#endif
+
+gpointer
+mono_wasm_jit_scratch (void)
+{
+#if HOST_BROWSER
+	wj_scratch_fill ();
 #endif
 	return wj_scratch;
 }
@@ -10207,7 +10288,7 @@ typedef struct {
 	gint32 fslot;
 } WjVcallMemo;
 #define WJ_VCALL_MEMO_BITS 12   /* 4096 x 16 B = 64 KB per worker that runs JIT code */
-static __thread WjVcallMemo *wj_vcall_memo;
+static MONO_WASM_REALM WjVcallMemo *wj_vcall_memo;
 
 static inline WjVcallMemo *
 wj_vcall_memo_at (gpointer ic, MonoVTable *vt)
@@ -10280,7 +10361,7 @@ mono_wasm_jit_interp_thread_free (void)
 	gint64 bytes = 0;
 	guint32 us;
 
-	if (wj_vcall_pic) {
+	if (wj_vcall_pic && !MONO_WASM_REALM_SHARED) {
 		guint8 *blk = (guint8 *) wj_vcall_pic - mono_wasm_jit_mcache_prefix ();
 		wj_vcall_pic_cap = 0;
 		mono_memory_barrier ();
@@ -10290,7 +10371,7 @@ mono_wasm_jit_interp_thread_free (void)
 		bytes += mono_wasm_jit_alloc_size (blk);
 		g_free (blk);
 	}
-	if (wj_delegate_pic) {
+	if (wj_delegate_pic && !MONO_WASM_REALM_SHARED) {
 		gpointer blk = wj_delegate_pic;
 		wj_delegate_pic_cap = 0;
 		mono_memory_barrier ();
@@ -10300,7 +10381,7 @@ mono_wasm_jit_interp_thread_free (void)
 		bytes += mono_wasm_jit_alloc_size (blk);
 		g_free (blk);
 	}
-	if (wj_vcall_memo) {
+	if (wj_vcall_memo && !MONO_WASM_REALM_SHARED) {
 		gpointer blk = wj_vcall_memo;
 		wj_vcall_memo = NULL;
 		us = mono_wasm_jit_usable_size (blk);
@@ -11321,7 +11402,7 @@ mono_wasm_jit_invoke_caught (MonoMethod *method, gint32 slot, gpointer args, gpo
  * catch as the nearest handler and STOPS there — running no outer frames' finally clauses — instead of
  * walking past the (otherwise unwinder-invisible) JITted frame. mini-exceptions.c reads this to recognise
  * the wasm-JIT il_state and defer the actual catch to the wasm landing pad (no interp resume). */
-__thread MonoMethodILState *mono_wasm_jit_cur_island_il_state = NULL;
+MONO_WASM_REALM MonoMethodILState *mono_wasm_jit_cur_island_il_state = NULL;
 
 /* Address of the per-thread current-island il_state slot, for the emitter's INLINE per-bb IL-offset
  * store (imported global s.i). Same shape and same reason as mono_wasm_jit_slot_live_ptr_addr: the
@@ -20211,6 +20292,9 @@ interp_mark_stack (gpointer thread_data, GcScanFunc func, gpointer gc_data, gboo
 		return;
 
 	if (mono_interp_opt & INTERP_OPT_PRECISE_GC) {
+#if MONO_WASM_REALM_SHARED
+		wj_scratch_sync ();
+#endif
 		MonoLMF **lmf_addr = (MonoLMF**)info->tls [TLS_KEY_LMF_ADDR];
 		if (lmf_addr)
 			interp_mark_no_ref_slots (context, *lmf_addr);
@@ -20364,6 +20448,9 @@ metadata_update_prepare_to_invalidate (void)
 		if (!info || !info->jit_data)
 			continue;
 
+#if MONO_WASM_REALM_SHARED
+		wj_scratch_sync ();
+#endif
 		/* through the thread's lmf_addr, as interp_mark_stack reads it: in the browser the head is not in jit_tls->lmf */
 		MonoLMF **lmf_addr = (MonoLMF **) info->tls [TLS_KEY_LMF_ADDR];
 		MonoLMF *lmf = lmf_addr ? *lmf_addr : NULL;
@@ -20490,6 +20577,9 @@ static const MonoEECallbacks mono_interp_callbacks = {
 void
 mono_ee_interp_init (const char *opts)
 {
+#if MONO_WASM_REALM_SHARED
+	wj_scratch_init ();
+#endif
 	g_assert (mono_ee_api_version () == MONO_EE_API_VERSION);
 	g_assert (!interp_init_done);
 	interp_init_done = TRUE;
@@ -20857,7 +20947,11 @@ mono_jiterp_interp_entry (void *res)
 EMSCRIPTEN_KEEPALIVE volatile size_t *
 mono_jiterp_get_polling_required_address ()
 {
+#if MONO_WASM_REALM_SHARED
+	return (volatile size_t *) &mono_wasm_coop_poll.countdown;   /* append_safepoint counts it down */
+#else
 	return &mono_polling_required;
+#endif
 }
 
 EMSCRIPTEN_KEEPALIVE void

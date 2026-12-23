@@ -292,6 +292,12 @@ mono_wasm_jit_note_cast_unfinished (MonoMethod *method, int tier, MonoClass *kla
  * other state is mono_fatal_with_history, a hard abort, and one MONO forced abort wedges a whole batch.
  * All four call sites are reached GC-unsafe today and no JS export reaches them, so the else arm should
  * never run -- WJC_JS_BLOCKING_SKIPPED exists to say so out loud rather than to be trusted silently. */
+#if MONO_WASM_REALM_SHARED
+/* Coop threads: nobody waits for this one (it is the only one running), and a GC-safe exit in the middle of an admission
+ * could give the CPU to a thread that would see it half done. */
+#define WJ_JS_BLOCKING_BEGIN(cookie, sd, entered) gboolean entered = FALSE; (void) entered
+#define WJ_JS_BLOCKING_END(cookie, sd, entered) do { } while (0)
+#else
 #define WJ_JS_BLOCKING_BEGIN(cookie, sd, entered)                                       \
 	MONO_STACKDATA (sd);                                                            \
 	gpointer cookie = NULL;                                                         \
@@ -313,6 +319,7 @@ mono_wasm_jit_note_cast_unfinished (MonoMethod *method, int tier, MonoClass *kla
 		if (G_LIKELY (entered))                                                 \
 			mono_threads_exit_gc_safe_region_internal (cookie, &sd);        \
 	} while (0)
+#endif
 
 /* MONO_WASM_JIT_OUTLINE_CENSUS totals (plan velvety-cocke phase 0), filled by wj_oc_census in mini-wasm-emitter.inc and
  * printed by mono_wasm_jit_dump_stats. Plain adds from every compiling worker, like the counters. First index: 0 tier 1,

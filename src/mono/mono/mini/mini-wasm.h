@@ -3,6 +3,7 @@
 
 #include <mono/utils/mono-sigcontext.h>
 #include <mono/utils/mono-context.h>
+#include <mono/utils/mono-wasm-coop.h>
 
 #define MONO_ARCH_CPU_SPEC mono_wasm_desc
 

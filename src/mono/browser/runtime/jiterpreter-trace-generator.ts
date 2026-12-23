@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 import WasmEnableThreads from "consts:wasmEnableThreads";
+import WasmCoopThreads from "consts:wasmCoopThreads";
 import { MonoMethod } from "./types/internal";
 import { NativePointer } from "./types/emscripten";
 import {
@@ -2958,6 +2959,10 @@ function emit_branch (
             // We didn't find a loop to branch to, so bail out
             cwraps.mono_jiterp_boost_back_branch_target(destination);
             builder.block(WasmValtype.void, WasmOpcode.if_);
+            // The interpreter goes on at the target, past this opcode's poll, and may enter another trace right there. A loop
+            //  like that never polled, and coop threads have nothing else that takes the CPU away from it.
+            if (WasmCoopThreads && isSafepoint)
+                append_safepoint(builder, ip);
             append_bailout(builder, destination, BailoutReason.BackwardBranch);
             builder.endBlock();
             modifyCounter(JiterpCounter.BackBranchesNotEmitted, 1);

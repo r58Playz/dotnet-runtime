@@ -75,7 +75,7 @@ static volatile int wj_lazy_nbanks;
 /* f-slot -> owner, chunked like wj_fslot_desc_chunks. A chunk is published zeroed before its pointer. */
 static WjLazySlot *volatile wj_lazy_slot_chunks [WJ_SLOT_NCHUNKS];
 /* Banks THIS pthread instantiated, one bit each (invariant 2). */
-static __thread guint32 wj_lazy_bank_done [WJ_LAZY_MAX_BANKS / 32];
+static MONO_WASM_REALM guint32 wj_lazy_bank_done [WJ_LAZY_MAX_BANKS / 32];
 
 static WjLazySlot *
 wj_lazy_slot (int slot)

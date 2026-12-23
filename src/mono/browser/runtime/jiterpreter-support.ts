@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 import WasmEnableThreads from "consts:wasmEnableThreads";
+import WasmCoopThreads from "consts:wasmCoopThreads";
 import { NativePointer, ManagedPointer, VoidPtr } from "./types/emscripten";
 import { Module, mono_assert, runtimeHelpers } from "./globals";
 import { WasmOpcode, WasmSimdOpcode, WasmAtomicOpcode, WasmValtype } from "./jiterpreter-opcodes";
@@ -1564,6 +1565,10 @@ class Cfg {
                             (segment.branchType === CfgBranchType.SafepointConditional);
                         if (isConditional)
                             this.builder.block(WasmValtype.void, WasmOpcode.if_);
+                        // see the bailout in generate_branch
+                        if (WasmCoopThreads && ((segment.branchType === CfgBranchType.SafepointConditional) ||
+                            (segment.branchType === CfgBranchType.SafepointUnconditional)))
+                            append_safepoint(this.builder, segment.from);
                         append_bailout(this.builder, segment.target, BailoutReason.Branch);
                         if (isConditional)
                             this.builder.endBlock();
@@ -1635,9 +1640,25 @@ export function append_safepoint (builder: WasmBuilder, ip: MintOpcodePtr) {
     if (!WasmEnableThreads)
         return;
     // Check whether a safepoint is required
-    builder.ptr_const(cwraps.mono_jiterp_get_polling_required_address());
+    const address = cwraps.mono_jiterp_get_polling_required_address();
+    if (WasmCoopThreads) {
+        // a countdown instead of a flag (mono-wasm-coop.h)
+        builder.ptr_const(address);
+        builder.ptr_const(address);
+        builder.appendU8(WasmOpcode.i32_load);
+        builder.appendMemarg(0, 2);
+        builder.i32_const(1);
+        builder.appendU8(WasmOpcode.i32_sub);
+        builder.appendU8(WasmOpcode.i32_store);
+        builder.appendMemarg(0, 2);
+    }
+    builder.ptr_const(address);
     builder.appendU8(WasmOpcode.i32_load);
     builder.appendMemarg(0, 2);
+    if (WasmCoopThreads) {
+        builder.i32_const(0);
+        builder.appendU8(WasmOpcode.i32_lt_s);
+    }
     // If the polling flag is set we call mono_jiterp_do_safepoint()
     builder.block(WasmValtype.void, WasmOpcode.if_);
     builder.local("frame");
