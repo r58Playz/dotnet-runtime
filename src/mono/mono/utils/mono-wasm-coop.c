@@ -143,12 +143,25 @@ struct CoopWait {
 };
 
 #define COOP_BUCKETS 256
-#define COOP_MAX 4096                      /* activities at once; an id is in the ready ring at most once */
+#define COOP_MAX 4096                      /* activities at once; an id is in the ready queues at most once */
 
 static CoopWait coop_bucket [COOP_BUCKETS];
 static CoopWait coop_timers;
-static int coop_ring [COOP_MAX];
-static unsigned coop_head, coop_tail;
+
+/* What is ready waits in one of two queues. `quick` goes first: threads that wait more than they run, for which a turn behind
+ * everybody else's slice is most of what an operation takes (Minecraft hands every chunk it reads from one pool thread to
+ * another). `busy` are the ones that compute. They have the CPU for one slice in every two at least, however many quick ones
+ * there are. An activity's load tells them apart: the milliseconds it ran, less twice those it waited. */
+typedef struct {
+	int ring [COOP_MAX];
+	unsigned head, tail;
+} CoopQueue;
+static CoopQueue coop_quick, coop_busy;
+static float coop_load [COOP_MAX];
+static double coop_left [COOP_MAX];        /* when it began to wait */
+static double coop_busy_turn;              /* when a busy one last had its turn, or none wanted one */
+static gboolean coop_busy_due;             /* the running one is busy and has it although quick ones are ready */
+#define COOP_LOAD_MAX 64                   /* a thread that computed for minutes is quick again after 32 ms of waiting */
 static int coop_free_id [COOP_MAX], coop_nfree, coop_next_id = 1;
 static int coop_nwait;                     /* waits in the buckets */
 static uintptr_t coop_parked_sp [COOP_MAX]; /* by activity: its stack pointer where it is suspended */
@@ -213,20 +226,42 @@ bucket_of (volatile void *addr)
 	return &coop_bucket [(a ^ (a >> 8) ^ (a >> 16)) & (COOP_BUCKETS - 1)];
 }
 
-static void
-ready_push (int id)
+static inline gboolean
+queue_empty (CoopQueue *q)
 {
-	g_assert (coop_tail - coop_head < COOP_MAX);
-	coop_ring [coop_tail++ & (COOP_MAX - 1)] = id;
+	return q->head == q->tail;
+}
+
+static inline gboolean
+nothing_ready (void)
+{
+	return queue_empty (&coop_quick) && queue_empty (&coop_busy);
+}
+
+static void
+ready_push (CoopQueue *q, int id)
+{
+	g_assert (q->tail - q->head < COOP_MAX);
+	q->ring [q->tail++ & (COOP_MAX - 1)] = id;
 	if (coop_idle) {
 		coop_idle = FALSE;
 		coop_kick ();
 	}
 }
 
+/* the running activity's slice, up to now */
 static void
-wait_finish (CoopWait *w, int result)
+load_note (double now)
 {
+	coop_load [coop_cur] = MIN (COOP_LOAD_MAX, coop_load [coop_cur] + (float) (now - coop_slice_start));
+	coop_slice_start = now;
+}
+
+static void
+wait_finish (CoopWait *w, int result, double now)
+{
+	float load = MAX (0, coop_load [w->id] - 2 * (float) (now - coop_left [w->id]));
+	coop_load [w->id] = load;
 	w->prev->next = w->next;
 	w->next->prev = w->prev;
 	if (w->tnext) {
@@ -235,14 +270,14 @@ wait_finish (CoopWait *w, int result)
 	}
 	coop_nwait--;
 	w->result = result;
-	ready_push (w->id);
+	ready_push (load < coop_slice_ms ? &coop_quick : &coop_busy, w->id);
 }
 
 static void
 timers_run (double now)
 {
 	while (coop_timers.tnext != &coop_timers && coop_timers.tnext->deadline <= now)
-		wait_finish (coop_timers.tnext, -ETIMEDOUT);
+		wait_finish (coop_timers.tnext, -ETIMEDOUT, now);
 }
 
 /* The one place an activity leaves the CPU. The locals live on the suspended stack. */
@@ -252,6 +287,8 @@ coop_switch (void)
 	CoopRegs r;
 	int id = coop_cur;
 	regs_save (&r);
+	load_note (emscripten_get_now ());
+	coop_left [id] = coop_slice_start;
 	if (G_UNLIKELY (mono_wasm_coop_no_switch)) {
 		/* a section that must be atomic for this realm (the JIT's admission) reached a wait: count it, and say where */
 		if (coop_stats.no_switch_broken++ < 16)
@@ -332,10 +369,13 @@ emscripten_futex_wake (volatile void *addr, int count)
 	if (!coop_nwait)
 		return 0;
 	CoopWait *b = bucket_of (addr), *next;
+	double now = 0;
 	for (CoopWait *w = b->next; w != b && n < count; w = next) {
 		next = w->next;
 		if (w->addr == addr) {
-			wait_finish (w, 0);
+			if (!n)
+				now = emscripten_get_now ();
+			wait_finish (w, 0, now);
 			n++;
 		}
 	}
@@ -356,9 +396,13 @@ sched_yield (void)
 		return 0;
 	double now = emscripten_get_now ();
 	timers_run (now);
-	if (coop_head == coop_tail && now - coop_loop_start < coop_slice_ms)
+	load_note (now);
+	/* What spins with a yield before it waits is on its way to a wait, and a quick thread makes way for quick ones only. If what it
+	 * spins on is a busy one's to do, its load makes it one of those before long. */
+	gboolean quick = coop_load [coop_cur] < coop_slice_ms;
+	if (queue_empty (&coop_quick) && (queue_empty (&coop_busy) || quick) && now - coop_loop_start < coop_slice_ms)
 		return 0;
-	coop_ring [coop_tail++ & (COOP_MAX - 1)] = coop_cur;
+	ready_push (quick ? &coop_quick : &coop_busy, coop_cur);
 	coop_switch ();
 	return 0;
 }
@@ -374,11 +418,15 @@ mono_wasm_coop_poll_slow (void)
 		coop_polls = MAX (coop_polls / 2, 64);
 	coop_polled = now;
 	mono_wasm_coop_poll.countdown = coop_polls;
-	if (!coop_cur || mono_wasm_coop_no_switch || now - coop_slice_start < coop_slice_ms)
+	if (!coop_cur || mono_wasm_coop_no_switch)
+		return;
+	ran = now - coop_slice_start;
+	/* a busy one makes way for a quick one sooner */
+	if (ran < (!coop_busy_due && !queue_empty (&coop_quick) && coop_load [coop_cur] >= coop_slice_ms ? coop_slice_ms / 4 : coop_slice_ms))
 		return;
 	timers_run (now);
-	if (coop_head == coop_tail && now - coop_loop_start < coop_slice_ms) {
-		coop_slice_start = now;        /* nobody else wants it */
+	if (nothing_ready () && now - coop_loop_start < coop_slice_ms) {
+		load_note (now);               /* nobody else wants it */
 		return;
 	}
 	coop_stats.preempted++;
@@ -474,16 +522,16 @@ mono_wasm_coop_init (double slice_ms)
 EMSCRIPTEN_KEEPALIVE int
 mono_wasm_coop_activity_new (void)
 {
-	if (coop_nfree)
-		return coop_free_id [--coop_nfree];
-	g_assert (coop_next_id < COOP_MAX);
-	return coop_next_id++;
+	int id = coop_nfree ? coop_free_id [--coop_nfree] : coop_next_id++;
+	g_assert (id < COOP_MAX);
+	coop_load [id] = 0;
+	return id;
 }
 
 EMSCRIPTEN_KEEPALIVE void
 mono_wasm_coop_ready (int id)
 {
-	ready_push (id);
+	ready_push (&coop_quick, id);
 }
 
 /* The next activity to run, or 0. A return of -1 asks for a turn of the event loop first. */
@@ -493,7 +541,7 @@ mono_wasm_coop_next (double now, int from_loop)
 	if (from_loop)
 		coop_loop_start = now;
 	timers_run (now);
-	if (coop_head == coop_tail) {
+	if (nothing_ready ()) {
 		coop_idle = TRUE;
 		ui_state_in ();
 		return 0;
@@ -504,7 +552,13 @@ mono_wasm_coop_next (double now, int from_loop)
 		return -1;
 	}
 	ui_state_out ();
-	coop_cur = coop_ring [coop_head++ & (COOP_MAX - 1)];
+	if (queue_empty (&coop_busy))
+		coop_busy_turn = now;
+	coop_busy_due = now - coop_busy_turn >= 2 * coop_slice_ms;
+	CoopQueue *q = queue_empty (&coop_quick) || coop_busy_due ? &coop_busy : &coop_quick;
+	if (q == &coop_busy)
+		coop_busy_turn = now;
+	coop_cur = q->ring [q->head++ & (COOP_MAX - 1)];
 	coop_slice_start = now;
 	return coop_cur;
 }
@@ -611,7 +665,7 @@ EMSCRIPTEN_KEEPALIVE const MonoWasmCoopStats *
 mono_wasm_coop_stats_addr (void)
 {
 	coop_stats.waiting = coop_nwait;
-	coop_stats.ready = coop_tail - coop_head;
+	coop_stats.ready = coop_quick.tail - coop_quick.head + coop_busy.tail - coop_busy.head;
 	return &coop_stats;
 }
 
@@ -664,7 +718,7 @@ mono_wasm_fork (int (*child) (void *), void *arg, int timeout_ms)
 	for (;;) {
 		double now = emscripten_get_now ();
 		timers_run (now);
-		if (coop_head == coop_tail) {
+		if (nothing_ready ()) {
 			/* the copy finds this thread's own state where a switch would have left it */
 			if (coop_hook_out)
 				coop_hook_out ();
@@ -688,7 +742,8 @@ mono_wasm_coop_fork_init (void)
 	coop_ui.sp = coop_ui_top;
 	regs_load (&coop_ui);
 	waits_init ();
-	coop_head = coop_tail = 0;
+	coop_quick.head = coop_quick.tail = coop_busy.head = coop_busy.tail = 0;
+	coop_busy_turn = 0;
 	coop_nfree = 0;
 	coop_next_id = 1;
 	coop_nwait = 0;
