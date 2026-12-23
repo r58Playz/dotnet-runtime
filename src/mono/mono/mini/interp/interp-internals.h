@@ -519,6 +519,10 @@ extern GSList *mono_interp_jit_classes;
 void
 mono_interp_transform_method (InterpMethod *imethod, ThreadContext *context, MonoError *error);
 
+/* METHOD's class has a static initializer that must have run before the method is entered */
+gboolean
+mono_interp_method_needs_precise_cctor_run (MonoMethod *method);
+
 #if HOST_BROWSER
 gboolean
 mono_interp_prepare_method (InterpMethod *imethod, MonoError *error);

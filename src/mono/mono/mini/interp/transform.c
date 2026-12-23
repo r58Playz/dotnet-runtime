@@ -3051,8 +3051,8 @@ is_metadata_update_disabled (void)
 	return disabled;
 }
 
-static gboolean
-interp_method_needs_precise_cctor_run (MonoMethod *method)
+gboolean
+mono_interp_method_needs_precise_cctor_run (MonoMethod *method)
 {
 	MonoClass *klass = method->klass;
 
@@ -10509,7 +10509,7 @@ mono_interp_transform_method (InterpMethod *imethod, ThreadContext *context, Mon
 	method_class_vt = mono_class_vtable_checked (imethod->method->klass, error);
 	return_if_nok (error);
 
-	if (!method_class_vt->initialized && interp_method_needs_precise_cctor_run (method)) {
+	if (!method_class_vt->initialized && mono_interp_method_needs_precise_cctor_run (method)) {
 		mono_runtime_class_init_full (method_class_vt, error);
 		return_if_nok (error);
 	}

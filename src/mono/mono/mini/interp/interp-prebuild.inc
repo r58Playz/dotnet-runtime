@@ -78,10 +78,13 @@ wj_prebuild_find (const char *name, MonoError *error)
 	return is_ok (error) ? found : NULL;
 }
 
-/* Compiles the method NAME is of. 1: done, now or before. 0: no such method. -1: the JIT refuses it, and *WHY says for what. */
+/* Compiles the method NAME is of. 1: done, now or before. 0: no such method. -1: the JIT refuses it, and *WHY says for what. A method with AOT
+ * code is refused too, as a start would never compile it: AOT'd CoreLib was told that there are vectors and the JIT says that there are none,
+ * and a method of one kind may throw when called from the other. */
 EMSCRIPTEN_KEEPALIVE int
 mono_wasm_jit_prebuild (const char *name, const char **why)
 {
+	static __thread char opcode [32];
 	int result = 0;
 	MONO_ENTER_GC_UNSAFE;
 	ERROR_DECL (error);
@@ -92,10 +95,17 @@ mono_wasm_jit_prebuild (const char *name, const char **why)
 		InterpMethod *im = mono_interp_get_imethod (method);
 		if (im->wasm_jit_fslot > 0)
 			result = 1;
-		else {
+		else if (mono_interp_jit_call_supported (method, mono_method_signature_internal (method))) {
+			result = -1;
+			*why = "has AOT code";
+		} else {
 			MonoWasmJitResult r;
 			result = wasm_jit_compile_publish (im, &r, FALSE) == WASM_JIT_COMPILE_JITTED ? 1 : -1;
 			*why = r.fail_reason;
+			if (r.fail_reason && !strcmp (r.fail_reason, "unsupported opcode") && r.bail > 0) {
+				g_snprintf (opcode, sizeof (opcode), "unsupported opcode %d", r.bail);   /* this build has no names of them */
+				*why = opcode;
+			}
 		}
 	}
 	MONO_EXIT_GC_UNSAFE;

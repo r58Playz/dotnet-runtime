@@ -5777,6 +5777,67 @@ wj_jit_work_pending (void)
 		wj_reemit_overflow_head != NULL;
 }
 
+/* CMETHOD's saved body, if it has one, on its HITS-th call (MONO_WASM_JIT_CODE_IMAGE_EARLY). TRUE: tried, whether it was bound or not.
+ *
+ * On the first call nothing of the method has run, so what the interpreter's transform would do for the caller is done here: a static
+ * initializer that has to run before the method does. While one runs, on this thread, nothing is bound: another thread would call the body
+ * without waiting for the initializer to end. If it throws, the interpreter meets that again and throws it from the call. */
+static gboolean
+wasm_jit_bind_saved (InterpMethod *cmethod, InterpFrame *frame, const guint16 *ip, gint32 hits)
+{
+	extern int mono_wasm_jit_ci_early;
+	extern int mono_wasm_jit_ci_has (MonoMethod *method);
+	extern __thread gboolean mono_wasm_jit_ci_only;
+	MonoMethod *method = cmethod->method;
+	int has, budget = 1, r;
+	MonoLMFExt ext;
+	gboolean bind = TRUE;
+
+	if (hits < mono_wasm_jit_ci_early || mono_wasm_jit_ci_early <= 0 || cmethod->wasm_jit_ci_none)
+		return FALSE;
+	has = mono_wasm_jit_ci_has (method);
+	if (has < 0)
+		cmethod->wasm_jit_ci_none = 1;
+	if (has <= 0 || mono_interp_jit_call_supported (method, mono_method_signature_internal (method)))
+		return FALSE;
+	if (frame) {
+		frame->state.ip = ip;
+		interp_push_lmf (&ext, frame);
+	}
+	if (mono_interp_method_needs_precise_cctor_run (method)) {
+		ERROR_DECL (error);
+		MonoVTable *vt = mono_class_vtable_checked (method->klass, error);
+		if (vt && !vt->initialized)
+			mono_runtime_class_init_full (vt, error);
+		bind = is_ok (error) && vt->initialized && cmethod->wasm_jit_slot <= 0;
+		mono_error_cleanup (error);
+	}
+	if (bind) {
+		mono_wasm_jit_ci_only = TRUE;
+		r = wasm_jit_compile_root (method, &budget);
+		mono_wasm_jit_ci_only = FALSE;
+		if (r == WASM_JIT_COMPILE_BUSY)
+			mono_atomic_cas_i32 (&cmethod->wasm_jit_hits, hits - 1, hits);   /* the next call asks again */
+	}
+	if (frame)
+		interp_pop_lmf (&ext);
+	return TRUE;
+}
+
+/* A callee nobody called yet needs no interpreter code if it has a saved body. TRUE: its f-slot is live on this thread. Where preparing it for
+ * the interpreter would be allowed. */
+static gboolean
+wasm_jit_saved_body_first (InterpMethod *imethod)
+{
+	extern int mono_wasm_jit_admit_live (int desc_id);
+	extern int mono_wasm_jit_auto;
+	if (G_LIKELY (imethod->transformed) || mono_wasm_jit_auto <= 0)
+		return FALSE;
+	if (imethod->wasm_jit_slot <= 0 && !imethod->relink_pending && wj_slot_hot_retry_eligible (imethod->wasm_jit_slot))
+		wasm_jit_bind_saved (imethod, NULL, NULL, 1);
+	return imethod->wasm_jit_fslot > 0 && mono_wasm_jit_admit_live (imethod->wasm_jit_desc);
+}
+
 /* FRAME/IP: the interpreter frame making the call, or NULL from a site that has none. When given, the threshold
  * compile below runs with that frame on the LMF chain: a compile can run a cctor, i.e. managed code that may walk
  * the stack, and without an INTERP_EXIT this mono_interp_exec_method activation has no segment for the V8-assisted
@@ -5818,34 +5879,9 @@ wasm_jit_maybe_compile (InterpMethod *cmethod, InterpFrame *frame, const guint16
 		if (G_UNLIKELY (mono_wasm_jit_t1_unit > 1))
 			wj_unit_observe (cmethod, frame, wj_hits);   /* MONO_WASM_JIT_T1_UNIT: warm lists and class edges */
 	}
-	{   /* MONO_WASM_JIT_CODE_IMAGE_EARLY (mini-wasm-codeimage.inc): the method's saved body, long before it would be compiled */
-		extern int mono_wasm_jit_ci_early;
-		extern int mono_wasm_jit_ci_has (MonoMethod *method);
-		int has = 0;
-		if (G_UNLIKELY (!(wj_hits & (wj_hits - 1))) && wj_hits >= mono_wasm_jit_ci_early && mono_wasm_jit_ci_early > 0 && wj_hits < mono_wasm_jit_thresh &&
-		    !cmethod->wasm_jit_ci_none) {
-			has = mono_wasm_jit_ci_has (cmethod->method);
-			if (has < 0)
-				cmethod->wasm_jit_ci_none = 1;
-		}
-		if (has > 0 && !mono_interp_jit_call_supported (cmethod->method, mono_method_signature_internal (cmethod->method))) {
-			extern __thread gboolean mono_wasm_jit_ci_only;
-			int budget = 1, r;
-			MonoLMFExt ext;
-			if (frame) {
-				frame->state.ip = ip;
-				interp_push_lmf (&ext, frame);
-			}
-			mono_wasm_jit_ci_only = TRUE;
-			r = wasm_jit_compile_root (cmethod->method, &budget);
-			mono_wasm_jit_ci_only = FALSE;
-			if (frame)
-				interp_pop_lmf (&ext);
-			if (r == WASM_JIT_COMPILE_BUSY)
-				mono_atomic_cas_i32 (&cmethod->wasm_jit_hits, wj_hits - 1, wj_hits);   /* the next call asks again */
-			return;
-		}
-	}
+	/* MONO_WASM_JIT_CODE_IMAGE_EARLY (mini-wasm-codeimage.inc): the method's saved body, long before it would be compiled */
+	if (G_UNLIKELY (!(wj_hits & (wj_hits - 1))) && wj_hits < mono_wasm_jit_thresh && wasm_jit_bind_saved (cmethod, frame, ip, wj_hits))
+		return;
 	if (wj_hits == mono_wasm_jit_thresh && wj_hits > 0) {
 		int r;
 		/* Don't whole-method-JIT a method that already has AOT code. MONO_WASM_JIT_OVER_AOT gated this,
@@ -9970,7 +10006,7 @@ wasm_jit_prepare_delegate_call (MonoDelegate *del, MonoMethod *invoke, guint8 *s
 		target = mono_marshal_get_unbox_wrapper (target);
 
 	imethod = mono_interp_get_imethod (target);
-	if (G_UNLIKELY (!wasm_jit_prepare_interp_callee (target, imethod, error))) {
+	if (G_UNLIKELY (!wasm_jit_saved_body_first (imethod) && !wasm_jit_prepare_interp_callee (target, imethod, error))) {
 		extern void mono_wasm_jit_throw (MonoObject *exc);
 		mono_wasm_jit_throw ((MonoObject *) mono_error_convert_to_exception (error));
 		return FALSE;
@@ -10595,7 +10631,7 @@ mono_wasm_jit_vcall_resolve_fslot (MonoObject *this_obj, MonoMethod *base_method
 		}
 		{
 			ERROR_DECL (error);
-			if (G_UNLIKELY (!wasm_jit_prepare_interp_callee (target, imethod, error))) {
+			if (G_UNLIKELY (!wasm_jit_saved_body_first (imethod) && !wasm_jit_prepare_interp_callee (target, imethod, error))) {
 				/* A cold callee's first transform/signature/code-type warmup failed (cctor threw / unloadable type /
 				 * bad IL). Deliver it as a catchable managed exception via the wasm-JIT throw path instead of
 				 * mono_error_assert_ok's abort() (which kills the worker). Under CPPEH this C++-unwinds and never

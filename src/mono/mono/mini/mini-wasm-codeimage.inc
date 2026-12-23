@@ -2561,10 +2561,10 @@ wj_ci_find (MonoMethod *method)
 	return lo < h->n && v [lo].key == key && v [lo].off <= wj_ci_file_len && v [lo].len <= wj_ci_file_len - v [lo].off ? &v [lo] : NULL;
 }
 
-/* MONO_WASM_JIT_CODE_IMAGE_EARLY=n: a method with a saved body gets it on its n-th interpreted call, a power of two, instead of
- * when it is hot enough to compile; 0 = then. Such an attempt (mono_wasm_jit_ci_only) compiles nothing, and one that fails for a reason that
- * passes is made again each time its calls have doubled. */
-int mono_wasm_jit_ci_early = 2;
+/* MONO_WASM_JIT_CODE_IMAGE_EARLY=n: a method with a saved body gets it on its n-th call, a power of two, instead of when it is hot enough to
+ * compile; 0 = then. On the first (interp.c wasm_jit_bind_saved) it needs no interpreter code. Such an attempt (mono_wasm_jit_ci_only)
+ * compiles nothing, and one that fails for a reason that passes is made again each time its calls have doubled. */
+int mono_wasm_jit_ci_early = 1;
 __thread gboolean mono_wasm_jit_ci_only;
 
 /* 1: METHOD has a saved body nobody tried yet. -1: not one that will be used. 0: the file is not there yet. Any thread. */
