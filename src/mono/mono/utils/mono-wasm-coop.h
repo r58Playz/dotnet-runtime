@@ -62,6 +62,10 @@ extern volatile int32_t mono_wasm_coop_no_switch;
 typedef void (*MonoWasmCoopHook) (void);
 void mono_wasm_coop_set_switch_hooks (MonoWasmCoopHook out, MonoWasmCoopHook in);
 
+/* For the application, from the thread that draws: until its activity ends it goes before every other one that computes, and those keep
+ * one turn in `share`. One at a time; a forked child begins with none. */
+void mono_wasm_coop_foreground (int share);
+
 /*
  * FORK: a child is a copy of the heap in a worker, with a new instance of the module and one thread, the one that forked,
  * running a function of its own on an empty stack. mono-wasm-coop.c describes it. mono_wasm_fork and what is below it are

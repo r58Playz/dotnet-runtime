@@ -875,6 +875,11 @@ object it had, which no longer ticks, for the mods that look into it. `IKVM_SERV
 * **Only `coop_park` suspends, and never below a JavaScript frame.** A blocking wait in a C callback out of a JavaScript library function is a
   SuspendError, one from an event handler `[coop] a blocking wait ... outside an activity`. So JavaScript that answers a blocked caller does it later,
   with `Coop.finish` or a proxy context (`Coop.owned`), and nothing that runs from the event loop may wait, C's exit handlers included.
+* **One CPU, so who goes first is the frame rate.** Ready threads wait in three queues: those that mostly wait, then the foreground and the UI thread's activities, then those that
+  compute. The game's thread says it is the foreground (ikvmcraft `Fork.Foreground`, `IKVM_FOREGROUND=<share>`, 0 for none), and the computing ones keep one turn in `share`. 26.2 with
+  JourneyMap, last 40 s of the first minute in a world (n=2, both orders, 2026-12-23, M4): mean 51 and 53 fps at 3, 28 and 30 without. At 6 it was 57 (n=1), but half the minimap was still
+  empty. A thread the game's waits for has to be in front too: wink's swap is the UI thread's.
+* **Minecraft holds itself to 30 fps after a minute without input** (`inactivityFpsLimit`): a run that presses no key needs `inactivityFpsLimit:"minimized"` in `IKVM_GAME_OPTIONS`, or it measures that.
 * **What the toolchain keeps once per worker is a register here.** A `__thread` variable that another object file uses goes through a wasm global that
   holds its address (`GOT.data.internal`); a switch has to set it (`tls_globals_load`). `loader/coop/check-tls.py` runs in ikvmcraft's build and fails on
   one that is in neither list.

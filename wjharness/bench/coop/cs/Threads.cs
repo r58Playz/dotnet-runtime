@@ -37,6 +37,7 @@ static class Threads
 		Preemption();
 		Sharing();
 		HandoffsBesideBusyThreads();
+		Foreground();
 		CollectPreempted();
 		Exceptions();
 		MailAfterExit();
@@ -275,6 +276,46 @@ static class Threads
 			Join(other);
 		}).Sum();
 		Check(!Coop || trips > 200 && beside * 5 > alone, $"{trips} handoffs there and back in {Ms} ms beside two busy threads, which did {beside * 100 / alone}% of what they do alone");
+	}
+
+	[DllImport("cooptest")]
+	private static extern void mono_wasm_coop_foreground(int share);
+
+	// A thread that draws: some 10 ms of work a frame, and a short wait. Beside three busy ones it has a turn in four, or, as the
+	// foreground, two in three.
+	private static void Foreground()
+	{
+		const int Ms = 600;
+		long rate = CountEach(1, () => Thread.Sleep(200))[0] / 200;
+		int Frames(bool foreground)
+		{
+			int frames = 0;
+			Join(Start(1, _ =>
+			{
+				if (foreground)
+					mono_wasm_coop_foreground(3);
+				for (var time = Stopwatch.StartNew(); time.ElapsedMilliseconds < Ms; frames++)
+				{
+					Work(rate * 10);
+					Thread.Sleep(2);
+				}
+			}));
+			return frames;
+		}
+		long alone = CountEach(3, () => Thread.Sleep(Ms)).Sum();
+		int among = 0, before = 0;
+		CountEach(3, () => among = Frames(false));
+		long beside = CountEach(3, () => before = Frames(true)).Sum();
+		Check(!Coop || before * 2 > among * 3 && beside * 6 > alone, $"{among} frames beside three busy threads, {before} as the foreground; they did {beside * 100 / alone}% of what they do alone");
+	}
+
+	private static long Work(long times)
+	{
+		bool stop = false;
+		long n = 0;
+		while (n < times && !Volatile.Read(ref stop))
+			n++;
+		return n;
 	}
 
 	// how far each of so many busy threads gets while `beside` runs

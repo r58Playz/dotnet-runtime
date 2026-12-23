@@ -116,7 +116,7 @@ addToLibrary({
         // Starts `run`, which calls one promising export, as an activity of thread t. ready: it waits its turn.
         // on: the UI thread's activity gets this { top, size } for a stack
         spawn(t, run, on) {
-            const x = wasmExports, id = x["mono_wasm_coop_activity_new"]();
+            const x = wasmExports, id = x["mono_wasm_coop_activity_new"](t.tid === Coop.main ? 1 : 0);
             let stack = t.stack, size = t.size, own = false, spare = 0;
             t.busy++;
             const done = (error) => {

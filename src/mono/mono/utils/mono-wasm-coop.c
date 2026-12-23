@@ -148,19 +148,29 @@ struct CoopWait {
 static CoopWait coop_bucket [COOP_BUCKETS];
 static CoopWait coop_timers;
 
-/* What is ready waits in one of two queues. `quick` goes first: threads that wait more than they run, for which a turn behind
+/* What is ready waits in one of three queues. `quick` goes first: threads that wait more than they run, for which a turn behind
  * everybody else's slice is most of what an operation takes (Minecraft hands every chunk it reads from one pool thread to
  * another). `busy` are the ones that compute. They have the CPU for one slice in every two at least, however many quick ones
- * there are. An activity's load tells them apart: the milliseconds it ran, less twice those it waited. */
+ * there are. An activity's load tells them apart: the milliseconds it ran, less twice those it waited.
+ *
+ * `front` goes before the busy ones whatever it ran, and after the quick ones unless those kept it waiting for a turn. In it are the
+ * UI thread's activities, for which other threads and the page wait, and the one that called mono_wasm_coop_foreground: it draws,
+ * and a frame computes for longer than a slice, so that among the busy ones it would have one turn in so many. (It needs both:
+ * Minecraft's main thread waits for a swap, which the UI thread does at the end of the frame's GL.) While there is a foreground the
+ * busy ones have what it leaves, and one turn in as many as it said, half as long: what begins the next frame is an event, and the
+ * event loop is not to wait for a whole slice either. */
 typedef struct {
 	int ring [COOP_MAX];
 	unsigned head, tail;
 } CoopQueue;
-static CoopQueue coop_quick, coop_busy;
+static CoopQueue coop_quick, coop_front, coop_busy;
+static guint8 coop_is_front [COOP_MAX];
+static int coop_foreground;                /* the activity that said it was, or 0 */
+static int coop_busy_share = 2;            /* the busy ones have one turn in so many at least */
 static float coop_load [COOP_MAX];
-static double coop_left [COOP_MAX];        /* when it began to wait */
+static double coop_left [COOP_MAX];        /* when it began to wait, and then when it was ready */
 static double coop_busy_turn;              /* when a busy one last had its turn, or none wanted one */
-static gboolean coop_busy_due;             /* the running one is busy and has it although quick ones are ready */
+static gboolean coop_due;                  /* the running one has its turn although others go before it */
 #define COOP_LOAD_MAX 64                   /* a thread that computed for minutes is quick again after 32 ms of waiting */
 static int coop_free_id [COOP_MAX], coop_nfree, coop_next_id = 1;
 static int coop_nwait;                     /* waits in the buckets */
@@ -170,6 +180,7 @@ static gboolean coop_idle = TRUE;          /* the pump found nothing: a wake mus
 static double coop_slice_start;            /* when the running activity was resumed */
 static double coop_loop_start;             /* when the event loop last had its turn */
 static double coop_slice_ms = 8;
+static double coop_turn_ms = 8;            /* a busy one's slice, and the event loop's longest wait: half of it beside a foreground */
 static double coop_polled;                 /* when the running activity's countdown was last refilled */
 static int32_t coop_polls = 4096;          /* the refill: adjusted until one lasts about half a millisecond */
 
@@ -235,14 +246,28 @@ queue_empty (CoopQueue *q)
 static inline gboolean
 nothing_ready (void)
 {
-	return queue_empty (&coop_quick) && queue_empty (&coop_busy);
+	return queue_empty (&coop_quick) && queue_empty (&coop_front) && queue_empty (&coop_busy);
+}
+
+static inline gboolean
+busy_due (double now)
+{
+	return !queue_empty (&coop_busy) && now - coop_busy_turn >= coop_busy_share * coop_turn_ms;
+}
+
+static inline gboolean
+front_due (double now)
+{
+	return !queue_empty (&coop_front) && now - coop_left [coop_front.ring [coop_front.head & (COOP_MAX - 1)]] >= coop_turn_ms;
 }
 
 static void
-ready_push (CoopQueue *q, int id)
+make_ready (int id, double now)
 {
+	CoopQueue *q = coop_is_front [id] ? &coop_front : coop_load [id] < coop_slice_ms ? &coop_quick : &coop_busy;
 	g_assert (q->tail - q->head < COOP_MAX);
 	q->ring [q->tail++ & (COOP_MAX - 1)] = id;
+	coop_left [id] = now;
 	if (coop_idle) {
 		coop_idle = FALSE;
 		coop_kick ();
@@ -260,8 +285,7 @@ load_note (double now)
 static void
 wait_finish (CoopWait *w, int result, double now)
 {
-	float load = MAX (0, coop_load [w->id] - 2 * (float) (now - coop_left [w->id]));
-	coop_load [w->id] = load;
+	coop_load [w->id] = MAX (0, coop_load [w->id] - 2 * (float) (now - coop_left [w->id]));
 	w->prev->next = w->next;
 	w->next->prev = w->prev;
 	if (w->tnext) {
@@ -270,7 +294,7 @@ wait_finish (CoopWait *w, int result, double now)
 	}
 	coop_nwait--;
 	w->result = result;
-	ready_push (load < coop_slice_ms ? &coop_quick : &coop_busy, w->id);
+	make_ready (w->id, now);
 }
 
 static void
@@ -398,11 +422,13 @@ sched_yield (void)
 	timers_run (now);
 	load_note (now);
 	/* What spins with a yield before it waits is on its way to a wait, and a quick thread makes way for quick ones only. If what it
-	 * spins on is a busy one's to do, its load makes it one of those before long. */
-	gboolean quick = coop_load [coop_cur] < coop_slice_ms;
-	if (queue_empty (&coop_quick) && (queue_empty (&coop_busy) || quick) && now - coop_loop_start < coop_slice_ms)
+	 * spins on is a busy one's to do, its load makes it one of those before long. One in front makes way for those whose turn is due. */
+	gboolean busy = coop_load [coop_cur] >= coop_slice_ms;
+	gboolean way = !queue_empty (&coop_quick) || (busy ? !queue_empty (&coop_front) : front_due (now)) ||
+		(coop_is_front [coop_cur] ? busy_due (now) : busy && !queue_empty (&coop_busy));
+	if (!way && now - coop_loop_start < coop_turn_ms)
 		return 0;
-	ready_push (quick ? &coop_quick : &coop_busy, coop_cur);
+	make_ready (coop_cur, now);
 	coop_switch ();
 	return 0;
 }
@@ -421,11 +447,13 @@ mono_wasm_coop_poll_slow (void)
 	if (!coop_cur || mono_wasm_coop_no_switch)
 		return;
 	ran = now - coop_slice_start;
-	/* a busy one makes way for a quick one sooner */
-	if (ran < (!coop_busy_due && !queue_empty (&coop_quick) && coop_load [coop_cur] >= coop_slice_ms ? coop_slice_ms / 4 : coop_slice_ms))
+	/* a busy one makes way for those that go before it sooner */
+	gboolean busy = coop_load [coop_cur] >= coop_slice_ms, front = coop_is_front [coop_cur];
+	gboolean others = !queue_empty (&coop_quick) || (!front && !queue_empty (&coop_front));
+	if (ran < (busy && others && !coop_due ? coop_slice_ms / 4 : busy && !front ? coop_turn_ms : coop_slice_ms))
 		return;
 	timers_run (now);
-	if (nothing_ready () && now - coop_loop_start < coop_slice_ms) {
+	if (nothing_ready () && now - coop_loop_start < coop_turn_ms) {
 		load_note (now);               /* nobody else wants it */
 		return;
 	}
@@ -516,22 +544,40 @@ mono_wasm_coop_init (double slice_ms)
 	regs_save (&coop_ui);
 	coop_ui_top = coop_ui.sp;
 	if (slice_ms > 0)
-		coop_slice_ms = slice_ms;
+		coop_slice_ms = coop_turn_ms = slice_ms;
+}
+
+static void
+foreground_set (int id, int share)
+{
+	coop_is_front [coop_foreground] = FALSE;
+	coop_foreground = id;
+	coop_is_front [id] = id != 0;
+	coop_turn_ms = id ? coop_slice_ms / 2 : coop_slice_ms;
+	coop_busy_share = share;
+}
+
+EMSCRIPTEN_KEEPALIVE void
+mono_wasm_coop_foreground (int share)
+{
+	if (coop_cur)
+		foreground_set (coop_cur, MAX (2, share));
 }
 
 EMSCRIPTEN_KEEPALIVE int
-mono_wasm_coop_activity_new (void)
+mono_wasm_coop_activity_new (int front)
 {
 	int id = coop_nfree ? coop_free_id [--coop_nfree] : coop_next_id++;
 	g_assert (id < COOP_MAX);
 	coop_load [id] = 0;
+	coop_is_front [id] = front;
 	return id;
 }
 
 EMSCRIPTEN_KEEPALIVE void
 mono_wasm_coop_ready (int id)
 {
-	ready_push (&coop_quick, id);
+	make_ready (id, emscripten_get_now ());
 }
 
 /* The next activity to run, or 0. A return of -1 asks for a turn of the event loop first. */
@@ -547,15 +593,21 @@ mono_wasm_coop_next (double now, int from_loop)
 		return 0;
 	}
 	coop_idle = FALSE;
-	if (now - coop_loop_start >= coop_slice_ms) {
+	if (now - coop_loop_start >= coop_turn_ms) {
 		ui_state_in ();
 		return -1;
 	}
 	ui_state_out ();
 	if (queue_empty (&coop_busy))
 		coop_busy_turn = now;
-	coop_busy_due = now - coop_busy_turn >= 2 * coop_slice_ms;
-	CoopQueue *q = queue_empty (&coop_quick) || coop_busy_due ? &coop_busy : &coop_quick;
+	CoopQueue *q = &coop_front;
+	coop_due = TRUE;
+	if (busy_due (now)) {
+		q = &coop_busy;
+	} else if (!front_due (now)) {
+		coop_due = FALSE;
+		q = !queue_empty (&coop_quick) ? &coop_quick : !queue_empty (&coop_front) ? &coop_front : &coop_busy;
+	}
 	if (q == &coop_busy)
 		coop_busy_turn = now;
 	coop_cur = q->ring [q->head++ & (COOP_MAX - 1)];
@@ -597,6 +649,8 @@ mono_wasm_coop_leave (int id, int own_stack)
 		coop_ui.sp = coop_ui_top;
 	coop_cur = 0;
 	regs_load (&coop_ui);
+	if (id == coop_foreground)
+		foreground_set (0, 2);
 	coop_free_id [coop_nfree++] = id;
 }
 
@@ -665,7 +719,7 @@ EMSCRIPTEN_KEEPALIVE const MonoWasmCoopStats *
 mono_wasm_coop_stats_addr (void)
 {
 	coop_stats.waiting = coop_nwait;
-	coop_stats.ready = coop_quick.tail - coop_quick.head + coop_busy.tail - coop_busy.head;
+	coop_stats.ready = coop_quick.tail - coop_quick.head + coop_front.tail - coop_front.head + coop_busy.tail - coop_busy.head;
 	return &coop_stats;
 }
 
@@ -742,8 +796,9 @@ mono_wasm_coop_fork_init (void)
 	coop_ui.sp = coop_ui_top;
 	regs_load (&coop_ui);
 	waits_init ();
-	coop_quick.head = coop_quick.tail = coop_busy.head = coop_busy.tail = 0;
+	coop_quick.head = coop_quick.tail = coop_front.head = coop_front.tail = coop_busy.head = coop_busy.tail = 0;
 	coop_busy_turn = 0;
+	foreground_set (0, 2);
 	coop_nfree = 0;
 	coop_next_id = 1;
 	coop_nwait = 0;
