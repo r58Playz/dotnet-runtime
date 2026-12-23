@@ -39,6 +39,7 @@ static class Threads
 		HandoffsBesideBusyThreads();
 		CollectPreempted();
 		Exceptions();
+		MailAfterExit();
 		if (Coop)
 			Failed += Forks.Run();
 		Console.WriteLine(Failed == 0 ? "ALL CHECKS PASSED" : $"{Failed} FAILED");
@@ -337,5 +338,16 @@ static class Threads
 			}
 		}));
 		Check(caught == 2400, $"{caught} of 2400 exceptions in 8 threads caught by the thread that threw");
+	}
+
+	[DllImport("cooptest")]
+	private static extern int cooptest_mail_after_exit();
+
+	private static void MailAfterExit()
+	{
+		int late = 0;
+		for (int i = 0; i < 5; i++)
+			late += Math.Abs(cooptest_mail_after_exit());
+		Check(late == 0, "a thread that has exited is not asked for the mail it got before");
 	}
 }
