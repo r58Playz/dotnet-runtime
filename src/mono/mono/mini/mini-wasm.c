@@ -1510,9 +1510,9 @@ int mono_wasm_jit_icall_aot = 1;
  * 0 = off. */
 int mono_wasm_jit_pinvoke_aot = 1;
 /* MONO_WASM_JIT_LDADDR_ARG (R377): an address-taken scalar ARGUMENT (ldarga, e.g. Unsafe.As<TEnum,int>(ref value) in
- * Enum.IsDefined<TEnum>) is homed in an addr-frame slot the prologue fills, instead of failing the compile with "ldaddr
- * of arg local". Clause-free methods and ref-free scalars only. */
-int mono_wasm_jit_ldaddr_arg = 0;
+ * Enum.IsDefined<TEnum>) is homed in an addr-frame slot the prologue fills, a reference or byref one in its ref slot, instead of
+ * failing the compile with "ldaddr of arg local". */
+int mono_wasm_jit_ldaddr_arg = 1;
 /* MONO_WASM_JIT_TRACE_COMPILE=1 (R376, diagnostic): print "[wasm-jit] compile-begin <ns>.<class>:<method>" as each
  * wasm-JIT compile starts (mono_wasm_force_compile). */
 int mono_wasm_jit_trace_compile = 0;

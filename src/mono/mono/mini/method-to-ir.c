@@ -14977,6 +14977,23 @@ field_access_end:
 					MONO_ADD_INS (cfg->cbb, ins);
 					cfg->cbb->has_call_handler = 1;
 
+					/* The wasm emitter enters the finally by a jump, and leaves it to the target of the branch after the call: one that is
+					 * followed by another call needs a block of its own to go on in. */
+					if (COMPILE_WASM (cfg)) {
+						GList *more = tmp->next;
+						while (more && ((MonoLeaveClause *) more->data)->clause->flags != MONO_EXCEPTION_CLAUSE_FINALLY)
+							more = more->next;
+						if (more) {
+							MonoBasicBlock *next;
+							NEW_BBLOCK (cfg, next);
+							MONO_INST_NEW (cfg, ins, OP_BR);
+							ins->inst_target_bb = next;
+							link_bblock (cfg, cfg->cbb, next);
+							MONO_ADD_INS (cfg->cbb, ins);
+							MONO_START_BB (cfg, next);
+						}
+					}
+
 					/* Throw exception if exvar is set */
 					/* FIXME Do we need this for calls from catch/filter ? */
 					if (!COMPILE_WASM (cfg)) {

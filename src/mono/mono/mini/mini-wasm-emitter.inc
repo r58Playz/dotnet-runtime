@@ -3765,6 +3765,10 @@ mono_wasm_emit_method (MonoCompile *cfg)
 	guint32 *nce_in = NULL; int *nce_cv = NULL, nce_nc = 0, nce_cw = 0;   /* MONO_WASM_JIT_NCE_FLOW: wj_nce_flow's in-sets */
 	int scratch_idx G_GNUC_UNUSED = 0; /* i32 local holding the per-thread interp-residual scratch ptr */
 	int refbase_idx = 0, rtmp_idx = 0; /* i32 locals: ref-frame base addr + scratch for ref stores */
+	/* The method has a stackalloc (OP_LOCALLOC). Its memory lies below the frame, so the base its callees and native calls go
+	 * below moves during the body: sp_out_idx is spout_idx although the frame is eager, no write of s.p is dropped (wj_sp_elide_ok),
+	 * the landing pad restores s.p to it, and CHA_DEP's spill area, which lies below refbase, is not used. */
+	gboolean has_localloc = FALSE;
 	int spentry_idx = 0;               /* i32 local: C-stack SP at entry (exit/landing-pad restore target) */
 	int alloc_tmp_idx = 0;             /* 3 i32 locals for OP_WASM_JIT_ALLOC_FAST, declared only if it occurs */
 	int framebytes G_GNUC_UNUSED = 0, refbytes_al G_GNUC_UNUSED = 0; /* C-stack frame size (16-aligned) / 8-aligned ref-slot bytes */
@@ -3963,6 +3967,49 @@ mono_wasm_emit_method (MonoCompile *cfg)
 	  g_free (_df);
 	}
 #endif /* !HOST_BROWSER (offline IR dump) */
+	/* A finally is entered by a jump and left to the target of the branch behind the OP_CALL_HANDLER, which every pass below looks for right
+	 * behind it. Two things come between: SSA's copies into what the blocks merge in, and nothing at all where the branch optimizer dropped
+	 * a branch to the next block. The copies go ahead of the finally, which cannot see their variables: what a handler, or a block behind
+	 * one, uses is volatile (mono_liveness_handle_exception_clauses) and no copy is of it. */
+	if (cfg->header && cfg->header->num_clauses > 0) {
+		for (bb = cfg->bb_entry; bb; bb = bb->next_bb) {
+			MonoInst *_h, *_in, *_next, *_br;
+			int _oi;
+			for (_h = bb->code; _h && _h->opcode != OP_CALL_HANDLER; _h = _h->next) ;
+			if (!_h)
+				continue;
+			for (_in = _h->next; _in && _in->opcode != OP_BR; _in = _next) {
+				MonoInst *_v;
+				_next = _in->next;
+				switch (_in->opcode) {
+				case OP_NOP: case OP_IL_SEQ_POINT: case OP_SEQ_POINT:
+					continue;
+				case OP_MOVE: case OP_LMOVE: case OP_FMOVE: case OP_RMOVE:
+					if ((_v = get_vreg_to_inst (cfg, _in->sreg1)) && (_v->flags & (MONO_INST_VOLATILE | MONO_INST_INDIRECT)))
+						break;
+					/* fall through */
+				case OP_ICONST: case OP_I8CONST: case OP_R8CONST: case OP_R4CONST:
+					if ((_v = get_vreg_to_inst (cfg, _in->dreg)) && (_v->flags & (MONO_INST_VOLATILE | MONO_INST_INDIRECT)))
+						break;
+					MONO_REMOVE_INS (bb, _in);
+					_in->next = _in->prev = NULL;
+					mono_bblock_insert_before_ins (bb, _h, _in);
+					continue;
+				default:
+					break;
+				}
+				break;   /* refused where the call is emitted */
+			}
+			if (_in || !bb->next_bb || bb->next_bb == _h->inst_target_bb)
+				continue;
+			for (_oi = 0; _oi < bb->out_count && bb->out_bb [_oi] != bb->next_bb; ++_oi) ;
+			if (_oi == bb->out_count)
+				continue;
+			MONO_INST_NEW (cfg, _br, OP_BR);
+			_br->inst_target_bb = bb->next_bb;
+			MONO_ADD_INS (bb, _br);
+		}
+	}
 	if (cfg->header && cfg->header->num_clauses > 0) {
 		{ guint _ci;   /* in-method EH clauses always propagate via C++/wasm-EH (cppeh is the only model) */
 		  /* Supported native wasm-EH clauses: catch (NONE), finally (FINALLY, including Java
@@ -4250,15 +4297,20 @@ mono_wasm_emit_method (MonoCompile *cfg)
 					/* A scalar ARGUMENT lives in a wasm param, which has no address. MONO_WASM_JIT_LDADDR_ARG homes
 					 * it in an 8-byte addr-frame slot instead, exactly like the scalar-vtype params above: li goes
 					 * to -1, so every body access goes through the slot (wasm_ld/wasm_st test addrslot first), and
-					 * the prologue's param reconstruction loop copies wasm param ai into it (arg_spill). Kept to
-					 * clause-free methods and ref-free scalars. */
+					 * the prologue's param reconstruction loop copies wasm param ai into it (arg_spill). A handler
+					 * reads the slot too, so clauses change nothing. A reference or byref one gets its ref-shadow
+					 * slot, as such a local does below (R321): the prologue stores every param that has one. */
 					int ai2;
 					for (ai2 = 0; ai2 < nargs; ++ai2)
 						if (cfg->args [ai2] && cfg->args [ai2]->dreg == vv)
 							break;
-					if (!mono_wasm_jit_ldaddr_arg || ai2 >= nargs || cfg->header->num_clauses ||
-					    self_ci.args [ai2].kind != WJ_ARG_SCALAR ||
-					    m_type_is_byref (var->inst_vtype) || mini_type_is_reference (var->inst_vtype) ||
+					if (mono_wasm_jit_ldaddr_arg && ai2 < nargs && self_ci.args [ai2].kind == WJ_ARG_SCALAR &&
+					    (m_type_is_byref (var->inst_vtype) || mini_type_is_reference (var->inst_vtype))) {
+						addrslot [vv] = -2;
+						wj_count (WJC_LDADDR_ARG);
+						continue;
+					}
+					if (!mono_wasm_jit_ldaddr_arg || ai2 >= nargs || self_ci.args [ai2].kind != WJ_ARG_SCALAR ||
 					    wasm_valtype_group (vt [vv]) < 0) {
 						fail = "ldaddr of arg local"; fail_op = OP_LDADDR; goto done;
 					}
@@ -4371,12 +4423,16 @@ mono_wasm_emit_method (MonoCompile *cfg)
 				if (!mono_wasm_jit_vcall_vret)
 					continue;
 				break;
+			case OP_CALL_REG: case OP_VOIDCALL_REG: case OP_FCALL_REG: case OP_LCALL_REG: case OP_RCALL_REG:
+				if (!((MonoCallInst *) ins)->wasm_osr_call)
+					continue;
+				break;
 			default:
 				continue;
 			}
 			call = (MonoCallInst *) ins;
 			csig = call->signature;
-			if (!call->method || !csig || !call->call_info)
+			if ((!call->method && !call->wasm_osr_call) || !csig || !call->call_info)
 				continue;   /* icalls take scalars only; a missing capture bails at the emit */
 			mono_wasm_get_call_info (csig, &cci);
 			if (!cci.valid)
@@ -4815,6 +4871,10 @@ co_ranges_done:
 	if (sp_param_idx >= 0) {
 		spout_idx = nwparams + cnt [0];
 		cnt [0] += 1;
+		if ((cfg->flags & MONO_CFG_HAS_ALLOCA) && mono_wasm_jit_sp_arg >= 2)
+			for (bb = cfg->bb_entry; bb && !has_localloc; bb = bb->next_bb)
+				MONO_BB_FOR_EACH_INS (bb, ins)
+					if (ins->opcode == OP_LOCALLOC || ins->opcode == OP_LOCALLOC_IMM) { has_localloc = TRUE; break; }
 	}
 	/* three i32 locals for OP_WASM_JIT_ALLOC_FAST (TLS address/SgenThreadInfo, object, new tlab_next). Declared
 	 * ONLY in a method that allocates inline, so every other method's output is unchanged. */
@@ -5855,7 +5915,7 @@ co_ranges_done:
 			gboolean cold_gate = mono_wasm_jit_lazy_cold && gcp_walked && hot_gcp_count == 0 &&
 				mono_wasm_jit_raise_nogc != 2 && cfg->header->num_clauses == 0;
 			if (framebytes > 0 && (gcp_gate || cold_gate) &&
-			    naddrbytes == 0 && !eh_on && lc.ref_wt &&
+			    naddrbytes == 0 && !eh_on && !has_localloc && lc.ref_wt &&
 			    !lc.storeguard && !lc.objguard) {
 				gboolean all_wt = TRUE;
 				for (i = 0; i < nvreg; ++i)
@@ -6972,7 +7032,7 @@ co_ranges_done:
 	 * the local, and in mode 2 every native call form writes s.p from it first. */
 	if (sp_param_idx >= 0) {
 #ifdef HOST_BROWSER
-		if (lazy_ref_frame) {
+		if (lazy_ref_frame || has_localloc) {
 			sp_out_idx = spout_idx;
 			wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) sp_param_idx);
 			wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) spout_idx);
@@ -7262,6 +7322,8 @@ co_ranges_done:
 		} else if (lazy_ref_frame || lazy_cold_frame) {
 			mono_atomic_inc_i64 (&mono_wasm_jit_cha_dep_n [2]);
 			wj_cd_on = FALSE;
+		} else if (has_localloc) {
+			why = "a stackalloc";   /* the spill area lies where its memory is */
 		} else if (sp_param_idx < 0 || !cfg->wasm_jit_caller_imethod) {
 			why = sp_param_idx < 0 ? "no frame-base parameter" : "no InterpMethod";
 		} else if (!(wj_cd_lin = wj_dep_liveness (cfg, N, bbidx, nvreg, li, nloc, &lc, &wj_cd_W, &lout))) {
@@ -7427,6 +7489,10 @@ wj_cd_again:
 						want [4] = TRUE;
 					break;
 				case OP_LCONV_TO_OVF_I4: case OP_LCONV_TO_OVF_I4_UN: case OP_LCONV_TO_OVF_I: case OP_LCONV_TO_OVF_I_UN:
+				case OP_LCONV_TO_OVF_U4: case OP_LCONV_TO_OVF_U4_UN: case OP_LCONV_TO_OVF_U: case OP_LCONV_TO_OVF_U_UN:
+				case OP_IMUL_OVF: case OP_IMUL_OVF_UN:
+				case OP_IADD_OVF: case OP_IADD_OVF_UN: case OP_ISUB_OVF: case OP_ISUB_OVF_UN:
+				case OP_LADD_OVF: case OP_LADD_OVF_UN: case OP_LSUB_OVF: case OP_LSUB_OVF_UN:
 					want [0] = TRUE;   /* R323: OverflowException */
 					break;
 				default:
@@ -8501,7 +8567,7 @@ wj_ug_again:
 #endif
 			switch (ins->opcode) {
 			case OP_NOP: case OP_IL_SEQ_POINT: case OP_SEQ_POINT:
-			case OP_DUMMY_USE: case OP_NOT_REACHED: case OP_START_HANDLER:
+			case OP_DUMMY_USE: case OP_NOT_REACHED: case OP_START_HANDLER: case OP_RELAXED_NOP:
 			/* GC liveness annotations emitted under cfg->compute_gc_maps (set for COMPILE_WASM to get
 			 * MINI's structural ref/mp vreg marking). They only feed the precise-GC-map builder, which
 			 * is compiled out (mini-gc.c #if 0) — the wasm backend's ref classification reads the
@@ -9423,6 +9489,14 @@ wj_ug_again:
 			case OP_ICONV_TO_I2: UN (WASM_OP_I32_EXTEND16_S); break;      /* (short) */
 			case OP_ICONV_TO_U1: MASK (0xFF); break;                     /* (byte) */
 			case OP_ICONV_TO_U2: MASK (0xFFFF); break;                   /* (ushort) */
+			case OP_LCONV_TO_I1: case OP_LCONV_TO_I2: case OP_LCONV_TO_U1: case OP_LCONV_TO_U2:   /* i64 -> a narrower i32 */
+				if (!wasm_ld (&body, &lc, ins->sreg1)) { fail = "lconv sreg"; goto done; }
+				wasm_op (&body, WASM_OP_I32_WRAP_I64);
+				if (ins->opcode == OP_LCONV_TO_I1) wasm_op (&body, WASM_OP_I32_EXTEND8_S);
+				else if (ins->opcode == OP_LCONV_TO_I2) wasm_op (&body, WASM_OP_I32_EXTEND16_S);
+				else { wasm_i32_const (&body, ins->opcode == OP_LCONV_TO_U1 ? 0xff : 0xffff); wasm_op (&body, WASM_OP_I32_AND); }
+				if (!wasm_st (&body, &lc, ins->dreg)) { fail = "lconv dreg"; goto done; }
+				break;
 			case OP_LCONV_TO_I4: case OP_LCONV_TO_U4:
 			case OP_LCONV_TO_I: case OP_LCONV_TO_U: UN (WASM_OP_I32_WRAP_I64); break;  /* i64 -> i32/native-int (truncate) */
 			case OP_LCONV_TO_OVF_I4: case OP_LCONV_TO_OVF_I4_UN: case OP_LCONV_TO_OVF_I: case OP_LCONV_TO_OVF_I_UN: {
@@ -9445,6 +9519,98 @@ wj_ug_again:
 				wasm_op (&body, WASM_OP_I32_WRAP_I64);
 				if (!wasm_st (&body, &lc, ins->dreg)) { fail = "ovf conv dreg"; goto done; }
 				wj_count (WJC_OVF_CONV_LOWERED);
+				break;
+			}
+			case OP_LCONV_TO_OVF_U4: case OP_LCONV_TO_OVF_U4_UN: case OP_LCONV_TO_OVF_U: case OP_LCONV_TO_OVF_U_UN:
+				/* checked i64 -> u32: a negative source reads as a large u64, so one comparison serves both */
+				if (!WJ_HAS_THROW (0)) { fail = "no shared throw block for ovf conv"; goto done; }
+				if (!wasm_ld (&body, &lc, ins->sreg1)) { fail = "ovf conv sreg"; goto done; }
+				wasm_i64_const (&body, 0xffffffffLL);
+				wasm_op (&body, WASM_OP_I64_GT_U);
+				WJ_THROW_BR (0, 0);
+				UN (WASM_OP_I32_WRAP_I64);
+				break;
+			/* Checked arithmetic with no flag to test. inst_exc_name is another exception's when mono made the instruction for
+			 * a multi-dimensional array's size (OutOfMemoryException): refused. */
+			case OP_IADD_OVF: case OP_IADD_OVF_UN: case OP_ISUB_OVF: case OP_ISUB_OVF_UN:
+			case OP_IMUL_OVF: case OP_IMUL_OVF_UN: {
+				gboolean _un = ins->opcode == OP_IADD_OVF_UN || ins->opcode == OP_ISUB_OVF_UN || ins->opcode == OP_IMUL_OVF_UN;
+				gboolean _add = ins->opcode == OP_IADD_OVF || ins->opcode == OP_IADD_OVF_UN, _sub = ins->opcode == OP_ISUB_OVF || ins->opcode == OP_ISUB_OVF_UN;
+				if (wj_exc_id_for_name (ins->inst_exc_name) != 0 || !WJ_HAS_THROW (0)) { fail = "checked arithmetic raising another exception"; goto done; }
+				/* the result in 64 bits is exact; of an unsigned subtraction it is negative, a large u64, where it does not fit */
+				for (int _k = 0; _k < (_un ? 1 : 2); ++_k) {
+					if (!wasm_ld (&body, &lc, ins->sreg1)) { fail = "arith.ovf sreg"; goto done; }
+					wasm_op (&body, _un ? WASM_OP_I64_EXTEND_I32_U : WASM_OP_I64_EXTEND_I32_S);
+					if (!wasm_ld (&body, &lc, ins->sreg2)) { fail = "arith.ovf sreg"; goto done; }
+					wasm_op (&body, _un ? WASM_OP_I64_EXTEND_I32_U : WASM_OP_I64_EXTEND_I32_S);
+					wasm_op (&body, _add ? WASM_OP_I64_ADD : _sub ? WASM_OP_I64_SUB : WASM_OP_I64_MUL);
+				}
+				if (_un) {
+					wasm_i64_const (&body, 0xffffffffLL);
+					wasm_op (&body, WASM_OP_I64_GT_U);
+				} else {
+					wasm_op (&body, WASM_OP_I32_WRAP_I64);
+					wasm_op (&body, WASM_OP_I64_EXTEND_I32_S);
+					wasm_op (&body, WASM_OP_I64_NE);
+				}
+				WJ_THROW_BR (0, 0);
+				BIN (_add ? WASM_OP_I32_ADD : _sub ? WASM_OP_I32_SUB : WASM_OP_I32_MUL);
+				break;
+			}
+			case OP_LADD_OVF: case OP_LADD_OVF_UN: case OP_LSUB_OVF: case OP_LSUB_OVF_UN: {
+				gboolean _add = ins->opcode == OP_LADD_OVF || ins->opcode == OP_LADD_OVF_UN;
+				gboolean _un = ins->opcode == OP_LADD_OVF_UN || ins->opcode == OP_LSUB_OVF_UN;
+#define WJ_LOVF_LD(R) do { if (!wasm_ld (&body, &lc, (R))) { fail = "add.ovf sreg"; goto done; } } while (0)
+#define WJ_LOVF_RES() do { WJ_LOVF_LD (ins->sreg1); WJ_LOVF_LD (ins->sreg2); wasm_op (&body, _add ? WASM_OP_I64_ADD : WASM_OP_I64_SUB); } while (0)
+				if (wj_exc_id_for_name (ins->inst_exc_name) != 0 || !WJ_HAS_THROW (0)) { fail = "add.ovf raising another exception"; goto done; }
+				if (_un) {   /* a + b wrapped iff the sum <u a; a - b iff a <u b */
+					if (_add) WJ_LOVF_RES (); else WJ_LOVF_LD (ins->sreg1);
+					WJ_LOVF_LD (_add ? ins->sreg1 : ins->sreg2);
+					wasm_op (&body, WASM_OP_I64_LT_U);
+				} else {     /* add: both operands' signs differ from the sum's. sub: the operands' signs differ, and a's from the result's */
+					WJ_LOVF_LD (ins->sreg1);
+					WJ_LOVF_RES ();
+					wasm_op (&body, WASM_OP_I64_XOR);
+					WJ_LOVF_LD (ins->sreg2);
+					if (_add) WJ_LOVF_RES (); else WJ_LOVF_LD (ins->sreg1);
+					wasm_op (&body, WASM_OP_I64_XOR);
+					wasm_op (&body, WASM_OP_I64_AND);
+					wasm_i64_const (&body, 0);
+					wasm_op (&body, WASM_OP_I64_LT_S);
+				}
+				WJ_THROW_BR (0, 0);
+				BIN (_add ? WASM_OP_I64_ADD : WASM_OP_I64_SUB);
+				break;
+			}
+			/* stackalloc: this frame's base for everything it calls moves down (spout_idx; has_localloc). Nothing gives the
+			 * space back before the method returns, as in any other JIT, and no exit has to: nobody reads s.p after a return. */
+			case OP_LOCALLOC: case OP_LOCALLOC_IMM: {
+				gint32 _sz = 0;
+				if (!has_localloc || sp_out_idx != spout_idx) { fail = "localloc without a movable frame base"; goto done; }
+				wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) spout_idx);
+				if (ins->opcode == OP_LOCALLOC_IMM) {
+					_sz = (gint32) ((ins->inst_imm + 15) & ~15);
+					wasm_i32_const (&body, _sz);
+				} else {
+					if (!wasm_ld (&body, &lc, ins->sreg1)) { fail = "localloc size"; goto done; }
+					wasm_i32_const (&body, 15); wasm_op (&body, WASM_OP_I32_ADD);
+					wasm_i32_const (&body, -16); wasm_op (&body, WASM_OP_I32_AND);
+				}
+				wasm_op (&body, WASM_OP_I32_SUB);
+				if (ins->flags & MONO_INST_INIT) {
+					/* (the new base, 0, the old base - the new one): the size's register may be the result's */
+					wasm_op_local (&body, WASM_OP_LOCAL_TEE, (guint32) rtmp_idx);
+					wasm_i32_const (&body, 0);
+					wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) spout_idx);
+					wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) rtmp_idx);
+					wasm_op (&body, WASM_OP_I32_SUB);
+					wasm_u8 (&body, 0xFC); wasm_uleb (&body, 11); wasm_u8 (&body, 0);   /* memory.fill mem 0 */
+					wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) rtmp_idx);
+				}
+				wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) spout_idx);
+				wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) spout_idx);
+				if (!wasm_st (&body, &lc, ins->dreg)) { fail = "localloc dreg"; goto done; }
+				NN_SET (ins->dreg);
 				break;
 			}
 			case OP_LCONV_TO_R8: UN (WASM_OP_F64_CONVERT_I64_S); break;  /* i64 -> f64 */
@@ -10465,7 +10631,7 @@ wj_ug_again:
 					if (!call->call_info) { fail = "no captured call args"; goto done; }
 					{
 						for (ai = 0; ai < cci.nargs; ++ai)
-							if (!wj_emit_one_call_arg (&body, &lc, &cci, csig, call, ai)) { fail = "call arg ld"; goto done; }
+							if (!wj_emit_one_call_arg (&body, &lc, &cci, csig, call, ai)) { fail = wj_call_arg_why ? wj_call_arg_why : "call arg ld"; goto done; }
 						/* hidden vret: the trailing param is the ret-buffer address (the decomposed
 						 * OUTARG_VTRETADDR vreg — an addr-frame address the callee writes through) */
 						if (cci.vret_byaddr && !wasm_ld (&body, &lc, wj_arg_vreg (call, cci.nargs))) { fail = "call vret ld"; goto done; }
@@ -10565,7 +10731,7 @@ wj_ug_again:
 								 * in-method catch. The call is pure call_indirect (the per-call perf win); no
 								 * try/catch, no per-call pending-exception check. */
 								wj_emit_fast_count (&body, WJC_FAST_INLINE_AOT);   /* profile: INLINE_AOT direct dispatch */
-								{ for (ai = 0; ai < cci.nargs; ++ai) if (!wj_emit_one_call_arg (&body, &lc, &cci, csig, call, ai)) { fail = "call arg ld"; goto done; } }
+								{ for (ai = 0; ai < cci.nargs; ++ai) if (!wj_emit_one_call_arg (&body, &lc, &cci, csig, call, ai)) { fail = wj_call_arg_why ? wj_call_arg_why : "call arg ld"; goto done; } }
 								if (aot_has_extra) wasm_i32_const (&body, (gint32) (intptr_t) WJ_NAMED (cfg, aot_rgctx, WJ_SYM_RGCTX, call_method));   /* trailing rgctx/dummy — only if the body has it */
 								/* A constant table index with a known functype, exactly like a runtime helper -- an AOT
 								 * body is just another fixed occupant of the function table. Whether it becomes an
@@ -10721,7 +10887,7 @@ wj_ug_again:
 							wasm_op (&body, WASM_OP_IF); wasm_u8 (&body, 0x40);
 							{
 								for (ai = 0; ai < cci.nargs; ++ai)
-									if (!wj_emit_one_call_arg (&body, &lc, &cci, csig, call, ai)) { fail = "late call arg ld"; goto done; }
+									if (!wj_emit_one_call_arg (&body, &lc, &cci, csig, call, ai)) { fail = wj_call_arg_why ? wj_call_arg_why : "late call arg ld"; goto done; }
 								if (cci.vret_byaddr && !wasm_ld (&body, &lc, wj_arg_vreg (call, cci.nargs))) { fail = "late call vret ld"; goto done; }
 								WJ_PUSH_SP ();
 								wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) vc_fslot_idx);
@@ -10900,7 +11066,7 @@ wj_ug_again:
 					uses_calls = TRUE;
 					if (!call->call_info) { fail = "osr no captured call args"; goto done; }
 					for (ai = 0; ai < oci.nargs; ++ai)
-						if (!wj_emit_one_call_arg (&body, &lc, &oci, csig, call, ai)) { fail = "osr call arg ld"; goto done; }
+						if (!wj_emit_one_call_arg (&body, &lc, &oci, csig, call, ai)) { fail = wj_call_arg_why ? wj_call_arg_why : "osr call arg ld"; goto done; }
 					if (oci.vret_byaddr && !wasm_ld (&body, &lc, wj_arg_vreg (call, oci.nargs))) { fail = "osr call vret ld"; goto done; }
 					WJ_PUSH_SP ();
 					if (!wasm_ld (&body, &lc, ins->sreg1)) { fail = "osr slot ld"; goto done; }
@@ -13101,7 +13267,7 @@ vcall_cold_miss_emit:
 								default:       sop = WASM_OP_I32_STORE; al2 = 2; break;
 								}
 								wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) scratch_idx);
-								if (!wj_emit_one_call_arg (&body, &lc, &vci, csig, call, ai)) { fail = "vcall arg ld"; goto done; }
+								if (!wj_emit_one_call_arg (&body, &lc, &vci, csig, call, ai)) { fail = wj_call_arg_why ? wj_call_arg_why : "vcall arg ld"; goto done; }
 								wasm_op (&body, sop); wasm_memarg (&body, al2, (guint32) (ai * 8));
 							}
 							/* hidden vret: the caller's return-buffer address at scratch+232, as at the direct residual.
@@ -13626,7 +13792,7 @@ wj_ug_done:
 		 * eh_on. */
 #ifdef HOST_BROWSER
 		{
-			wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx);
+			wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) (has_localloc ? spout_idx : refbase_idx));
 			wasm_op (&body, WASM_OP_GLOBAL_SET); wasm_uleb (&body, 0);
 		}
 #endif
@@ -14561,7 +14727,7 @@ mono_arch_emit_call (MonoCompile *cfg, MonoCallInst *call)
  *
  * Vtype args get NO carrier of their own: OP_VMOVE would need a fresh vtype VARIABLE, which is
  * exactly the renameable thing we are trying to avoid, and OP_LLVM_OUTARG_VT has no non-LLVM
- * decompose case. Instead the source variable is marked MONO_INST_INDIRECT, which takes it out of
+ * decompose case. Instead the source variable is marked MONO_INST_INDIRECT (and volatile, which keeps the mark), which takes it out of
  * SSA entirely (create_new_vars and mono_ssa_remove's coalescer both skip VOLATILE|INDIRECT vars),
  * so recording the source instruction is enough. That is also honest about the ABI: WJ_ARG_VTYPE_BYADDR
  * passes these BY ADDRESS out of an addr-frame slot, so their address is genuinely taken. Java (and
@@ -14592,8 +14758,13 @@ mono_wasm_emit_call (MonoCompile *cfg, MonoCallInst *call)
 		if (opcode == OP_VMOVE || opcode == OP_XMOVE) {
 			/* vtype: no carrier — pin the source variable out of SSA instead (see above) */
 			MonoInst *var = get_vreg_to_inst (cfg, in->dreg);
-			if (var)
-				var->flags |= MONO_INST_INDIRECT;
+			/* Nothing in the call's own block reads it, so what a block before (an inlined argument's) puts into a register would be
+			 * dead there: it must be a variable from here on. */
+			if (!var)
+				var = mono_compile_create_var_for_vreg (cfg, t, OP_LOCAL, in->dreg);
+			/* volatile too: alias analysis takes the other flag away from a variable no OP_LDADDR names, and there is none before
+			 * mono_decompose_vtype_opts */
+			var->flags |= MONO_INST_INDIRECT | MONO_INST_VOLATILE;
 			w->carrier [i] = in;
 			w->capvreg [i] = in->dreg;
 			mono_call_inst_add_outarg_reg (cfg, call, in->dreg, 0, FALSE);

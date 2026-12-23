@@ -20,6 +20,8 @@ bench/
   osr/                MONO_WASM_JIT_OSR's positive control: osrtest.jar (Java loops + a C# library), see "osr"
   vsb/                a store-buffer litmus for Java volatile under IKVM + the JIT (MONO_WASM_JIT_VOLATILE_LOAD), see "vsb"
   mathx/              an edge-value check for IKVM_MATH_INTRINSICS (floor / ceil and the bit counts), see "mathx"
+  conform/            C# the JIT gets from .NET and IKVM but not from Java: checked arithmetic, stackalloc, structs, finally. `wj bench/conform/build`
+                      runs it in Node against the served app, ~20 s
   chaflip/            a late-flip litmus for CHA: a class that overrides a hot inlined call loads mid-run, see "chaflip"
   dnperf/             dotnet/performance's MicroBenchmarks in a browser page: chrome-engine.mjs (a BenchmarkDotNet
                       wasm engine), benchmark-main.mjs (BDN's main.mjs template + hooks), mt-shim/ (see "dnperf")

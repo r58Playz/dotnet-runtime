@@ -321,25 +321,25 @@ mono_decompose_opcode (MonoCompile *cfg, MonoInst *ins)
 	/* this doesn't make sense on ppc and other architectures */
 #if !defined(MONO_ARCH_NO_IOV_CHECK)
 	case OP_IADD_OVF:
-		if (COMPILE_LLVM (cfg))
+		if (COMPILE_LLVM (cfg) || COMPILE_WASM (cfg))
 			break;
 		ins->opcode = OP_IADDCC;
 		MONO_EMIT_NEW_COND_EXC (cfg, IOV, "OverflowException");
 		break;
 	case OP_IADD_OVF_UN:
-		if (COMPILE_LLVM (cfg))
+		if (COMPILE_LLVM (cfg) || COMPILE_WASM (cfg))
 			break;
 		ins->opcode = OP_IADDCC;
 		MONO_EMIT_NEW_COND_EXC (cfg, IC, ins->inst_exc_name);
 		break;
 	case OP_ISUB_OVF:
-		if (COMPILE_LLVM (cfg))
+		if (COMPILE_LLVM (cfg) || COMPILE_WASM (cfg))
 			break;
 		ins->opcode = OP_ISUBCC;
 		MONO_EMIT_NEW_COND_EXC (cfg, IOV, "OverflowException");
 		break;
 	case OP_ISUB_OVF_UN:
-		if (COMPILE_LLVM (cfg))
+		if (COMPILE_LLVM (cfg) || COMPILE_WASM (cfg))
 			break;
 		ins->opcode = OP_ISUBCC;
 		MONO_EMIT_NEW_COND_EXC (cfg, IC, "OverflowException");

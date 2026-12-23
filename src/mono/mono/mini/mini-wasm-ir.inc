@@ -76,6 +76,11 @@ wasm_valtype_of_opcode (int opcode)
 	case OP_INEG: case OP_INOT:
 	case OP_LCONV_TO_I4: case OP_LCONV_TO_U4:   /* i64 -> i32 (i32.wrap_i64) */
 	case OP_LCONV_TO_OVF_I4: case OP_LCONV_TO_OVF_I4_UN: case OP_LCONV_TO_OVF_I: case OP_LCONV_TO_OVF_I_UN:   /* R323 */
+	case OP_LCONV_TO_OVF_U4: case OP_LCONV_TO_OVF_U4_UN: case OP_LCONV_TO_OVF_U: case OP_LCONV_TO_OVF_U_UN:
+	case OP_IMUL_OVF: case OP_IMUL_OVF_UN:
+	case OP_IADD_OVF: case OP_IADD_OVF_UN: case OP_ISUB_OVF: case OP_ISUB_OVF_UN:
+	case OP_LCONV_TO_I1: case OP_LCONV_TO_U1: case OP_LCONV_TO_I2: case OP_LCONV_TO_U2:
+	case OP_LOCALLOC: case OP_LOCALLOC_IMM:   /* C stack, never the heap */
 	case OP_LCONV_TO_I: case OP_LCONV_TO_U:     /* i64 -> native int/uint = i32 on wasm32 (wrap) */
 	case OP_ICEQ: case OP_ICNEQ: case OP_ICLT: case OP_ICLT_UN: case OP_ICGT: case OP_ICGT_UN:
 	case OP_ICLE: case OP_ICLE_UN: case OP_ICGE: case OP_ICGE_UN:
@@ -106,6 +111,7 @@ wasm_valtype_of_opcode (int opcode)
 		return WASM_F32;
 	case OP_I8CONST: case OP_LMOVE:
 	case OP_LADD: case OP_LSUB: case OP_LMUL:
+	case OP_LADD_OVF: case OP_LADD_OVF_UN: case OP_LSUB_OVF: case OP_LSUB_OVF_UN:
 	case OP_LDIV: case OP_LDIV_UN: case OP_LREM: case OP_LREM_UN:
 	case OP_LAND: case OP_LOR: case OP_LXOR:
 	case OP_LSHL: case OP_LSHR: case OP_LSHR_UN:
@@ -211,6 +217,10 @@ wj_opcode_is_nonref (MonoInst *ins)
 	case OP_ICONV_TO_U1: case OP_ICONV_TO_I1: case OP_ICONV_TO_U2: case OP_ICONV_TO_I2:
 	case OP_LCONV_TO_I4: case OP_LCONV_TO_U4:
 	case OP_LCONV_TO_OVF_I4: case OP_LCONV_TO_OVF_I4_UN: case OP_LCONV_TO_OVF_I: case OP_LCONV_TO_OVF_I_UN:   /* R323 */
+	case OP_LCONV_TO_OVF_U4: case OP_LCONV_TO_OVF_U4_UN: case OP_LCONV_TO_OVF_U: case OP_LCONV_TO_OVF_U_UN:
+	case OP_IMUL_OVF: case OP_IMUL_OVF_UN:
+	case OP_LCONV_TO_I1: case OP_LCONV_TO_U1: case OP_LCONV_TO_I2: case OP_LCONV_TO_U2:
+	case OP_LOCALLOC: case OP_LOCALLOC_IMM:   /* C stack, never the heap */
 	case OP_LOADI4_MEMBASE: case OP_LOADU4_MEMBASE:
 	case OP_LOADU1_MEMBASE: case OP_LOADI1_MEMBASE: case OP_LOADU2_MEMBASE: case OP_LOADI2_MEMBASE:
 	/* R360: sub-word atomics and the add can never hold a pointer. The 32-bit load/CAS/exchange are also how
@@ -5342,14 +5352,17 @@ wj_vc_store_result (WasmBuf *body, WjCtx *c, MonoInst *ins, gboolean is_vcall2, 
  * Shared by the direct-JIT, inline-AOT and interp-residual arg loops so all three agree on the ABI
  * (the residual spills the pushed value — scalar or copy address — into its scratch slot; the interp
  * side derefs by-addr slots per mono_wasm_jit_arg_is_byaddr). */
+static __thread const char *wj_call_arg_why;   /* set with a FALSE return for a by-address struct: the bail's name */
 static gboolean
 wj_emit_one_call_arg (WasmBuf *body, WjCtx *c, const WasmCallInfo *ci, MonoMethodSignature *csig, MonoCallInst *call, int ai)
 {
 	int pidx = ai - (csig->hasthis ? 1 : 0);
+	wj_call_arg_why = NULL;
 	if (ci && ai >= 0 && ai < ci->nargs && ci->args [ai].kind == WJ_ARG_VTYPE_BYADDR) {
 		WjCallArgs *w = (WjCallArgs *) call->call_info;
 		int srcvreg = wj_arg_vreg (call, ai);
 		gint32 copyoff = (w && ai < w->nargs) ? w->copyoff [ai] : -1;
+		wj_call_arg_why = copyoff < 0 ? "struct arg without a copy region" : "struct arg without a slot";
 		if (copyoff < 0 || srcvreg < 0 || srcvreg >= c->nvreg || !c->addrslot)
 			return FALSE;
 		/* dest: this call site's copy region */
@@ -5363,6 +5376,10 @@ wj_emit_one_call_arg (WasmBuf *body, WjCtx *c, const WasmCallInfo *ci, MonoMetho
 		} else if (c->addrslot [srcvreg] == -3) {
 			if (!wasm_ld (body, c, srcvreg))   /* our own incoming by-addr param holds the address */
 				return FALSE;
+		} else if (c->addrslot [srcvreg] == -2 && c->refslot && c->refslot [srcvreg] >= 0) {
+			/* a struct of one reference lives in its ref-shadow slot (the address OP_LDADDR gives) */
+			wasm_op_local (body, WASM_OP_LOCAL_GET, (guint32) c->refbase);
+			if (c->refslot [srcvreg]) { wasm_i32_const (body, c->refslot [srcvreg] * 4); wasm_op (body, WASM_OP_I32_ADD); }
 		} else {
 			return FALSE;   /* "vtype arg no addr slot": source vreg lost its addressable backing */
 		}
