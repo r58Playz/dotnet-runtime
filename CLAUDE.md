@@ -840,6 +840,8 @@ unread (below), 2026-12-22: FO 19.8 s against 29.2 compared, 262n 13.1 against 1
   `images/code.json` lists the units and the page takes the one for its main module and game image; `MONO_WASM_JIT_CODE_IMAGE_FILE=` (empty) goes without. **A unit fits one deployed main module and one set of
   `MONO_*` knobs: every deploy makes them all stale**, and so does a knob for one start (`MONO_WASM_JIT_STATS=1`):
   the start goes on without, and says `recorded by another build or under other settings`.
+  - With AOT and no game image it is worth 2.5 s to the first frame (29.2, 29.7 against 31.2, 32.7; P-cores, 2026-12-22). `prebuild/methods.txt` needs names from starts WITH and WITHOUT a game image: only the second kind runs the translator
+    on the game. A unit is one file (a browser keeps no compiled code of one in parts), so it has to stay under Cloudflare's 25 MiB; `build-code.py` warns.
   - .NET's, IKVM's and the libraries' (`unit-base`) is made by the build: `make images`, or `python3 build-code.py` in ikvmcraft, compiles `prebuild/methods.txt` in ~5 s. A game's is made the same way from a
     list a headless start records: `wj gameimage 262n` (`FROM=2` when its image is still good). `frontend/public/images` is published; what holds the game's or Mojang's closed code goes to `frontend/private/images`.
   - **The compiler for it is the app itself, run in the emsdk's Node** (ikvmcraft `prebuild/`), not `mono-aot-cross`: that is a 64-bit program without the emitter's `HOST_BROWSER` half, and a body holds this
@@ -848,7 +850,8 @@ unread (below), 2026-12-22: FO 19.8 s against 29.2 compared, 262n 13.1 against 1
     side): FO 14.7-15.1 / 22.2 against 18.2-18.7 / 28.2, on the N6000 53.8-55.7 / 86.6-88.4 against 66.2-66.8 / 111.3-111.8. The N6000's starts are limited by energy (6 W): only less CPU over ALL threads helps there.
 * **A start can do without mono's AOT** (`-p:IkvmWasmManagedAot=false`; `PUBLISH_EXTRA=` for `wj deploy`), which takes the main module from 75.8 to 38.6 MiB without names. 262n as above, both with units of their
   own build, n=3 a side, alternating, 2026-12-22: 12.6 / 17.0 s against AOT's 10.9 / 15.1, and on the N6000 45.1 / 72.9 against 39.3 / 65.1, with 11% more energy. The server's tick and jbox2d do not differ.
-  A first visit has 4.9 MiB less to fetch (compressed), which pays for that below ~24 Mbit/s and ~7 Mbit/s. What the JIT refuses then runs in the interpreter, and that is what to look at first: `wj bootcheck --dump-at-title
+  **Without a game image, as on a public site, IKVM translates the whole game and the difference is 8 s** (P-cores, n=2 a side: 37.2-37.7 s to the first frame against 29.7), spread over all of the translator: AOT stays the default. A first
+  visit has 4.9 MiB less to fetch (compressed). What the JIT refuses then runs in the interpreter, and that is what to look at first: `wj bootcheck --dump-at-title
   --knob MONO_WASM_JIT_STATS=1`, `[wasm-jit iroute top]` (5.1 M calls before the refusals were fixed, 0.3 M after). SIMD is off in that build: the interpreter says `Vector128.IsHardwareAccelerated` and the JIT does not.
 * **Comparing two builds from a page's cache**: files get new dates when a build is put in place, the dev server's ETag is size and date, and the browser then fetches 300-400 MB again (~13 s of a start on the N6000). Date
   files by their contents (`runs/2026-12-22-noaot/dates.py`), and read `classes are not read` in every log: the key differs between machines, and a wrong one compares without a word of complaint.
