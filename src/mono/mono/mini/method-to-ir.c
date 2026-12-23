@@ -6142,7 +6142,10 @@ mono_method_check_inlining_limit (MonoCompile *cfg, MonoMethod *method, int limi
 					mono_error_cleanup (error);
 					WJ_T2R_WHY ("aggressive: vtable error");
 				}
-				if (!cfg->compile_aot) {
+				if (WJ_AHEAD (cfg)) {
+					if (!mono_class_is_before_field_init (method->klass))
+						WJ_T2R_WHY ("aggressive: ahead of time");
+				} else if (!cfg->compile_aot) {
 					if (!mono_runtime_class_init_full (vtable, error)) {
 						mono_error_cleanup (error);
 						WJ_T2R_WHY ("aggressive: class init failed");
@@ -6165,7 +6168,7 @@ mono_method_check_inlining_limit (MonoCompile *cfg, MonoMethod *method, int limi
 				/* .cctors: too many apps depend on them */
 				/* running with a specific order... */
 				WJ_ASSUME (cfg, WJ_ASSUME_INIT, method->klass, 0);
-				if (! vtable->initialized) {
+				if (! vtable->initialized || WJ_AHEAD (cfg)) {
 #ifdef HOST_BROWSER
 					/* R319: see MONO_WASM_JIT_INLINE_BFI (mini-wasm.c). Admitted WITHOUT running the cctor; a static
 					 * field access inside the inlinee still aborts the inline ("class init") or gets its own check. */
@@ -6191,7 +6194,7 @@ mono_method_check_inlining_limit (MonoCompile *cfg, MonoMethod *method, int limi
 				mono_error_cleanup (error);
 				WJ_T2R_WHY ("cctor: vtable error");
 			}
-			if (!vtable->initialized)
+			if (!vtable->initialized || WJ_AHEAD (cfg))
 				WJ_T2R_WHY ("cctor: class not initialized");
 		}
 	}
@@ -6255,11 +6258,13 @@ mini_field_access_needs_cctor_run (MonoCompile *cfg, MonoMethod *method, MonoCla
 	if (!cfg->compile_aot) {
 		g_assert (vtable);
 		WJ_ASSUME (cfg, WJ_ASSUME_INIT, klass, 0);
-		if (vtable->initialized)
+		if (vtable->initialized && !WJ_AHEAD (cfg))
 			return FALSE;
 	}
 
 	if (mono_class_is_before_field_init (klass)) {
+		if (WJ_AHEAD (cfg))   /* nothing has initialized it for the method, as compiling the method now does otherwise */
+			return mono_class_needs_cctor_run (klass, method);
 		if (cfg->method == method)
 			return FALSE;
 	}
@@ -14135,9 +14140,9 @@ calli_end:
 							/* running with a specific order... */
 							g_assert (vtable);
 							WJ_ASSUME (cfg, WJ_ASSUME_INIT, vtable->klass, 0);
-							if (!vtable->initialized && m_class_has_cctor (vtable->klass))
+							if ((!vtable->initialized || WJ_AHEAD (cfg)) && m_class_has_cctor (vtable->klass))
 								INLINE_FAILURE ("class init");
-							if (!mono_runtime_class_init_full (vtable, cfg->error)) {
+							if (!WJ_AHEAD (cfg) && !mono_runtime_class_init_full (vtable, cfg->error)) {
 								mono_cfg_set_exception (cfg, MONO_EXCEPTION_MONO_ERROR);
 								goto exception_exit;
 							}
@@ -14196,7 +14201,7 @@ calli_end:
 					CHECK_TYPELOAD (klass);
 				}
 				if ((ftype->attrs & FIELD_ATTRIBUTE_INIT_ONLY) && (((addr = mono_aot_readonly_field_override (field)) != NULL) ||
-						(!context_used && !cfg->compile_aot && vtable->initialized))) {
+						(!context_used && !cfg->compile_aot && vtable->initialized && !WJ_AHEAD (cfg)))) {
 					int ro_type = ftype->type;
 					if (!addr)
 						addr = mono_static_field_get_addr (vtable, field);
@@ -14815,7 +14820,8 @@ field_access_end:
 					} else if (cfg->compile_aot) {
 						EMIT_NEW_LDTOKENCONST (cfg, ins, image, n, generic_context);
 					} else {
-						EMIT_NEW_PCONST (cfg, ins, WJ_NAMED (cfg, handle, WJ_SYM_HANDLE, handle));
+						EMIT_NEW_PCONST (cfg, ins, WJ_NAMED (cfg, handle, handle_class == mono_defaults.methodhandle_class ? WJ_SYM_METHOD :
+							handle_class == mono_defaults.fieldhandle_class ? WJ_SYM_PATCH + MONO_PATCH_INFO_FIELD : WJ_SYM_HANDLE, handle));
 					}
 
 					EMIT_NEW_TEMPLOADA (cfg, addr, vtvar->inst_c0);

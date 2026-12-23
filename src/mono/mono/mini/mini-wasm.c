@@ -2311,6 +2311,8 @@ mono_wasm_jit_auto_init (void)
 	 * it on. Set LAST, because writing a non-negative value here is what publishes "initialised" to the
 	 * re-entry guard at the top; see the sentinel note at the initialiser. */
 	mono_wasm_jit_auto = (e && *e) ? ((*e != '0') ? 1 : 0) : 1;
+	if (!mono_wasm_jit_auto)
+		mono_wasm_jit_osr = 0;   /* a loop is compiled without a call that counts */
 }
 
 /* The forced-compile routing is now JIT_FLAG_WASM_FORCE (per-compile), copied to cfg->wasm_jit_forced

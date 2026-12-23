@@ -11,8 +11,8 @@
  * ordinary number here; comparing the bytes of two sessions is what finds those.
  *
  * MONO_WASM_JIT_CODE_IMAGE & 1 prints a record per body of a shipped assembly (wj_ci_record) for that comparison, & 2 of every
- * method; & 4 prints the saved body, which wjharness/ledger/codeimage.py packs into a file. MONO_WASM_JIT_CODE_IMAGE_FILE names
- * such a file, whose bodies are used in place of a compile (mono_wasm_jit_ci_bind).
+ * method; & 4 prints the saved body, which wjharness/ledger/codeimage.py packs into a file. & 8 says that this process is a build's and
+ * runs no game (WJ_AHEAD, interp-prebuild.inc). MONO_WASM_JIT_CODE_IMAGE_FILE names such a file, whose bodies are used in place of a compile (mono_wasm_jit_ci_bind).
  */
 #ifdef HOST_BROWSER
 #include <mono/metadata/tokentype.h>
@@ -111,6 +111,8 @@ mono_wasm_jit_assume (MonoCompile *cfg, int kind, gconstpointer sym, gint64 val)
 	if (!t || !sym)
 		return;
 	if (kind == WJ_ASSUME_INIT) {   /* only a class that was still to be initialized can be found otherwise */
+		if (WJ_AHEAD (cfg))
+			return;
 		MonoVTable *vt = m_class_get_runtime_vtable ((MonoClass *) sym);
 		if (!m_class_has_cctor ((MonoClass *) sym) || !vt || !vt->initialized)
 			return;
@@ -454,12 +456,21 @@ cw_method (WjCiw *w, MonoMethod *m)
 		return;
 	}
 	if (m->wrapper_type != MONO_WRAPPER_NONE) {
-		if (m->wrapper_type != MONO_WRAPPER_SYNCHRONIZED) {
-			w->no = "wrapper method";
-			return;
+		WrapperInfo *info;
+		switch (m->wrapper_type) {
+		case MONO_WRAPPER_SYNCHRONIZED:
+			cw_u8 (w, 'S');
+			cw_method (w, mono_marshal_method_from_wrapper (m));
+			break;
+		case MONO_WRAPPER_STELEMREF:   /* what stores into an array call */
+			info = mono_marshal_get_wrapper_info (m);
+			cw_u8 (w, 'E');
+			cw_num (w, info->subtype == WRAPPER_SUBTYPE_VIRTUAL_STELEMREF ? 1 + (guint32) info->d.virtual_stelemref.kind : 0);
+			break;
+		default:
+			w->no = mono_wrapper_type_to_str (m->wrapper_type);
+			break;
 		}
-		cw_u8 (w, 'S');
-		cw_method (w, mono_marshal_method_from_wrapper (m));
 	} else if (m->is_inflated) {
 		MonoMethodInflated *im = (MonoMethodInflated *) m;
 		cw_u8 (w, 'I');
@@ -526,6 +537,9 @@ cw_sym_payload (WjCiw *w, int kind, gconstpointer sym, guint32 base)
 		break;
 	case WJ_SYM_METHOD:
 		cw_method (w, (MonoMethod *) p);
+		break;
+	case WJ_SYM_HANDLE:
+		cw_type (w, (MonoType *) p);
 		break;
 	case WJ_SYM_PATCH + MONO_PATCH_INFO_IMAGE:
 		cw_image (w, (MonoImage *) p);
@@ -636,6 +650,7 @@ cw_sym_payload (WjCiw *w, int kind, gconstpointer sym, guint32 base)
 				cw_method (w, (MonoMethod *) t->as [k].sym);
 		break;
 	}
+	case WJ_SYM_PATCH + MONO_PATCH_INFO_CASTCLASS_CACHE:
 	case WJ_SYM_WORD: case WJ_SYM_IC_AOT: case WJ_SYM_DEP_WORD: case WJ_SYM_RETIRED:
 	case WJ_SYM_PATCH + MONO_PATCH_INFO_GC_CARD_TABLE_ADDR:
 		break;
@@ -879,7 +894,7 @@ wj_ci_key (MonoMethod *m)
 }
 
 /* What the code of a session depends on besides the methods: the build (where its functions and data lie) and the MONO_*
- * settings. A file recorded under another is refused. */
+ * settings, but for those of the log. A file recorded under another is refused. */
 static guint64
 wj_ci_session (void)
 {
@@ -892,7 +907,7 @@ wj_ci_session (void)
 	if (v)
 		return v;
 	for (e = environ; e && *e; ++e)   /* in no order */
-		if (!strncmp (*e, "MONO_", 5) && strncmp (*e, "MONO_WASM_JIT_CODE_IMAGE", 24))
+		if (!strncmp (*e, "MONO_", 5) && strncmp (*e, "MONO_LOG_", 9) && strncmp (*e, "MONO_WASM_JIT_CODE_IMAGE", 24))
 			h += wj_ci_fnv (14695981039346656037ull, *e, strlen (*e));
 	h = wj_ci_fnv (h ^ 14695981039346656037ull, at, sizeof (at));
 	h = wj_ci_fnv (h, __DATE__ __TIME__, sizeof (__DATE__ __TIME__));
@@ -1095,6 +1110,13 @@ wj_ci_record (MonoCompile *cfg, const WjBody *b, gboolean nogc)
 			g_free (b64);
 			g_byte_array_free (blob, TRUE);
 			mono_atomic_inc_i32 (&wj_ci_saved);
+			{
+				extern char *mono_wasm_jit_prebuild_name (MonoMethod *method);
+				char *name = mono_wasm_jit_prebuild_name (cfg->method);   /* for a build to make it (interp-prebuild.inc) */
+				if (name)
+					printf ("WASM_JIT_CIN\t%s\t.\n", name);
+				g_free (name);
+			}
 		}
 		wj_ci_print ("WASM_JIT_CIB", s->str, s->len);
 		g_string_truncate (s, 0);
@@ -1433,6 +1455,17 @@ cr_method (WjCir *r)
 			m = mono_marshal_get_synchronized_wrapper (d);
 		break;
 	}
+	case 'E': {
+		guint32 kind = cr_num (r);
+		if (r->no)
+			return NULL;
+		if (kind > STELEMREF_KIND_COUNT) {
+			r->no = "method code";
+			return NULL;
+		}
+		m = kind ? mono_marshal_get_virtual_stelemref_wrapper ((MonoStelemrefKind) (kind - 1)) : mono_marshal_get_stelemref ();
+		break;
+	}
 	default:
 		r->no = "method code";
 		return NULL;
@@ -1537,6 +1570,8 @@ cr_sym_value (WjCir *r, int kind, const guint32 *val, guint32 nval)
 		return (guint32) (gsize) cr_vtable (r, cr_class (r));
 	case WJ_SYM_METHOD:
 		return (guint32) (gsize) cr_method (r);
+	case WJ_SYM_HANDLE:
+		return (guint32) (gsize) cr_type (r);
 	case WJ_SYM_PATCH + MONO_PATCH_INFO_IMAGE:
 		return (guint32) (gsize) cr_image (r);
 	case WJ_SYM_IMETHOD: {
@@ -1746,6 +1781,7 @@ cr_sym_value (WjCir *r, int kind, const guint32 *val, guint32 nval)
 		MonoMethod *m = cr_u8 (r) ? cr_method (r) : NULL;
 		return k && !r->no && !r->absent ? (guint32) (gsize) mono_create_delegate_trampoline_info (k, m, virt) : 0;
 	}
+	case WJ_SYM_PATCH + MONO_PATCH_INFO_CASTCLASS_CACHE:   /* the class that last passed there */
 	case WJ_SYM_WORD:
 		return (guint32) (gsize) wj_word_alloc ();
 	case WJ_SYM_RETIRED:

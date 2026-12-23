@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """codeimage.py <game.log> [<game2.log>] -- MONO_WASM_JIT_CODE_IMAGE records: what a body has in it that belongs to one session.
 codeimage.py pack <out.bin> <game.log>... -- the saved bodies (& 4) as a file for MONO_WASM_JIT_CODE_IMAGE_FILE.
+codeimage.py names <out.txt> <of> <game.log>... -- their methods' names, for a build to make their code itself (interp-prebuild.inc): those
+  whose assembly the regular expression <of> matches, and those out.txt has already.
+codeimage.py prepared <game.log> <out> -- the methods a start with IKVM_PREPARE_METHODS=print called, as the file the next prepares (interp-prepare.inc).
 codeimage.py unit <code.bin> <dir>/<name> -- the same bodies as one module whose bytes never change (wjharness/codeunit),
   <name>.<hash>.wasm, for the page to compile, and <name>.<hash>.bin, for MONO_WASM_JIT_CODE_IMAGE_FILE in <code.bin>'s place.
   --names: with the methods' names, for a profile (the hash differs, so the browser's cached code does too).
@@ -104,6 +107,43 @@ def pack(out, logs):
         print(f'  tier {t}: {v} {n}')
 
 
+def names_of(out, of, logs):
+    """The assembly of a method is its type's; versions are left out, as a build is of what it finds."""
+    of, found = re.compile(of), set()
+    if os.path.exists(out):
+        found.update(open(out).read().splitlines())
+    had = len(found)
+    for log in logs:
+        with open(log, errors='replace') as f:
+            for m in (re.search(r'WASM_JIT_CIN\t(.+)\t\.(?="|\s*$)', line) for line in f if 'WASM_JIT_CIN\t' in line):
+                if m:
+                    name = re.sub(r', Version=[\d.]+, Culture=[\w-]+, PublicKeyToken=\w+', '', m[1])
+                    if of.search(name.split('\t')[0].rsplit(', ', 1)[-1]):
+                        found.add(name)
+    with open(out, 'w') as f:
+        f.writelines(x + '\n' for x in sorted(found))
+    by = collections.Counter(x.split('\t')[0].rsplit(', ', 1)[-1] for x in found)
+    print(f'{out}: {len(found)} methods, {len(found) - had} of them new, of {len(by)} assemblies: ' + ', '.join(f'{a} {n}' for a, n in by.most_common(8)))
+
+
+def prepared(log, out):
+    parts, total = {}, 0
+    with open(log, errors='replace') as f:
+        for m in (re.search(r'METHODS\t(\d+)\t(\d+)\t([A-Za-z0-9+/=]+)\t\.', line) for line in f if 'METHODS\t' in line):
+            if m:
+                parts[int(m[1])] = m[3]; total = int(m[2])
+    text = ''.join(parts[k] for k in sorted(parts))
+    if not total or len(text) != total:
+        sys.exit(f'{log}: incomplete, {len(text)} of {total}')
+    data = base64.b64decode(text)
+    magic, version, images, methods = struct.unpack_from('<4I', data)
+    if magic != 0x50524A57 or len(data) != 16 + 20 * images + 8 * methods:
+        sys.exit(f'{log}: not a list of methods')
+    with open(out, 'wb') as f:
+        f.write(data)
+    print(f'{out}: {methods} methods of {images} assemblies')
+
+
 WORDS = 1 << 19   # mini-wasm-codeimage.inc WJ_CU_WORDS
 
 
@@ -111,8 +151,11 @@ def unit(code, out, named):
     here = os.path.dirname(os.path.abspath(__file__))
     src, inc, mono = (os.path.join(here, '..', *p) for p in (('codeunit', 'codeunit.c'), ('enctest',), ('..', 'src', 'mono', 'mono', 'mini')))
     with tempfile.TemporaryDirectory() as d:
-        subprocess.run([os.environ.get('CC', 'cc'), '-g', '-O2', '-Wno-unused-function', '-I' + inc, '-I' + mono, '-o', d + '/codeunit', src], check=True)
-        r = subprocess.run([d + '/codeunit', code, d + '/u.wasm', d + '/u.bin', str(WORDS)] + ([code + '.names'] if named else []),
+        tool = os.path.join(here, '..', 'codeunit', 'codeunit')   # in the runtime's zip (FNA-WASM-Build build-dotnet.sh), which has not the sources
+        if os.path.exists(src):
+            tool = d + '/codeunit'
+            subprocess.run([os.environ.get('CC', 'cc'), '-g', '-O2', '-Wno-unused-function', '-I' + inc, '-I' + mono, '-o', tool, src], check=True)
+        r = subprocess.run([tool, code, d + '/u.wasm', d + '/u.bin', str(WORDS)] + ([code + '.names'] if named else []),
                            check=True, stdout=subprocess.PIPE, text=True)
         h = hashlib.sha256(open(d + '/u.wasm', 'rb').read()).hexdigest()[:12]
         for x in ('.wasm', '.bin'):
@@ -205,6 +248,10 @@ def two(a, b, show):
 if __name__ == '__main__':
     if sys.argv[1] == 'pack':
         sys.exit(pack(sys.argv[2], sys.argv[3:]))
+    if sys.argv[1] == 'names':
+        sys.exit(names_of(sys.argv[2], sys.argv[3], sys.argv[4:]))
+    if sys.argv[1] == 'prepared':
+        sys.exit(prepared(*sys.argv[2:4]))
     if sys.argv[1] == 'unit':
         a = [x for x in sys.argv[2:] if x != '--names']
         sys.exit(unit(a[0], a[1], len(a) < len(sys.argv) - 2))

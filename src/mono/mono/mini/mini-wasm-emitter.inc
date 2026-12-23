@@ -10666,11 +10666,6 @@ wj_ug_again:
 							}
 					}
 					if (cci.nargs * 8 > 192 /*WJ_SCRATCH_RET_OFF*/) { fail = "residual nargs"; goto done; }
-					/* Don't residual reflection methods: running e.g. MonoMethodInfo:get_parameter_info via
-					 * interp_entry while a dynamic type is mid-Finish can re-enter that type's Finish. Bail
-					 * these to the interpreter; keep the rest. */
-					{ const char *_ns = m_class_get_name_space (call->method->klass);
-					  if (_ns && !strncmp (_ns, "System.Reflection", 17)) { fail = "residual reflection"; goto done; } }
 					/* Diagnostic: list the params+non-void residual sites. Only reached in modes 1/4 (mode 5
 					 * bails this shape above). Lets a =1/=4 run name a suspect caller->callee. */
 					if (mono_wasm_jit_verbose >= 3 && csig->param_count > 0 && ct.ret != WASM_VOID) {

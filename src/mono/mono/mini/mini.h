@@ -1937,7 +1937,8 @@ typedef enum {
 	WJ_SYM_PLAIN,         /* an integer of the program */
 	WJ_SYM_IMETHOD, WJ_SYM_STATICS, WJ_SYM_LITERAL, WJ_SYM_SIGNATURE, WJ_SYM_WORD, WJ_SYM_IC_VIRTUAL, WJ_SYM_IC_AOT,
 	WJ_SYM_IC_DELEGATE, WJ_SYM_EH_TABLE, WJ_SYM_VSLOW, WJ_SYM_SITE_ID, WJ_SYM_SITE_VPIC, WJ_SYM_SITE_DPIC, WJ_SYM_FSLOT,
-	WJ_SYM_IID_BYTE, WJ_SYM_IID_BIT, WJ_SYM_IID, WJ_SYM_RGCTX, WJ_SYM_METHOD_HASH, WJ_SYM_S2_COUNT, WJ_SYM_HANDLE,
+	WJ_SYM_IID_BYTE, WJ_SYM_IID_BIT, WJ_SYM_IID, WJ_SYM_RGCTX, WJ_SYM_METHOD_HASH, WJ_SYM_S2_COUNT,
+	WJ_SYM_HANDLE,        /* the MonoType of a type */
 	WJ_SYM_OSR, WJ_SYM_PTR,
 	WJ_SYM_CHA,           /* a method's "something overrides this" word */
 	WJ_SYM_WRAPPER,       /* data of the wrapper `sym` */
@@ -1982,6 +1983,9 @@ wj_named (MonoCompile *cfg, gconstpointer p, int kind, gconstpointer sym)
 /* VAL, a run-specific small number of SYM's that a pass can fold into another immediate or copy with its instruction, which WJ_NAME_INS would not follow. */
 #define WJ_STAND_IN(cfg,val,kind,sym) (G_UNLIKELY ((cfg)->wasm_jit_syms != NULL) ? mono_wasm_jit_stand_in ((cfg), (val), (kind), (sym)) : (guint32) (val))
 #define WJ_NAME_INS(cfg,ins,val,kind,sym) do { if (G_UNLIKELY ((cfg)->wasm_jit_syms != NULL)) mono_wasm_jit_sym_ins ((cfg), (ins), (val), (kind), (sym)); } while (0)
+/* This compile is of a build, for later starts (interp-prebuild.inc): it runs no class initializer, and the code takes no class to be initialized. */
+extern int mono_wasm_jit_code_image;
+#define WJ_AHEAD(cfg) (COMPILE_WASM (cfg) && (mono_wasm_jit_code_image & 8))
 #define WJ_ASSUME(cfg,kind,sym,val) do { if (G_UNLIKELY ((cfg)->wasm_jit_syms != NULL)) mono_wasm_jit_assume ((cfg), (kind), (sym), (val)); } while (0)
 /* Where a pointer constant nobody named was made. */
 #define WJ_STR1(x) #x
@@ -1989,6 +1993,7 @@ wj_named (MonoCompile *cfg, gconstpointer p, int kind, gconstpointer sym)
 #define WJ_ORIGIN(cfg,p) do { if (G_UNLIKELY ((cfg)->wasm_jit_syms != NULL)) mono_wasm_jit_sym ((cfg), (p), 1, WJ_SYM_NONE, __FILE_NAME__ ":" WJ_STR (__LINE__)); } while (0)
 #else
 #define WJ_ASSUME(cfg,kind,sym,val) do { } while (0)
+#define WJ_AHEAD(cfg) FALSE
 #define WJ_ORIGIN(cfg,p) do { } while (0)
 #define WJ_NAMED(cfg,p,kind,sym) ((gpointer) (p))
 #define WJ_NAME_INS(cfg,ins,val,kind,sym) do { } while (0)

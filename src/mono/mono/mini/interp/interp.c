@@ -20985,4 +20985,5 @@ mono_jiterp_get_interp_entry_func (int table)
 
 #ifdef HOST_BROWSER
 #include "interp-prepare.inc"
+#include "interp-prebuild.inc"
 #endif
