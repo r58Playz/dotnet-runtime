@@ -1260,10 +1260,10 @@ mono_wasm_jit_dump_stats (void)
 			{
 				/* Phase 5 (mini-wasm-lazy.inc). orphan, bank_fail, repair, notreal, drift and dead must read 0; bind is the
 				 * liveness check. */
-				printf ("[wasm-jit lazy] sites=%lld reserve=%lld reuse=%lld refuse wrapper=%lld shape=%lld reflect=%lld unusable=%lld aot=%lld perm=%lld sig=%lld resv=%lld full=%lld"
+				printf ("[wasm-jit lazy] sites=%lld reserve=%lld reuse=%lld refuse wrapper=%lld shape=%lld unusable=%lld aot=%lld perm=%lld sig=%lld resv=%lld full=%lld"
 					" | banks=%lld slots=%lld inst=%lld bank_fail=%lld dep_stub=%lld validate_only=%lld drift=%lld nogc_refused=%lld"
 					" | bind=%lld real=%lld alias=%lld othersig=%lld notreal=%lld repair=%lld orphan=%lld dead=%lld | interp=%lld threw=%lld | arms=%lld residual=%lld\n",
-					WJC_(WJC_LAZY_SITES), WJC_(WJC_LAZY_RESERVE), WJC_(WJC_LAZY_REUSE), WJC_(WJC_LAZY_REFUSE_WRAPPER), WJC_(WJC_LAZY_REFUSE_SHAPE), WJC_(WJC_LAZY_REFUSE_REFLECT), WJC_(WJC_LAZY_REFUSE_UNUSABLE),
+					WJC_(WJC_LAZY_SITES), WJC_(WJC_LAZY_RESERVE), WJC_(WJC_LAZY_REUSE), WJC_(WJC_LAZY_REFUSE_WRAPPER), WJC_(WJC_LAZY_REFUSE_SHAPE), WJC_(WJC_LAZY_REFUSE_UNUSABLE),
 					WJC_(WJC_LAZY_REFUSE_AOT), WJC_(WJC_LAZY_REFUSE_PERM), WJC_(WJC_LAZY_REFUSE_SIG), WJC_(WJC_LAZY_REFUSE_RESV),
 					WJC_(WJC_LAZY_REFUSE_FULL), WJC_(WJC_LAZY_BANKS), WJC_(WJC_LAZY_POOL_SLOTS), WJC_(WJC_LAZY_BANK_INST),
 					WJC_(WJC_LAZY_BANK_FAIL), WJC_(WJC_LAZY_DEP_STUB), WJC_(WJC_LAZY_VALIDATE_ONLY), WJC_(WJC_LAZY_SIG_DRIFT),

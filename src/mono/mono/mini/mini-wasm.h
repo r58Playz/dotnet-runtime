@@ -1323,7 +1323,7 @@ enum {
 	WJC_LAZY_REFUSE_WRAPPER,   /* refused: a wrapper (synchronized ones only below LAZY_T1=2) -- split out of SHAPE */
 	WJC_LAZY_ARM,              /* devirt/delegate arms given a pool slot for their predicted target (LAZY_T1=3) */
 	WJC_LAZY_DEAD,             /* a stub whose owner was freed or changed functype (aborts; must be 0) */
-	WJC_LAZY_REFUSE_REFLECT,   /* refused: System.Reflection (split out of SHAPE) */
+	WJC_LAZY_UNUSED,           /* a refusal that is gone; the numbers after it are in the harness's tables */
 	WJC_LAZY_REFUSE_UNUSABLE,  /* refused: mono_wasm_jit_method_usable said no (split out of SHAPE) */
 	WJC_LAZY_RESIDUAL,         /* LAZY_T1=4: refused callees routed through the residual instead of blocking */
 	/* R371 census (ungated, changes nothing emitted): the wire bytes emitted per basic block and the call sites in it, by

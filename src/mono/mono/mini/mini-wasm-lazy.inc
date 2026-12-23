@@ -319,7 +319,6 @@ wj_lazy_refusal (MonoMethod *m, MonoMethodSignature *csig, gboolean rgctx, const
 {
 	extern gboolean mono_interp_jit_call_supported (MonoMethod *method, MonoMethodSignature *sig);
 	extern int mono_wasm_jit_callee_perm_unjittable (MonoMethod *m);
-	const char *ns;
 	WasmCallInfo cci;
 	*counter = WJC_LAZY_REFUSE_SHAPE;
 	if (!m || !csig || rgctx)
@@ -337,10 +336,6 @@ wj_lazy_refusal (MonoMethod *m, MonoMethodSignature *csig, gboolean rgctx, const
 	if ((m->iflags & (METHOD_IMPL_ATTRIBUTE_SYNCHRONIZED | METHOD_IMPL_ATTRIBUTE_INTERNAL_CALL | METHOD_IMPL_ATTRIBUTE_RUNTIME)) ||
 	    (m->flags & (METHOD_ATTRIBUTE_PINVOKE_IMPL | METHOD_ATTRIBUTE_ABSTRACT)))
 		return "shape";
-	*counter = WJC_LAZY_REFUSE_REFLECT;
-	ns = m_class_get_name_space (m->klass);
-	if (ns && !strncmp (ns, "System.Reflection", 17))
-		return "reflection";   /* the residual's own rule: running one via interp_entry mid-Finish re-enters it */
 	*counter = WJC_LAZY_REFUSE_UNUSABLE;
 	if (!mono_wasm_jit_method_usable (m, WJ_BADMETH_SITE_PEEK))
 		return "unusable";

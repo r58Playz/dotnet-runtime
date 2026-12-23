@@ -38,6 +38,17 @@ mono_wasm_jit_prebuild_name (MonoMethod *method)
 	return g_string_free (name, FALSE);
 }
 
+/* Prints it for a list. Of a method that is entered through a loop, too, whose body for that cannot be saved (interp.c wj_osr_compile): few may
+ * call it, and all it does would be interpreted. */
+void
+mono_wasm_jit_prebuild_print (MonoMethod *method)
+{
+	char *name = mono_wasm_jit_prebuild_name (method);
+	if (name)
+		printf ("WASM_JIT_CIN\t%s\t.\n", name);
+	g_free (name);
+}
+
 /* The method NAME is of, or NULL. */
 static MonoMethod *
 wj_prebuild_find (const char *name, MonoError *error)

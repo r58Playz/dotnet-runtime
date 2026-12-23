@@ -14894,6 +14894,14 @@ wj_osr_compile (WjOsrEntry *e, int tier)
 	wj_osr_req = NULL;
 	wj_compiling_here = FALSE;
 	mono_atomic_store_i32 (&wj_compiling, 0);
+#ifdef HOST_BROWSER
+	{
+		extern int mono_wasm_jit_code_image;
+		extern void mono_wasm_jit_prebuild_print (MonoMethod *method);
+		if (G_UNLIKELY (mono_wasm_jit_code_image & 4) && !r.retriable)
+			mono_wasm_jit_prebuild_print (e->method);
+	}
+#endif
 	if (r.e_slot > 0 && r.f_slot > 0 && r.desc_id > 0) {
 		e->desc = r.desc_id;
 		e->e = r.e_slot;

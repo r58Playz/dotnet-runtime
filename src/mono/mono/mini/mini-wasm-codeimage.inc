@@ -1111,11 +1111,8 @@ wj_ci_record (MonoCompile *cfg, const WjBody *b, gboolean nogc)
 			g_byte_array_free (blob, TRUE);
 			mono_atomic_inc_i32 (&wj_ci_saved);
 			{
-				extern char *mono_wasm_jit_prebuild_name (MonoMethod *method);
-				char *name = mono_wasm_jit_prebuild_name (cfg->method);   /* for a build to make it (interp-prebuild.inc) */
-				if (name)
-					printf ("WASM_JIT_CIN\t%s\t.\n", name);
-				g_free (name);
+				extern void mono_wasm_jit_prebuild_print (MonoMethod *method);
+				mono_wasm_jit_prebuild_print (cfg->method);   /* for a build to make it (interp-prebuild.inc) */
 			}
 		}
 		wj_ci_print ("WASM_JIT_CIB", s->str, s->len);
