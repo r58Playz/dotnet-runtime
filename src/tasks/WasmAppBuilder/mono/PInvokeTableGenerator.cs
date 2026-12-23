@@ -216,6 +216,16 @@ internal sealed class PInvokeTableGenerator
         _ => PickCTypeNameForUnknownType(t)
     };
 
+    // The interpreter stores a small result in its own size. C takes one as extended to 32 bits by the function that returns it.
+    private static string ResultAsReturned(Type t) => t.Name switch
+    {
+        nameof(Boolean) or nameof(Byte) => "(uint8_t)result",
+        nameof(SByte) => "(int8_t)result",
+        nameof(UInt16) or nameof(Char) => "(uint16_t)result",
+        nameof(Int16) => "(int16_t)result",
+        _ => "result"
+    };
+
     private static string PickCTypeNameForUnknownType(Type t)
     {
         // Pass objects by-reference (their address by-value)
@@ -404,7 +414,7 @@ internal sealed class PInvokeTableGenerator
                     $"__attribute__((export_name(\"{EscapeLiteral(cb.EntryPoint!)}\"))){w.NewLine}" : "")}}{{
                     MapType(cb.ReturnType)}}
                     {{cb.EntrySymbol}} ({{cb.Parameters.Join(", ", (info, i) => $"{MapType(info.ParameterType)} arg{i}")}}) {{{
-                        (!cb.IsVoid ? $"{w.NewLine}    {MapType(cb.ReturnType)} result;" : "")}}
+                        (!cb.IsVoid ? $"{w.NewLine}    {MapType(cb.ReturnType)} result = 0;" : "")}}
                         void *wasm_interp_args{{cb_index}} [{{cb.Parameters.Length}}] = { {{argArray}} };
 
                         if (!wasm_native_to_interp_ftndescs [{{cb_index}}].func) {{{
@@ -419,7 +429,7 @@ internal sealed class PInvokeTableGenerator
 
                         typedef void (*InterpEntryGeneral_T{{cb_index}}) (void*, void*, void**, void*);
                         ((InterpEntryGeneral_T{{cb_index}})wasm_native_to_interp_ftndescs [{{cb_index}}].func) ((void*)0, {{resArg}}, wasm_interp_args{{cb_index}}, wasm_native_to_interp_ftndescs [{{cb_index}}].arg);{{
-                        (!cb.IsVoid ?  $"{w.NewLine}    return result;" : "")}}
+                        (!cb.IsVoid ?  $"{w.NewLine}    return {ResultAsReturned(cb.ReturnType)};" : "")}}
                     }
 
                     """);
@@ -436,7 +446,7 @@ internal sealed class PInvokeTableGenerator
                 {{cb.EntrySymbol}} ({{cb.Parameters.Join(", ", (info, i) => $"{MapType(info.ParameterType)} arg{i}")}}) {
                     typedef void (*InterpEntry_T{{cb_index}}) ({{entryArgs.Join(", ", _ => "int*")}});
                     typedef {{MapType(cb.ReturnType)}} (*NativeSig_T{{cb_index}}) ({{nativeSigParams}});{{
-                    (!cb.IsVoid ? $"{w.NewLine}    {MapType(cb.ReturnType)} result;" : "")}}
+                    (!cb.IsVoid ? $"{w.NewLine}    {MapType(cb.ReturnType)} result = 0;" : "")}}
 
                     if (!wasm_native_to_interp_ftndescs [{{cb_index}}].func) {{{
                         (cb.IsExport && _isLibraryMode ? $"initialize_runtime();{w.NewLine}" : "")}}
@@ -448,7 +458,7 @@ internal sealed class PInvokeTableGenerator
                     }
 
                     ((InterpEntry_T{{cb_index}})wasm_native_to_interp_ftndescs [{{cb_index}}].func) ({{entryArgs.Join(", ")}});{{
-                    (!cb.IsVoid ?  $"{w.NewLine}    return result;" : "")}}
+                    (!cb.IsVoid ?  $"{w.NewLine}    return {ResultAsReturned(cb.ReturnType)};" : "")}}
                 }
 
                 """);

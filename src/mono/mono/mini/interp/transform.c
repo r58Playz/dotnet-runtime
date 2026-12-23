@@ -9669,8 +9669,10 @@ generate_compacted_code (InterpMethod *rtm, TransformData *td)
 		td->patchpoint_data = (int*)imethod_alloc0 (td, (td->patchpoint_data_n * 2 + 1) * sizeof (int));
 		td->patchpoint_data [td->patchpoint_data_n * 2] = G_MAXINT32;
 	}
-	/* MONO_WASM_JIT_OSR: where each unoptimized patchpoint is in the IL (its loop header), for an OSR body's entry */
-	if (!td->optimized) {
+	/* MONO_WASM_JIT_OSR: where each unoptimized patchpoint is in the IL (its loop header), for an OSR body's entry. None in a
+	 * method that was told there is SIMD: the JIT answers that question with no (intrinsics.c), and an activation that got
+	 * both answers runs neither of the method's two versions (SpanHelpers.IndexOfNullByte gave up on a terminated string). */
+	if (!td->optimized && !td->wasm_jit_simd_yes) {
 		int npp = 0, k = 0;
 		for (bb = td->entry_bb; bb != NULL; bb = bb->next_bb)
 			if (bb->patchpoint_bb && bb->il_offset >= 0)

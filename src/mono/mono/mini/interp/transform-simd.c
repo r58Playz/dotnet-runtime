@@ -552,6 +552,7 @@ emit_sri_vector128 (TransformData *td, MonoMethod *cmethod, MonoMethodSignature 
 	int vector_size = 0;
 
 	if (id == SN_get_IsHardwareAccelerated) {
+		td->wasm_jit_simd_yes = TRUE;
 		interp_add_ins (td, MINT_LDC_I4_1);
 		goto opcode_added;
 	}
@@ -1153,6 +1154,7 @@ emit_sri_packedsimd (TransformData *td, MonoMethod *cmethod, MonoMethodSignature
 			return FALSE;
 		}
 #if defined(HOST_BROWSER) || defined(HOST_WASI)
+		td->wasm_jit_simd_yes = TRUE;
 		interp_add_ins (td, MINT_LDC_I4_1);
 #else
 		interp_add_ins (td, MINT_LDC_I4_0);

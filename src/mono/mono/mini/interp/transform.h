@@ -347,6 +347,7 @@ typedef struct
 	int inline_depth;
 	int patchpoint_data_n;
 	gint32 *wasm_jit_pp_il;   /* MONO_WASM_JIT_OSR: (bb index, IL offset) of each unoptimized patchpoint, for InterpMethod */
+	gboolean wasm_jit_simd_yes;   /* the method was told that there is SIMD (transform-simd.c); compiled, it would be told that there is none */
 	int *patchpoint_data;
 	// This marks each stack slot offset that might contain refs throughout the execution of this method
 	MonoBitSet *ref_slots;
