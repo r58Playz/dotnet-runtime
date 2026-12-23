@@ -308,6 +308,12 @@ over one method the interpreter runs correctly: convert it into a counted bail (
 bounds check first. **Check reachability before converting**: four such asserts sat in `get_call_info`, which has no
 callers here, and converting them would have made an unreachable abort into reachable bad codegen (R282).
 
+### Leaving a GC-safe region can run the drain
+
+Every instantiation is inside `WJ_JS_BLOCKING_BEGIN` / `_END`, and `_END` runs the publication drain (`mono-threads-coop.c`), which instantiates too. So **a loop over a per-thread count of what is installed is
+entered again from inside itself**: read the count, install, and move it on only if it still is what was read. `wj_vslow_ensure_all` counted one stub too many that way, and the thread never got the next one
+(R459's LinkErrors, and in a code unit, where a stub is a number in memory and no import, a `function signature mismatch`; findings 2026-12-22).
+
 ### Resolve and consume in the same breath
 
 Found in four subsystems: something looked up or validated on one thread, then used after a window in which another
@@ -821,8 +827,8 @@ unread (below), 2026-12-22: FO 19.8 s against 29.2 compared, 262n 13.1 against 1
 * **IKVM compares a class only when a Java loader defines it** (a few hundred of ~6,000). Compiled code that calls X reaches the image's
   X with no comparison, so what an image was made from is checked before it is used: IKVM's module ids, and for the game's the class
   path, the mods by name and size, the mixins that apply, and the library images it was compiled against.
-* **Build order**, after any change to IKVM or to what the app's transforms make of a class: `wj ikvm-runtime --java --install`, deploy, a recorded session (`IKVM_CLASS_IMAGE_PRINT=1`),
-  `build-images.py --session <log>`, **a second recorded session, which uses those**, then `build-game-image.py`. A session recorded
+* **Build order**, after any change to IKVM or to what the app's transforms make of a class: `wj ikvm-runtime --java --install`, deploy, `build-images.py --minecraft 26.2:0.19.5` (the libraries'),
+  then `wj gameimage 262n <the game's and the mods' jars>`, whose first session uses those. A session recorded
   while the libraries' images are refused puts their classes into the game's image, and the game crashes; the builder refuses its log.
 * **The way back** (`frontend/src/dotnet/classimages.ts`): after a mismatch, or a crash as the game starts, the page starts it again
   without the image, and remembers it as refused (localStorage `ikvmcraft-class-images`; a crash or a dead page has to happen twice).
@@ -830,16 +836,22 @@ unread (below), 2026-12-22: FO 19.8 s against 29.2 compared, 262n 13.1 against 1
   to provoke it: one a loader defines (`world.level.block.Block`; `util.Mth` is reached by compiled code alone, and nothing notices).
 * **A transform inserted with `JavaMoveType.Before` at a jump's target is dead code**: it lands in front of the label. Use `AfterLabels`, and look at the transformed class
   (`~/fna-wasm/xrt-build/knotform/go.sh` does it for Fabric's loader without a deploy).
-* **Saved code** (`mini-wasm-codeimage.inc`, `MONO_WASM_JIT_CODE_IMAGE_FILE=/code/<file>`, off by default) is a separate mechanism: a
-  session records its JIT'd bodies (`MONO_WASM_JIT_CODE_IMAGE=5`), `wjharness/ledger/codeimage.py pack` makes a file of them, and a
-  body is bound once what it assumes holds. **A file fits one build and one set of `MONO_*` knobs**: record again after any runtime build.
-  `codeimage.py unit` frames the tier-0 bodies into one module whose bytes never change (`wjharness/codeunit`; run its `check.py` on a new
-  unit), so Chromium keeps its compiled code on disk. FO from Play with classes unread, returning player, against no saved code (2026-12-22): first
-  frame 14.7-15.1 s against 18.2-18.7 and title 22.2 against 28.2 on the P-cores (n=2 a side); 53.8-55.7 against 66.2-66.8 and 86.6-88.4
-  against 111.3-111.8 on the N6000 (n=2 a side), whose starts are limited by energy (6 W): only less CPU over ALL threads helps there.
-  262n on the P-cores: 10.2-10.6 against 12.1 and 13.2-13.6 against 16.6-16.7; on the N6000 37.1-37.4 against 44.4-45.0 and 55.3-55.9 against 71.4-71.7
-  (n=2 a side). Without its module (missing, another one, cut short) the
-  start goes on without the unit.
+* **Saved code** (`mini-wasm-codeimage.inc`) is a separate mechanism: the JIT's bodies in one module whose bytes never change (a unit; `wjharness/codeunit`), bound on a method's first call.
+  `images/code.json` lists the units and the page takes the one for its main module and game image; `MONO_WASM_JIT_CODE_IMAGE_FILE=` (empty) goes without. **A unit fits one deployed main module and one set of
+  `MONO_*` knobs: every deploy makes them all stale**, and so does a knob for one start (`MONO_WASM_JIT_STATS=1`):
+  the start goes on without, and says `recorded by another build or under other settings`.
+  - .NET's, IKVM's and the libraries' (`unit-base`) is made by the build: `make images`, or `python3 build-code.py` in ikvmcraft, compiles `prebuild/methods.txt` in ~5 s. A game's is made the same way from a
+    list a headless start records: `wj gameimage 262n` (`FROM=2` when its image is still good). `frontend/public/images` is published; what holds the game's or Mojang's closed code goes to `frontend/private/images`.
+  - **The compiler for it is the app itself, run in the emsdk's Node** (ikvmcraft `prebuild/`), not `mono-aot-cross`: that is a 64-bit program without the emitter's `HOST_BROWSER` half, and a body holds this
+    link's table indices. One method: `node --experimental-wasm-exnref --stack-size=4000 prebuild/compile.mjs frontend/public LIST`, with each refusal's reason on stderr. This is the fast way to iterate on a refusal.
+  - 262n from Play, P-cores, nothing of V8's kept, classes unread, 2026-12-22, first frame / title: 10.9 / 15.1 s with it (n=3), 12.6 / 17.1 without (n=2, an older build). With V8's code kept too (n=2 a
+    side): FO 14.7-15.1 / 22.2 against 18.2-18.7 / 28.2, on the N6000 53.8-55.7 / 86.6-88.4 against 66.2-66.8 / 111.3-111.8. The N6000's starts are limited by energy (6 W): only less CPU over ALL threads helps there.
+* **A start can do without mono's AOT** (`-p:IkvmWasmManagedAot=false`; `PUBLISH_EXTRA=` for `wj deploy`), which takes the main module from 75.8 to 38.6 MiB without names. 262n as above, both with units of their
+  own build, n=3 a side, alternating, 2026-12-22: 12.6 / 17.0 s against AOT's 10.9 / 15.1. What the JIT refuses then runs in the interpreter, and that is what to look at first: `wj bootcheck --dump-at-title
+  --knob MONO_WASM_JIT_STATS=1`, `[wasm-jit iroute top]` (5.1 M calls before the refusals were fixed, 0.3 M after). SIMD is off in that build: the interpreter says `Vector128.IsHardwareAccelerated` and the JIT does not.
+* **C# reaches the JIT with IR that Java never makes** (stackalloc, checked arithmetic, spans by value, nested finally). After touching how one is emitted run `wj bench/conform/build` (~20 s, no page): it compares
+  with .NET's answers and fails if a method was not compiled. **A struct argument made in an earlier block than its call is dead code to mono's passes** unless it is a variable that is INDIRECT and VOLATILE
+  (`mono_wasm_emit_call`).
 * **Code in the unit reads what is this session's own from `wj_cu_word`**, never from an immediate. A new emitter constant that differs
   between starts needs a symbol, or it is baked wrong into every later start.
 * **Chromium caches neither a response nor the compiled wasm of one whose certificate it was told to ignore** (`--ignore-certificate-errors`,
