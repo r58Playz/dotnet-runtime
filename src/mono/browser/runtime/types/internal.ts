@@ -291,6 +291,7 @@ export interface CoopThreads {
     adoptMemory(message: any): void,
     call(tid: PThreadPtr, name: string, ...args: any[]): Promise<any>,
     sync<T>(tid: PThreadPtr, fn: () => T): T,
+    halt(code: number): void,
     stats(): any,
 }
 

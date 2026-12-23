@@ -31,6 +31,7 @@ addToLibrary({
         main: 0,
         scheduled: false,       // a pump is on its way
         running: false,         // an activity is on the CPU (or a microtask away from it)
+        halted: false,          // the program failed: nothing runs any more
         hops: 0,
         timer: null,
         timerAt: 0,
@@ -75,7 +76,7 @@ addToLibrary({
         // One activity runs until it parks or ends, and both come back here. The resolver is called with the event loop's
         // stack or a parked wasm stack below it; either way the activity itself goes on in a microtask of its own.
         pump(fromLoop) {
-            if (Coop.running || Coop.scheduled) return;
+            if (Coop.running || Coop.scheduled || Coop.halted) return;
             const now = _emscripten_get_now(), id = wasmExports["mono_wasm_coop_next"](now, fromLoop ? 1 : 0);
             if (id > 0) {
                 const r = Coop.resume[id];
@@ -119,6 +120,8 @@ addToLibrary({
             let stack = t.stack, size = t.size, own = false, spare = 0;
             t.busy++;
             const done = (error) => {
+                // a thread that has exited has no mailbox any more, though it is here until it is joined
+                if (!Coop.self()) t.mail = false;
                 x["mono_wasm_coop_leave"](id, own ? 1 : 0);
                 Coop.running = false;
                 if (own) Coop.ui = 0;
@@ -295,6 +298,13 @@ addToLibrary({
             peer.port.terminate?.();
             for (const h of Coop.atFork) h.ended?.(pid);
             wasmExports["mono_wasm_coop_ipc_wake"](pid, -1);
+        },
+
+        // The program failed. Its children hear that it is gone, as they would from a pipe: what they still have to save is
+        // theirs to save.
+        halt(code) {
+            Coop.halted = ABORT = true;
+            for (const { port, code: ended } of Coop.peers.values()) if (ended === undefined) port.postMessage({ exit: code });
         },
 
         stats() {

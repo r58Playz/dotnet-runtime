@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 import WasmEnableThreads from "consts:wasmEnableThreads";
+import WasmCoopThreads from "consts:wasmCoopThreads";
 
 import { ENVIRONMENT_IS_NODE, ENVIRONMENT_IS_WORKER, Module, loaderHelpers, mono_assert, runtimeHelpers } from "./globals";
 import { mono_wasm_wait_for_debugger } from "./debug";
@@ -76,6 +77,12 @@ export async function mono_run_main (main_assembly_name?: string, args?: string[
 export function nativeExit (code: number) {
     if (runtimeHelpers.runtimeReady) {
         runtimeHelpers.runtimeReady = false;
+        if (WasmCoopThreads && code) {
+            // C's exit handlers wait for threads (WasmFS's destructors do), and nothing can wait in the event loop, where a failure
+            // is noticed
+            runtimeHelpers.coop.halt(code);
+            return;
+        }
         if (WasmEnableThreads) {
             postCancelThreads();
         }
