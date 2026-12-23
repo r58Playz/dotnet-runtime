@@ -80,7 +80,7 @@ export function pump_synchronization_context_coop (tid: PThreadPtr): void {
 }
 
 export function name_thread_coop (tid: PThreadPtr, name: CharPtr): void {
-    const thread = runtimeHelpers.coop.threads.get(tid);
+    const thread = runtimeHelpers.coop.threads.get((tid as any) >>> 0 as any);
     if (thread) thread.name = utf8ToString(name);
 }
 

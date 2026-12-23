@@ -47,6 +47,10 @@ addToLibrary({
         why: "",
         startChild: null,       // dotnet.runtime.js: (message, transfer) => the child's Worker
 
+        // An address that comes from wasm without the linker's conversion (from an export, or before an import's own) is negative
+        // above 2 GB. Everything here is keyed by the unsigned one.
+        self: () => wasmExports["mono_wasm_coop_self"]() >>> 0,
+
         init() {
             const x = wasmExports;
             Coop.main = x["mono_wasm_coop_ui_thread"]();
@@ -59,9 +63,9 @@ addToLibrary({
             if (typeof _emscripten_proxy_finish !== "undefined") {
                 const finish = _emscripten_proxy_finish;
                 _emscripten_proxy_finish = (ctx) => {
-                    const tid = Coop.owner.get(ctx);
-                    Coop.owner.delete(ctx);
-                    if (tid === undefined || tid === x["mono_wasm_coop_self"]()) finish(ctx); else Coop.sync(tid, () => finish(ctx));
+                    const tid = Coop.owner.get(ctx >>> 0);
+                    Coop.owner.delete(ctx >>> 0);
+                    if (tid === undefined || tid === Coop.self()) finish(ctx); else Coop.sync(tid, () => finish(ctx));
                 };
             }
             Coop.channel = new MessageChannel();
@@ -164,7 +168,7 @@ addToLibrary({
         // For the page and dotnet.runtime.js: an export run as thread tid, which may block. A thread that is busy gets to it
         // when its activity ends; the UI thread runs it on a stack of its own.
         call(tid, name, ...args) {
-            const t = Coop.threads.get(tid);
+            const t = Coop.threads.get(tid >>> 0);
             if (!t) return Promise.reject(new Error(`[coop] no thread 0x${tid.toString(16)}`));
             return new Promise((resolve, reject) => {
                 const go = () => Coop.spawn(t, () => Coop.promising(name)(...args).then(resolve, (e) => { reject(e); throw e; }));
@@ -188,11 +192,11 @@ addToLibrary({
         // event loop. That unlinks ctx, which is on the caller's stack, from a list the thread has in a pthread key: as the
         // UI thread it would leave the list pointing into a stack that has moved on.
         owned(f) {
-            return (ctx, ...rest) => { Coop.owner.set(ctx, wasmExports["mono_wasm_coop_self"]()); return f(ctx, ...rest); };
+            return (ctx, ...rest) => { Coop.owner.set(ctx >>> 0, Coop.self()); return f(ctx, ...rest); };
         },
         // JavaScript run as thread tid between two activities: it may call into wasm but must not block.
         sync(tid, fn) {
-            const t = Coop.threads.get(tid);
+            const t = Coop.threads.get(tid >>> 0);
             wasmExports["mono_wasm_coop_enter_sync"](tid, t.stack, t.size, t.tls);
             try { return fn(); } finally { wasmExports["mono_wasm_coop_leave_sync"](); }
         },
@@ -202,7 +206,7 @@ addToLibrary({
             if (!t || t.mail) return;
             t.mail = true;
             // a thread that is busy finds its mail when it is done, as a worker does; the UI thread's may not wait for it
-            if (!t.busy || tid === Coop.main) Coop.drain(t);
+            if (!t.busy || t.tid === Coop.main) Coop.drain(t);
         },
         drain(t) {
             Coop.spawn(t, () => { t.mail = false; return Coop.promising("mono_wasm_coop_check_mailbox")(); });
@@ -229,7 +233,7 @@ addToLibrary({
             const transfer = [...chunks];
             for (const h of Coop.atFork) if (h.save) state[h.name] = h.save(transfer, pid);
             const threads = [...Coop.threads.values()].map(({ tid, stack, size, tls, busy, at, name }) => ({ tid, stack, size, tls, busy, at, name }));
-            const self = wasmExports["mono_wasm_coop_self"]();
+            const self = Coop.self();
             const port = Coop.startChild({ pid, child, arg, end, chunks, state, threads, self, main: Coop.main, module: wasmModule }, transfer);
             Coop.link(pid, port);
             port.onerror = (ev) => { err(`[fork] child ${pid}: ${ev.message || "its worker failed"}`); Coop.ended(pid, 134); };
