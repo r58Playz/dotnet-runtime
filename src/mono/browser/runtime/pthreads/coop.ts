@@ -13,6 +13,7 @@ import WasmCoopThreads from "consts:wasmCoopThreads";
 import { CharPtr } from "../types/emscripten";
 import { PThreadPtr } from "../types/internal";
 import { loaderHelpers, mono_assert, runtimeHelpers } from "../globals";
+import { get_next_js_handle } from "../gc-handles";
 import { install_main_synchronization_context_async } from "../managed-exports";
 import { mono_log_error } from "../logging";
 import { start_runtime_coop } from "../startup";
@@ -38,8 +39,9 @@ export function start_fork_child (message: any, transfer: Transferable[]): Worke
     const worker = new Worker(loaderHelpers.scriptUrl, { name: "dotnet-fork-" + message.pid, type: "module" });
     message.config = JSON.stringify(runtimeHelpers.config);
     message.webcilModules = G.__monoWebcilModules;
-    const { managedThreadTID, ioThreadTID, jiterpreterTableBase } = runtimeHelpers;
-    message.helpers = { managedThreadTID, ioThreadTID, jiterpreterTableBase };
+    const { managedThreadTID, ioThreadTID, jiterpreterTableBase, proxyGCHandle } = runtimeHelpers;
+    message.helpers = { managedThreadTID, ioThreadTID, jiterpreterTableBase, proxyGCHandle };
+    message.nextJSHandle = get_next_js_handle();
     // what the page put there may be a promise, resolved long ago
     Promise.resolve(G.__monoCodeUnit).then((codeUnit) => worker.postMessage({ fork: { ...message, codeUnit } }, transfer));
     return worker;

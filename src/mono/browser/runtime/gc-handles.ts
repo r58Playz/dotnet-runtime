@@ -3,6 +3,7 @@
 
 import WasmEnableThreads from "consts:wasmEnableThreads";
 import BuildConfiguration from "consts:configuration";
+import WasmCoopThreads from "consts:wasmCoopThreads";
 
 import { loaderHelpers, mono_assert } from "./globals";
 import { assert_js_interop, js_import_wrapper_by_fn_handle } from "./invoke-js";
@@ -22,6 +23,19 @@ const _cs_owned_objects_by_js_handle: any[] = [null];
 const _cs_owned_objects_by_jsv_handle: any[] = [null];
 const _js_handle_free_list: JSHandle[] = [];
 let _next_js_handle = 1;
+
+// A forked child has the managed proxies of its parent's JavaScript objects, and not the objects.
+export function get_next_js_handle (): number {
+    return _next_js_handle;
+}
+
+export function skip_js_handles (next: number): void {
+    _next_js_handle = next;
+}
+
+export function is_left_in_parent (js_handle: JSHandle): boolean {
+    return WasmCoopThreads && !!loaderHelpers.fork && !mono_wasm_get_jsobj_from_js_handle(js_handle);
+}
 
 export const _js_owned_object_table = new Map<GCHandle, WeakRefInternal<any>>();
 
@@ -106,6 +120,7 @@ export function register_with_jsv_handle (js_obj: any, jsv_handle: JSHandle) {
 
 // note: in MT, this is called from locked JSProxyContext. Don't call anything that would need locking.
 export function SystemInteropJS_ReleaseCSOwnedObject (js_handle: JSHandle): void {
+    if (is_left_in_parent(js_handle)) return;
     let obj: any;
     if (is_js_handle(js_handle)) {
         obj = _cs_owned_objects_by_js_handle[<any>js_handle];

@@ -29,7 +29,7 @@ import { currentWorkerThreadEvents, dotnetPthreadCreated, initWorkerThreadEvents
 import { init_coop_threads, start_fork_child, update_thread_info } from "./pthreads";
 import { jiterpreter_allocate_tables } from "./jiterpreter-support";
 import { localHeapViewU8, malloc, setU32, fixupPointer } from "./memory";
-import { assertNoProxies } from "./gc-handles";
+import { assertNoProxies, skip_js_handles } from "./gc-handles";
 import { runtimeList } from "./exports";
 import { nativeAbort, nativeExit } from "./run";
 import { replaceEmscriptenPThreadInit } from "./pthreads/worker-thread";
@@ -657,7 +657,10 @@ async function run_fork_child (fork: any): Promise<void> {
         coop.failed = (error: any) => exit(1, error);
         coop.startChild = start_fork_child;
         Object.assign(runtimeHelpers, fork.helpers);
+        skip_js_handles(fork.nextJSHandle);
         coop.adopt(fork);
+        await mono_wasm_init_threads(); // this realm is the UI thread here too
+        Module.runtimeKeepalivePush();
         coop.sync(fork.self, () => {
             jiterpreter_allocate_tables(fork.helpers.jiterpreterTableBase);
             bindings_init();

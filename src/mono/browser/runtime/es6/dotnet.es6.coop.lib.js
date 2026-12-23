@@ -20,7 +20,8 @@ addToLibrary({
     $Coop__postset: `Asyncify.instrumentWasmImports = (imports) => {
         for (const x in imports) {
             if (imports[x] === _coop_park) imports[x] = new WebAssembly.Suspending(_coop_park);
-            else if (/^_wasmfs_(opfs|jsimpl_async)_/.test(x)) imports[x] = Coop.owned(imports[x]);
+            // all but these four begin with a proxy context
+            else if (/^_wasmfs_(opfs|jsimpl_async)_(?!free_file$|free_directory$|close_blob$|get_size_blob$)/.test(x) || x === "_wasmfs_jsimpl_async_free_file") imports[x] = Coop.owned(imports[x]);
         }
         return imports;
     };`,
@@ -37,9 +38,9 @@ addToLibrary({
         owner: new Map(),       // of a proxied call in progress: the thread it was proxied to
         spare: [],              // stacks for the UI thread's second activity and up
         ui: 0,                  // the UI thread's own stack is in use by an activity
-        // Fork. JavaScript that has state of its own beside the heap: { name, busy?(): string, save?(transfer), restore?(value) }.
-        // save's value is posted to the child, whose restore gets it before any wasm runs there; while busy() names something,
-        // the program is not forked.
+        // Fork. JavaScript that has state of its own beside the heap: { name, busy?(): string, save?(transfer, pid),
+        // restore?(value), ended?(pid) }. save's value is posted to the child, whose restore gets it before any wasm runs there;
+        // while busy() names something, the program is not forked. ended is called in the parent when the child is gone.
         atFork: [],
         peers: new Map(),       // by pid, 0 the parent: { port, queues, code }
         children: 0,
@@ -226,7 +227,7 @@ addToLibrary({
             const begin = performance.now(), pid = ++Coop.children, chunks = [], state = {}, piece = 1 << 26;
             for (let at = 0; at < end; at += piece) chunks.push(HEAPU8.slice(at, Math.min(end, at + piece)).buffer);
             const transfer = [...chunks];
-            for (const h of Coop.atFork) if (h.save) state[h.name] = h.save(transfer);
+            for (const h of Coop.atFork) if (h.save) state[h.name] = h.save(transfer, pid);
             const threads = [...Coop.threads.values()].map(({ tid, stack, size, tls, busy, at, name }) => ({ tid, stack, size, tls, busy, at, name }));
             const self = wasmExports["mono_wasm_coop_self"]();
             const port = Coop.startChild({ pid, child, arg, end, chunks, state, threads, self, main: Coop.main, module: wasmModule }, transfer);
@@ -288,6 +289,7 @@ addToLibrary({
             if (peer.code !== undefined) return;
             peer.code = code;
             peer.port.terminate?.();
+            for (const h of Coop.atFork) h.ended?.(pid);
             wasmExports["mono_wasm_coop_ipc_wake"](pid, -1);
         },
 

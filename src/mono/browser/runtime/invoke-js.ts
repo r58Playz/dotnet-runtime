@@ -3,6 +3,7 @@
 
 import WasmEnableThreads from "consts:wasmEnableThreads";
 import BuildConfiguration from "consts:configuration";
+import WasmCoopThreads from "consts:wasmCoopThreads";
 
 import { marshal_exception_to_cs, bind_arg_marshal_to_cs, marshal_task_to_cs } from "./marshal-to-cs";
 import { get_signature_argument_count, bound_js_function_symbol, get_sig, get_signature_version, get_signature_type, imported_js_function_symbol, get_signature_handle, get_signature_function_name, get_signature_module_name, is_receiver_should_free, get_caller_native_tid, get_sync_done_semaphore_ptr, get_arg } from "./marshal";
@@ -12,7 +13,7 @@ import { VoidPtr } from "./types/emscripten";
 import { INTERNAL, Module, loaderHelpers, mono_assert, runtimeHelpers } from "./globals";
 import { bind_arg_marshal_to_js } from "./marshal-to-js";
 import { mono_log_debug, mono_wasm_symbolicate_string } from "./logging";
-import { mono_wasm_get_jsobj_from_js_handle } from "./gc-handles";
+import { is_left_in_parent, mono_wasm_get_jsobj_from_js_handle } from "./gc-handles";
 import { endMeasure, MeasuredBlock, startMeasure } from "./profiler";
 import { wrap_as_cancelable_promise } from "./cancelable-promise";
 import { threads_c_functions as tcwraps } from "./cwraps";
@@ -366,6 +367,10 @@ export function SystemInteropJS_InvokeJSFunction (bound_function_js_handle: JSHa
 
 export function SystemInteropJS_InvokeJSFunction_impl (bound_function_js_handle: JSHandle, args: JSMarshalerArguments): void {
     loaderHelpers.assert_runtime_running();
+    if (WasmCoopThreads && is_left_in_parent(bound_function_js_handle)) {
+        marshal_exception_to_cs(<any>fixupPointer(args, 0), new Error("This JavaScript function is one of the program that forked this one."));
+        return;
+    }
     const bound_fn = mono_wasm_get_jsobj_from_js_handle(bound_function_js_handle);
     mono_assert(bound_fn && typeof (bound_fn) === "function" && bound_fn[bound_js_function_symbol], () => `Bound function handle expected ${bound_function_js_handle}`);
     args = fixupPointer(args, 0);
