@@ -87,4 +87,14 @@ stage () {   # stage <built dll> <name> <arms subdir>
 }
 stage "$DLL" IKVM.Runtime.dll ikvm-runtime
 [ -z "$JDLL" ] || stage "$JDLL" IKVM.Java.dll ikvm-java
+if [ -n "$JDLL" ]; then   # and the ikvmc that made it, which compiles the bundles and the class images (ikvmcraft ikvmc.sh)
+  tools=$(ls -d "$SRC"/artifacts/jdk25/bin/ikvmc/Release/net*/linux-x64/publish | sort -V | tail -1); old="$APP/statics/ikvm/ikvm-tools"
+  if [ -f "$old/IKVM.Tools.Importer.dll" ]; then
+    keep="$WJ_STATE/arms/ikvm-tools/$(sha256sum "$old/IKVM.Tools.Importer.dll" | cut -c1-12)"
+    [ -d "$keep" ] || { mkdir -p "$(dirname "$keep")"; cp -rp "$old" "$keep"; echo "kept    $(basename "$keep")  (the ikvmc this replaces)"; }
+  fi
+  mkdir -p "$old"; cp -r "$tools/." "$old/"
+  (cd "$APP/statics/ikvm" && zip -qr "$APP/statics/ikvm.zip" ikvm-tools)
+  echo "staged  $(sha256sum "$old/IKVM.Tools.Importer.dll" | cut -c1-16)  ikvmc -> statics/ikvm/ikvm-tools + statics/ikvm.zip"
+fi
 echo "now: wj deploy <marker>"

@@ -108,7 +108,8 @@ def pack(out, logs):
 
 
 def names_of(out, of, logs):
-    """The assembly of a method is its type's; versions are left out, as a build is of what it finds."""
+    """OF is matched against the assemblies a method's name has, its type's and those of what it is generic over, with a space between them.
+    Versions are left out, as a build is of what it finds."""
     of, found = re.compile(of), set()
     if os.path.exists(out):
         found.update(open(out).read().splitlines())
@@ -118,7 +119,7 @@ def names_of(out, of, logs):
             for m in (re.search(r'WASM_JIT_CIN\t(.+)\t\.(?="|\s*$)', line) for line in f if 'WASM_JIT_CIN\t' in line):
                 if m:
                     name = re.sub(r', Version=[\d.]+, Culture=[\w-]+, PublicKeyToken=\w+', '', m[1])
-                    if of.search(name.split('\t')[0].rsplit(', ', 1)[-1]):
+                    if of.search(' '.join(re.findall(r', ([\w.-]+)', name))):
                         found.add(name)
     with open(out, 'w') as f:
         f.writelines(x + '\n' for x in sorted(found))
