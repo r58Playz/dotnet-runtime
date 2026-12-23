@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 import WasmEnableThreads from "consts:wasmEnableThreads";
+import WasmCoopThreads from "consts:wasmCoopThreads";
 import BuildConfiguration from "consts:configuration";
 
 import { DotnetModuleInternal, CharPtrNull, MainToWorkerMessageType } from "./types/internal";
@@ -25,7 +26,7 @@ import { mono_log_debug, mono_log_error, mono_log_info, mono_log_warn } from "./
 // threads
 import { populateEmscriptenPool, mono_wasm_init_threads } from "./pthreads";
 import { currentWorkerThreadEvents, dotnetPthreadCreated, initWorkerThreadEvents, monoThreadInfo } from "./pthreads";
-import { update_thread_info } from "./pthreads";
+import { init_coop_threads, update_thread_info } from "./pthreads";
 import { jiterpreter_allocate_tables } from "./jiterpreter-support";
 import { localHeapViewU8, malloc, setU32, fixupPointer } from "./memory";
 import { assertNoProxies } from "./gc-handles";
@@ -215,6 +216,8 @@ async function onRuntimeInitializedAsync (userOnRuntimeInitialized: (module:Emsc
         runtimeHelpers.nativeExit = nativeExit;
         runtimeHelpers.nativeAbort = nativeAbort;
 
+        if (WasmCoopThreads) init_coop_threads();
+
         const mark = startMeasure();
         // signal this stage, this will allow pending assets to allocate memory
         runtimeHelpers.beforeOnRuntimeInitialized.promise_control.resolve();
@@ -266,20 +269,27 @@ async function onRuntimeInitializedAsync (userOnRuntimeInitialized: (module:Emsc
             runtimeHelpers.ioThreadTID = tcwraps.mono_wasm_create_io_thread();
 
             // TODO make UI thread not managed/attached https://github.com/dotnet/runtime/issues/100411
-            tcwraps.mono_wasm_register_ui_thread();
+            if (WasmCoopThreads)
+                await runtimeHelpers.coop.call(monoThreadInfo.pthreadId, "mono_wasm_register_ui_thread");
+            else
+                tcwraps.mono_wasm_register_ui_thread();
             monoThreadInfo.isAttached = true;
             monoThreadInfo.isRegistered = true;
 
             // The UI thread can execute reverse-P/Invoke callbacks (for example via
             // native event bridges), so it must reserve and initialize the jiterpreter
             // table ranges as well.
-            jiterpreter_allocate_tables();
+            // With coop threads there is one function table, and the deputy's start reserved them.
+            if (!WasmCoopThreads) jiterpreter_allocate_tables();
 
             runtimeHelpers.runtimeReady = true;
             update_thread_info();
             bindings_init();
 
-            tcwraps.mono_wasm_init_finalizer_thread();
+            if (WasmCoopThreads)
+                await runtimeHelpers.coop.call(monoThreadInfo.pthreadId, "mono_wasm_init_finalizer_thread");
+            else
+                tcwraps.mono_wasm_init_finalizer_thread();
 
             runtimeHelpers.disableManagedTransition = true;
         } else {
@@ -293,7 +303,9 @@ async function onRuntimeInitializedAsync (userOnRuntimeInitialized: (module:Emsc
 
         await wait_for_all_assets();
 
-        if (WasmEnableThreads) {
+        if (WasmCoopThreads) {
+            runtimeHelpers.proxyGCHandle = await runtimeHelpers.afterDeputyReady.promise;
+        } else if (WasmEnableThreads) {
             runtimeHelpers.deputyWorker.thread!.postMessageToWorker({
                 type:"deputyThread",
                 cmd: MainToWorkerMessageType.allAssetsLoaded,
@@ -450,18 +462,23 @@ async function ensureUsedWasmFeatures () {
     runtimeHelpers.featureWasmFinalEh = await exceptions;
 }
 
+function apply_environment_variables (): { [key: string]: string } {
+    const environmentVariables = runtimeHelpers.config.environmentVariables || {};
+    for (const k in environmentVariables) {
+        const v = environmentVariables![k];
+        if (typeof (v) === "string")
+            mono_wasm_setenv(k, v);
+        else
+            throw new Error(`Expected environment variable '${k}' to be a string but it was ${typeof v}: '${v}'`);
+    }
+    return environmentVariables;
+}
+
 export async function start_runtime () {
     try {
         const mark = startMeasure();
-        const environmentVariables = runtimeHelpers.config.environmentVariables || {};
         mono_log_debug("Initializing mono runtime");
-        for (const k in environmentVariables) {
-            const v = environmentVariables![k];
-            if (typeof (v) === "string")
-                mono_wasm_setenv(k, v);
-            else
-                throw new Error(`Expected environment variable '${k}' to be a string but it was ${typeof v}: '${v}'`);
-        }
+        const environmentVariables = apply_environment_variables();
         // with threads, main parsed them before creating this (the deputy) thread
         if (!WasmEnableThreads && runtimeHelpers.config.runtimeOptions)
             mono_wasm_set_runtime_options(runtimeHelpers.config.runtimeOptions);
@@ -525,62 +542,80 @@ async function maybeSaveInterpPgoTable () {
     await interp_pgo_save_data();
 }
 
+// allocates mono_wasm_load_runtime's arguments; the caller frees the buffers
+function load_runtime_arguments (): { args: [number, number, CharPtrPtr, CharPtrPtr], buffers: VoidPtr[] } {
+    let debugLevel = runtimeHelpers.config.debugLevel;
+    if (debugLevel == undefined) {
+        debugLevel = 0;
+        if (runtimeHelpers.config.debugLevel) {
+            debugLevel = 0 + debugLevel;
+        }
+    }
+    if (!loaderHelpers.isDebuggingSupported() || !(runtimeHelpers.config.resources!.corePdb || runtimeHelpers.config.resources!.pdb)) {
+        debugLevel = 0;
+    }
+
+    const runtimeConfigProperties = new Map<string, string>();
+    if (runtimeHelpers.config.runtimeConfig?.runtimeOptions?.configProperties) {
+        for (const [key, value] of Object.entries(runtimeHelpers.config.runtimeConfig?.runtimeOptions?.configProperties)) {
+            runtimeConfigProperties.set(key, "" + value);
+        }
+    }
+    runtimeConfigProperties.set("APP_CONTEXT_BASE_DIRECTORY", "/");
+    runtimeConfigProperties.set("RUNTIME_IDENTIFIER", "browser-wasm");
+    const propertyCount = runtimeConfigProperties.size;
+
+    const buffers:VoidPtr[] = [];
+    const appctx_keys = malloc(4 * runtimeConfigProperties.size) as any as CharPtrPtr;
+    const appctx_values = malloc(4 * runtimeConfigProperties.size) as any as CharPtrPtr;
+    buffers.push(appctx_keys as any);
+    buffers.push(appctx_values as any);
+
+    let position = 0;
+    for (const [key, value] of runtimeConfigProperties.entries()) {
+        const keyPtr = stringToUTF8Ptr(key);
+        const valuePtr = stringToUTF8Ptr(value);
+        setU32((appctx_keys as any) + (position * 4), keyPtr);
+        setU32((appctx_values as any) + (position * 4), valuePtr);
+        position++;
+        buffers.push(keyPtr as any);
+        buffers.push(valuePtr as any);
+    }
+    return { args: [debugLevel, propertyCount, appctx_keys, appctx_values], buffers };
+}
+
 export function mono_wasm_load_runtime (): void {
     mono_log_debug("mono_wasm_load_runtime");
     try {
         const mark = startMeasure();
-        let debugLevel = runtimeHelpers.config.debugLevel;
-        if (debugLevel == undefined) {
-            debugLevel = 0;
-            if (runtimeHelpers.config.debugLevel) {
-                debugLevel = 0 + debugLevel;
-            }
-        }
-        if (!loaderHelpers.isDebuggingSupported() || !(runtimeHelpers.config.resources!.corePdb || runtimeHelpers.config.resources!.pdb)) {
-            debugLevel = 0;
-        }
-
-        const runtimeConfigProperties = new Map<string, string>();
-        if (runtimeHelpers.config.runtimeConfig?.runtimeOptions?.configProperties) {
-            for (const [key, value] of Object.entries(runtimeHelpers.config.runtimeConfig?.runtimeOptions?.configProperties)) {
-                runtimeConfigProperties.set(key, "" + value);
-            }
-        }
-        runtimeConfigProperties.set("APP_CONTEXT_BASE_DIRECTORY", "/");
-        runtimeConfigProperties.set("RUNTIME_IDENTIFIER", "browser-wasm");
-        const propertyCount = runtimeConfigProperties.size;
-
-        const buffers:VoidPtr[] = [];
-        const appctx_keys = malloc(4 * runtimeConfigProperties.size) as any as CharPtrPtr;
-        const appctx_values = malloc(4 * runtimeConfigProperties.size) as any as CharPtrPtr;
-        buffers.push(appctx_keys as any);
-        buffers.push(appctx_values as any);
-
-        let position = 0;
-        for (const [key, value] of runtimeConfigProperties.entries()) {
-            const keyPtr = stringToUTF8Ptr(key);
-            const valuePtr = stringToUTF8Ptr(value);
-            setU32((appctx_keys as any) + (position * 4), keyPtr);
-            setU32((appctx_values as any) + (position * 4), valuePtr);
-            position++;
-            buffers.push(keyPtr as any);
-            buffers.push(valuePtr as any);
-        }
-
-        cwraps.mono_wasm_load_runtime(debugLevel, propertyCount, appctx_keys, appctx_values);
-
-        // free the buffers
+        const { args, buffers } = load_runtime_arguments();
+        cwraps.mono_wasm_load_runtime(...args);
         for (const buffer of buffers) {
             Module._free(buffer);
         }
-
         endMeasure(mark, MeasuredBlock.loadRuntime);
-
     } catch (err: any) {
         mono_log_error("mono_wasm_load_runtime () failed", err);
         loaderHelpers.mono_exit(1, err);
         throw err;
     }
+}
+
+// start_runtime for coop threads: what can block runs as the deputy through coop.call, the rest in between
+export async function start_runtime_coop (): Promise<void> {
+    const coop = runtimeHelpers.coop, deputy = runtimeHelpers.managedThreadTID;
+    apply_environment_variables();
+    const { args, buffers } = load_runtime_arguments();
+    await coop.call(deputy, "mono_wasm_load_runtime", ...args);
+    for (const buffer of buffers) {
+        Module._free(buffer);
+    }
+    coop.sync(deputy, () => {
+        jiterpreter_allocate_tables();
+        bindings_init();
+    });
+    runtimeHelpers.runtimeReady = true;
+    runtimeHelpers.afterMonoStarted.promise_control.resolve();
 }
 
 export function bindings_init (): void {

@@ -12,6 +12,7 @@
 #include <mono/utils/mono-threads-debug.h>
 #include <mono/utils/mono-threads-coop.h>
 #include <mono/utils/checked-build.h>
+#include <mono/utils/mono-wasm-coop.h>
 
 #include <glib.h>
 
@@ -22,6 +23,7 @@
 #include <emscripten.h>
 #ifndef DISABLE_THREADS
 #include <emscripten/threading.h>
+#include <sched.h>
 #include <mono/metadata/threads-types.h>
 #endif
 
@@ -168,6 +170,10 @@ mono_native_thread_join (MonoNativeThreadId tid)
 gboolean
 mono_threads_platform_yield (void)
 {
+#if MONO_WASM_REALM_SHARED
+	/* whoever this waits for runs only if this thread lets it */
+	sched_yield ();
+#endif
 	return TRUE;
 }
 

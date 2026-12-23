@@ -9,6 +9,8 @@
       - MonoVerboseBuild - enable verbose build
       - MonoThreadSuspend - coop,hybrid,preemptive - default thread suspend mode
       - WasmEnableThreads - build runtime with threading support for wasm
+      - WasmCoopThreads - with WasmEnableThreads: every thread is a JSPI coroutine in one JavaScript realm, so the page needs
+                          no cross-origin isolation (src/mono/mono/utils/mono-wasm-coop.c). The app links with -sJSPI.
   -->
 
   <PropertyGroup>
@@ -353,6 +355,8 @@
       <_MonoCFLAGS Condition="'$(WasmEnableThreads)' == 'true'" Include="-D_GNU_SOURCE=1" />
       <_MonoCXXFLAGS Condition="'$(WasmEnableThreads)' == 'true'" Include="-pthread"/>
       <_MonoCXXFLAGS Condition="'$(WasmEnableThreads)' == 'true'" Include="-D_GNU_SOURCE=1" />
+      <_MonoCFLAGS Condition="'$(WasmCoopThreads)' == 'true'" Include="-DMONO_WASM_COOP_THREADS=1" />
+      <_MonoCXXFLAGS Condition="'$(WasmCoopThreads)' == 'true'" Include="-DMONO_WASM_COOP_THREADS=1" />
     </ItemGroup>
     <!-- Browser specific options -->
     <ItemGroup Condition="'$(TargetsBrowser)' == 'true'">

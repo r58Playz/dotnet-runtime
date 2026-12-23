@@ -128,6 +128,8 @@ set(utils_common_sources
     mono-threads-aix.c
     mono-threads-wasm.h
     mono-threads-wasm.c
+    mono-wasm-coop.h
+    mono-wasm-coop.c
     mono-threads-sunos.c
     mono-threads.h
     mono-threads-debug.h

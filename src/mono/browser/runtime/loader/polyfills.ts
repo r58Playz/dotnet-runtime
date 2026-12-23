@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 import WasmEnableThreads from "consts:wasmEnableThreads";
+import WasmCoopThreads from "consts:wasmCoopThreads";
 
 import type { DotnetModuleInternal } from "../types/internal";
 import { ENVIRONMENT_IS_NODE, ENVIRONMENT_IS_SHELL, loaderHelpers, ENVIRONMENT_IS_WEB, mono_assert } from "./globals";
@@ -29,6 +30,14 @@ export function verifyEnvironment () {
     }
     if (WasmEnableThreads) {
         mono_assert(!ENVIRONMENT_IS_SHELL && !ENVIRONMENT_IS_NODE, "This build of dotnet is multi-threaded, it doesn't support shell environments like V8 or NodeJS.");
+        if (WasmCoopThreads) {
+            mono_assert(typeof (WebAssembly as any).Suspending === "function", "This browser/engine doesn't support WebAssembly JSPI. Please use a modern version.");
+            // A page that is not cross-origin isolated has shared memories and no name for their buffers. Only posting one
+            // to another agent is refused, and with one realm nothing does.
+            if (globalThis.SharedArrayBuffer === undefined) {
+                (globalThis as any).SharedArrayBuffer = new WebAssembly.Memory({ initial: 0, maximum: 1, shared: true }).buffer.constructor;
+            }
+        }
         mono_assert(globalThis.SharedArrayBuffer !== undefined, "SharedArrayBuffer is not enabled on this page. Please use a modern browser and set Cross-Origin-Opener-Policy and Cross-Origin-Embedder-Policy http headers.");
         mono_assert(typeof globalThis.EventTarget === "function", "This browser/engine doesn't support EventTarget API. Please use a modern version. See also https://learn.microsoft.com/aspnet/core/blazor/supported-platforms");
     }

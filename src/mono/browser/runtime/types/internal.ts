@@ -200,6 +200,7 @@ export type RuntimeHelpers = {
     nativeAbort: (reason: any) => void,
     subtle: SubtleCrypto | null,
     updateMemoryViews: () => void
+    coop: CoopThreads,
     getMemory(): WebAssembly.Memory,
     getWasmIndirectFunctionTable(): WebAssembly.Table,
     runtimeReady: boolean,
@@ -276,6 +277,17 @@ export function is_nullish<T> (value: T | null | undefined): value is null | und
 }
 
 // these are values from the last re-link with emcc/workload
+// $Coop of es6/dotnet.es6.coop.lib.js, as dotnet.runtime.js uses it (pthreads/coop.ts)
+export interface CoopThreads {
+    main: PThreadPtr,
+    threads: Map<PThreadPtr, { tid: PThreadPtr, name: string, busy: number }>,
+    failed?: (error: any) => void,
+    init(): void,
+    call(tid: PThreadPtr, name: string, ...args: any[]): Promise<any>,
+    sync<T>(tid: PThreadPtr, fn: () => T): T,
+    stats(): any,
+}
+
 export type EmscriptenBuildOptions = {
     wasmEnableSIMD: boolean,
     wasmEnableEH: boolean,
@@ -295,6 +307,7 @@ export type EmscriptenInternals = {
     getMemory(): WebAssembly.Memory,
     getWasmIndirectFunctionTable(): WebAssembly.Table,
     updateMemoryViews: () => void,
+    coop?: CoopThreads,
 };
 export type GlobalObjects = {
     mono: any,

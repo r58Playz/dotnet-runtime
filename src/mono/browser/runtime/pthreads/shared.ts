@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 import WasmEnableThreads from "consts:wasmEnableThreads";
+import WasmCoopThreads from "consts:wasmCoopThreads";
 
 import type { GCHandle, MonoThreadMessage, PThreadInfo, PThreadPtr } from "../types/internal";
 
@@ -10,6 +11,7 @@ import { set_thread_prefix } from "../logging";
 import { monoMessageSymbol, PThreadPtrNull, WorkerToMainMessageType } from "../types/internal";
 import { threads_c_functions as tcwraps } from "../cwraps";
 import { forceThreadMemoryViewRefresh } from "../memory";
+import { pump_synchronization_context_coop } from "./coop";
 
 // A duplicate in loader/assets.ts
 export const worker_empty_prefix = "          -    ";
@@ -85,6 +87,10 @@ export function exec_synchronization_context_pump (): void {
 
 export function mono_wasm_schedule_synchronization_context (): void {
     if (!WasmEnableThreads) return;
+    if (WasmCoopThreads) {
+        pump_synchronization_context_coop(tcwraps.pthread_self());
+        return;
+    }
     Module.safeSetTimeout(exec_synchronization_context_pump, 0);
 }
 

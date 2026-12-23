@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 import WasmEnableThreads from "consts:wasmEnableThreads";
+import WasmCoopThreads from "consts:wasmCoopThreads";
 import BuildConfiguration from "consts:configuration";
 
 import { mono_log_error, mono_log_info } from "../logging";
@@ -9,10 +10,11 @@ import { monoThreadInfo, postMessageToMain, update_thread_info } from "./shared"
 import { Module, loaderHelpers } from "../globals";
 import { WorkerToMainMessageType } from "../types/internal";
 import { threads_c_functions as tcwraps } from "../cwraps";
+import { start_io_thread_coop } from "./coop";
 
 export function mono_wasm_start_io_thread_async () {
     if (!WasmEnableThreads) return;
-
+    if (WasmCoopThreads) start_io_thread_coop();
 
     if (BuildConfiguration === "Debug" && globalThis.setInterval) globalThis.setInterval(() => {
         mono_log_info("I/O thread is alive!");

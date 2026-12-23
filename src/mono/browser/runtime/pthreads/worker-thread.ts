@@ -4,6 +4,7 @@
 /// <reference lib="webworker" />
 
 import WasmEnableThreads from "consts:wasmEnableThreads";
+import WasmCoopThreads from "consts:wasmCoopThreads";
 
 import { ENVIRONMENT_IS_PTHREAD, Module, loaderHelpers, mono_assert, runtimeHelpers } from "../globals";
 import { PThreadSelf, monoThreadInfo, postMessageToMain, update_thread_info } from "./shared";
@@ -22,6 +23,7 @@ import { forceThreadMemoryViewRefresh } from "../memory";
 import { threads_c_functions as tcwraps } from "../cwraps";
 import { jiterpreter_allocate_tables } from "../jiterpreter-support";
 import { mono_jiterp_wasm_jit_worker_reuse } from "../jiterpreter-interp-entry";
+import { name_thread_coop } from "./coop";
 
 // re-export some of the events types
 export {
@@ -130,6 +132,7 @@ export function mono_wasm_pthread_on_pthread_created (): void {
 export function mono_wasm_pthread_on_pthread_registered (pthread_id: PThreadPtr): void {
     if (!WasmEnableThreads) return;
     (pthread_id as any) >>>= 0;
+    if (WasmCoopThreads) return;
     try {
         mono_assert(monoThreadInfo !== null && monoThreadInfo.pthreadId == pthread_id, "expected monoThreadInfo to be set already when registering");
         monoThreadInfo.isRegistered = true;
@@ -150,6 +153,10 @@ export function mono_wasm_pthread_on_pthread_registered (pthread_id: PThreadPtr)
 export function mono_wasm_pthread_on_pthread_attached (pthread_id: PThreadPtr, thread_name: CharPtr, background_thread: number, threadpool_thread: number, external_eventloop: number, debugger_thread: number): void {
     if (!WasmEnableThreads) return;
     (pthread_id as any) >>>= 0;
+    if (WasmCoopThreads) {
+        name_thread_coop(pthread_id, thread_name);
+        return;
+    }
     try {
         mono_assert(monoThreadInfo !== null && monoThreadInfo.pthreadId == pthread_id, "expected monoThreadInfo to be set already when attaching");
 
@@ -193,6 +200,7 @@ export function mono_wasm_pthread_set_name (name: CharPtr): void {
 export function mono_wasm_pthread_on_pthread_unregistered (pthread_id: PThreadPtr): void {
     if (!WasmEnableThreads) return;
     (pthread_id as any) >>>= 0;
+    if (WasmCoopThreads) return;
     try {
         mono_assert(pthread_id === monoThreadInfo.pthreadId, "expected pthread_id to match when un-registering");
         postRunWorker();

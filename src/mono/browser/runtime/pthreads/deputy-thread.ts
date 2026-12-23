@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 import WasmEnableThreads from "consts:wasmEnableThreads";
+import WasmCoopThreads from "consts:wasmCoopThreads";
 import BuildConfiguration from "consts:configuration";
 
 import { mono_log_error, mono_log_info } from "../logging";
@@ -12,9 +13,11 @@ import { MainToWorkerMessageType, WorkerToMainMessageType } from "../types/inter
 import { forceThreadMemoryViewRefresh } from "../memory";
 import { install_main_synchronization_context } from "../managed-exports";
 import { pthread_self } from "./worker-thread";
+import { start_deputy_coop } from "./coop";
 
 export function mono_wasm_start_deputy_thread_async () {
     if (!WasmEnableThreads) return;
+    if (WasmCoopThreads) start_deputy_coop();
 
     if (BuildConfiguration === "Debug" && globalThis.setInterval) globalThis.setInterval(() => {
         mono_log_info("Deputy thread is alive!");

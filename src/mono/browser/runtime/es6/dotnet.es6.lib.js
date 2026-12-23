@@ -43,6 +43,9 @@ function setup(emscriptenBuildOptions) {
         updateMemoryViews,
         getMemory: () => { return wasmMemory; },
         getWasmIndirectFunctionTable: () => { return wasmTable; },
+        #if JSPI && PTHREADS
+        coop: Coop,
+        #endif
     }, emscriptenBuildOptions);
 
     #if PTHREADS
@@ -96,6 +99,9 @@ function injectDependencies() {
     // dependencies. Since emscripten 4, $wasmTable is a library alias emitted only on demand; without this it is
     // present only because addFunction happens to be exported.
     DotnetSupportLib["$DOTNET__deps"] = ["$wasmTable"];
+    #if JSPI && PTHREADS
+    DotnetSupportLib["$DOTNET__deps"].push("$Coop"); // dotnet.es6.coop.lib.js
+    #endif
 
     autoAddDeps(DotnetSupportLib, "$DOTNET");
     mergeInto(LibraryManager.library, DotnetSupportLib);

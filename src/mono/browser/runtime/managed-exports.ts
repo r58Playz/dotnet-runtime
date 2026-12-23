@@ -239,6 +239,31 @@ export function get_managed_stack_trace (exception_gc_handle: GCHandle) {
     }
 }
 
+function set_synchronization_context_args (args: JSMarshalerArguments, jsThreadBlockingMode: JSThreadBlockingMode): void {
+    _zero_region(args as any, JavaScriptMarshalerArgSize * 4);
+    const arg1 = get_arg(args, 2);
+    const arg2 = get_arg(args, 3);
+    set_arg_intptr(arg1, mono_wasm_main_thread_ptr() as any);
+
+    // sync with JSHostImplementation.Types.cs
+    switch (jsThreadBlockingMode) {
+        case JSThreadBlockingMode.PreventSynchronousJSExport:
+            set_arg_i32(arg2, 0);
+            break;
+        case JSThreadBlockingMode.ThrowWhenBlockingWait:
+            set_arg_i32(arg2, 1);
+            break;
+        case JSThreadBlockingMode.WarnWhenBlockingWait:
+            set_arg_i32(arg2, 2);
+            break;
+        case JSThreadBlockingMode.DangerousAllowBlockingWait:
+            set_arg_i32(arg2, 100);
+            break;
+        default:
+            throw new Error("Invalid jsThreadBlockingMode");
+    }
+}
+
 // GCHandle InstallMainSynchronizationContext(nint jsNativeTID, JSThreadBlockingMode jsThreadBlockingMode)
 export function install_main_synchronization_context (jsThreadBlockingMode: JSThreadBlockingMode): GCHandle {
     if (!WasmEnableThreads) return GCHandleNull;
@@ -246,32 +271,9 @@ export function install_main_synchronization_context (jsThreadBlockingMode: JSTh
 
     try {
         // this block is like alloc_stack_frame() but without set_args_context()
-        const bytes = JavaScriptMarshalerArgSize * 4;
-        const args = Module.stackAlloc(bytes) as any;
-        _zero_region(args, bytes);
-
+        const args = Module.stackAlloc(JavaScriptMarshalerArgSize * 4) as any;
+        set_synchronization_context_args(args, jsThreadBlockingMode);
         const res = get_arg(args, 1);
-        const arg1 = get_arg(args, 2);
-        const arg2 = get_arg(args, 3);
-        set_arg_intptr(arg1, mono_wasm_main_thread_ptr() as any);
-
-        // sync with JSHostImplementation.Types.cs
-        switch (jsThreadBlockingMode) {
-            case JSThreadBlockingMode.PreventSynchronousJSExport:
-                set_arg_i32(arg2, 0);
-                break;
-            case JSThreadBlockingMode.ThrowWhenBlockingWait:
-                set_arg_i32(arg2, 1);
-                break;
-            case JSThreadBlockingMode.WarnWhenBlockingWait:
-                set_arg_i32(arg2, 2);
-                break;
-            case JSThreadBlockingMode.DangerousAllowBlockingWait:
-                set_arg_i32(arg2, 100);
-                break;
-            default:
-                throw new Error("Invalid jsThreadBlockingMode");
-        }
 
         // this block is like invoke_sync_jsexport() but without assert_js_interop()
         cwraps.mono_wasm_invoke_jsexport(managedExports.InstallMainSynchronizationContext!, args);
@@ -283,6 +285,22 @@ export function install_main_synchronization_context (jsThreadBlockingMode: JSTh
     } catch (e) {
         mono_log_error("install_main_synchronization_context failed", e);
         throw e;
+    }
+}
+
+// the same for coop threads: C# may block the managed thread while it runs, so the arguments cannot be on this stack
+export async function install_main_synchronization_context_async (jsThreadBlockingMode: JSThreadBlockingMode): Promise<GCHandle> {
+    assert_c_interop();
+    const args = malloc(JavaScriptMarshalerArgSize * 4) as any;
+    try {
+        set_synchronization_context_args(args, jsThreadBlockingMode);
+        await runtimeHelpers.coop.call(runtimeHelpers.managedThreadTID, "mono_wasm_invoke_jsexport", managedExports.InstallMainSynchronizationContext!, args);
+        if (is_args_exception(args)) {
+            throw marshal_exception_to_js(get_arg(args, 0));
+        }
+        return get_arg_gc_handle(get_arg(args, 1)) as any;
+    } finally {
+        Module._free(args);
     }
 }
 

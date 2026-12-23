@@ -44,6 +44,7 @@ export function passEmscriptenInternals (internals: EmscriptenInternals, emscrip
     runtimeHelpers.getMemory = internals.getMemory;
     runtimeHelpers.getWasmIndirectFunctionTable = internals.getWasmIndirectFunctionTable;
     runtimeHelpers.updateMemoryViews = internals.updateMemoryViews;
+    runtimeHelpers.coop = internals.coop!;
 }
 
 // NOTE: this is called AFTER the config is loaded

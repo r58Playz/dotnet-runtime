@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 import WasmEnableThreads from "consts:wasmEnableThreads";
+import WasmCoopThreads from "consts:wasmCoopThreads";
 import BuildConfiguration from "consts:configuration";
 
 import { } from "../globals";
@@ -10,6 +11,7 @@ import { Module, ENVIRONMENT_IS_WORKER, createPromiseController, loaderHelpers, 
 import { PThreadLibrary, MainToWorkerMessageType, MonoThreadMessage, PThreadInfo, PThreadPtr, PThreadPtrNull, PThreadWorker, PromiseController, Thread, WorkerToMainMessageType, monoMessageSymbol } from "../types/internal";
 import { mono_log_info, mono_log_debug, mono_log_warn } from "../logging";
 import { threads_c_functions as tcwraps } from "../cwraps";
+import { dump_threads_coop } from "./coop";
 
 const threadPromises: Map<PThreadPtr, PromiseController<Thread>[]> = new Map();
 
@@ -139,7 +141,7 @@ function monoWorkerMessageHandler (worker: PThreadWorker, wasmModule: WebAssembl
 }
 
 export async function populateEmscriptenPool (): Promise<void> {
-    if (!WasmEnableThreads) return;
+    if (!WasmEnableThreads || WasmCoopThreads) return;
     const unused = getUnusedWorkerPool();
     const loadingWorkers = await loaderHelpers.loadingWorkers.promise;
     for (const worker of loadingWorkers) {
@@ -158,6 +160,8 @@ export async function mono_wasm_init_threads () {
     monoThreadInfo.isRunning = true;
     monoThreadInfo.workerNumber = 0;
     update_thread_info();
+
+    if (WasmCoopThreads) return;
 
     // wait until all workers in the pool are loaded - ready to be used as pthread synchronously
     const workers = getUnusedWorkerPool();
@@ -182,6 +186,10 @@ export function postCancelThreads () {
 
 export function mono_wasm_dump_threads (): void {
     if (!WasmEnableThreads) return;
+    if (WasmCoopThreads) {
+        dump_threads_coop();
+        return;
+    }
     mono_log_info("Dumping web worker info as seen by UI thread, it could be stale: ");
     const emptyInfo: PThreadInfo = {
         workerNumber: -1,
@@ -215,7 +223,7 @@ export function mono_wasm_dump_threads (): void {
 }
 
 export function replaceEmscriptenPThreadUI (modulePThread: PThreadLibrary): void {
-    if (!WasmEnableThreads) return;
+    if (!WasmEnableThreads || WasmCoopThreads) return;
 
     const originalLoadWasmModuleToWorker = modulePThread.loadWasmModuleToWorker;
     const originalReturnWorkerToPool = modulePThread.returnWorkerToPool;
