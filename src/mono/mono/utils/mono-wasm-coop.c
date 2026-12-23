@@ -33,6 +33,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <emscripten.h>
 #include <emscripten/stack.h>
 #include <emscripten/threading.h>
@@ -371,6 +372,13 @@ mono_wasm_coop_poll_slow (void)
 	MONO_EXIT_GC_SAFE;
 }
 
+/* the library's own is a suspending import */
+void
+emscripten_sleep (unsigned int ms)
+{
+	usleep (ms * 1000);
+}
+
 /* ---- the pump's half (called from JavaScript with no wasm on the stack) ---- */
 
 EMSCRIPTEN_KEEPALIVE void
@@ -487,6 +495,12 @@ EMSCRIPTEN_KEEPALIVE pthread_t
 mono_wasm_coop_ui_thread (void)
 {
 	return emscripten_main_runtime_thread_id ();
+}
+
+EMSCRIPTEN_KEEPALIVE pthread_t
+mono_wasm_coop_self (void)
+{
+	return pthread_self ();
 }
 
 EMSCRIPTEN_KEEPALIVE void *

@@ -13,7 +13,17 @@
 #if JSPI && PTHREADS
 addToLibrary({
     // Every export it calls is an EMSCRIPTEN_KEEPALIVE of the C half: the linker cannot see a name read off wasmExports.
-    $Coop__deps: ["emscripten_get_now", "$ExitStatus", "malloc"],
+    $Coop__deps: ["emscripten_get_now", "emscripten_futex_wake", "$ExitStatus", "$Asyncify", "malloc"],
+    // coop_park is the one import that may suspend. emscripten would wrap every library function marked __async: a stack that
+    // one of those suspended leaves the CPU without the scheduler, its registers still loaded. They are plain imports here,
+    // and tell whoever waits for them that they are done as they do for a thread: a proxy context, a futex, Coop.finish.
+    $Coop__postset: `Asyncify.instrumentWasmImports = (imports) => {
+        for (const x in imports) {
+            if (imports[x] === _coop_park) imports[x] = new WebAssembly.Suspending(_coop_park);
+            else if (/^_wasmfs_(opfs|jsimpl_async)_/.test(x)) imports[x] = Coop.owned(imports[x]);
+        }
+        return imports;
+    };`,
     $Coop: {
         resume: [],             // by activity: the resolver of its park, or what starts it
         threads: new Map(),     // by pthread_t: { tid, stack, size, tls, busy, mail, name, dead }
@@ -24,6 +34,7 @@ addToLibrary({
         timer: null,
         timerAt: 0,
         channel: null,
+        owner: new Map(),       // of a proxied call in progress: the thread it was proxied to
         spare: [],              // stacks for the UI thread's second activity and up
         ui: 0,                  // the UI thread's own stack is in use by an activity
 
@@ -32,6 +43,14 @@ addToLibrary({
             Coop.main = x["mono_wasm_coop_ui_thread"]();
             x["mono_wasm_coop_init"](0);
             Coop.threads.set(Coop.main, { tid: Coop.main, stack: 0, size: 0, tls: x["mono_wasm_coop_ui_tls"](), busy: 0, mail: false, name: "UI" });
+            if (typeof _emscripten_proxy_finish !== "undefined") {
+                const finish = _emscripten_proxy_finish;
+                _emscripten_proxy_finish = (ctx) => {
+                    const tid = Coop.owner.get(ctx);
+                    Coop.owner.delete(ctx);
+                    if (tid === undefined || tid === x["mono_wasm_coop_self"]()) finish(ctx); else Coop.sync(tid, () => finish(ctx));
+                };
+            }
             Coop.channel = new MessageChannel();
             Coop.channel.port1.onmessage = () => { Coop.scheduled = false; Coop.pump(true); };
         },
@@ -77,7 +96,8 @@ addToLibrary({
         },
 
         // Starts `run`, which calls one promising export, as an activity of thread t. ready: it waits its turn.
-        spawn(t, run) {
+        // on: the UI thread's activity gets this { top, size } for a stack
+        spawn(t, run, on) {
             const x = wasmExports, id = x["mono_wasm_coop_activity_new"]();
             let stack = t.stack, size = t.size, own = false, spare = 0;
             t.busy++;
@@ -97,7 +117,10 @@ addToLibrary({
                 Coop.pump(false);
             };
             Coop.resume[id] = () => {
-                if (t.tid === Coop.main) {
+                if (on) {
+                    stack = on.top;
+                    size = on.size;
+                } else if (t.tid === Coop.main) {
                     if (!Coop.ui) {
                         own = true;
                         Coop.ui = id;
@@ -133,6 +156,25 @@ addToLibrary({
                 const go = () => Coop.spawn(t, () => Coop.promising(name)(...args).then(resolve, (e) => { reject(e); throw e; }));
                 if (t.busy && t.tid !== Coop.main) (t.calls ||= []).push(go); else go();
             });
+        },
+        // The same on the UI thread and a stack the caller owns, which no two activities may be on at once.
+        callOn(on, name, ...args) {
+            return new Promise((resolve, reject) => {
+                Coop.spawn(Coop.threads.get(Coop.main), () => Coop.promising(name)(...args).then(resolve, (e) => { reject(e); throw e; }), on);
+            });
+        },
+        // For JavaScript that answers a blocked wasm caller later, struct { volatile int32_t done, result; }: the caller waits
+        // for `done` with emscripten_futex_wait.
+        finish(op, result) {
+            HEAP32[(op + 4) >> 2] = result;
+            HEAP32[op >> 2] = 1;
+            _emscripten_futex_wake(op, 1);
+        },
+        // f(ctx, ...) answers a call proxied to the running thread, and calls _emscripten_proxy_finish(ctx) later, from the
+        // event loop. That unlinks ctx, which is on the caller's stack, from a list the thread has in a pthread key: as the
+        // UI thread it would leave the list pointing into a stack that has moved on.
+        owned(f) {
+            return (ctx, ...rest) => { Coop.owner.set(ctx, wasmExports["mono_wasm_coop_self"]()); return f(ctx, ...rest); };
         },
         // JavaScript run as thread tid between two activities: it may call into wasm but must not block.
         sync(tid, fn) {
@@ -192,5 +234,12 @@ addToLibrary({
     _emscripten_notify_mailbox_postmessage__deps: ["$Coop"],
     _emscripten_notify_mailbox_postmessage: (target, current) => Coop.mail(target),
     _emscripten_thread_mailbox_await: (tid) => {},
+
+    // ---- what would go around the scheduler ----
+    // A library that asks sleeps through asyncify where it can (SDL_Delay, the swap); the answer sends it down its threaded
+    // path. mono-wasm-coop.c has emscripten_sleep for the others.
+    emscripten_has_asyncify: () => 0,
+    // polls the proxy queue in case the main thread is too busy to relay a message; nothing is relayed here
+    _wasmfs_thread_utils_heartbeat: (queue) => {},
 });
 #endif
