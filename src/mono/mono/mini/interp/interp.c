@@ -137,6 +137,25 @@ struct FrameClauseArgs {
 static MONO_NEVER_INLINE void
 mono_interp_exec_method (InterpFrame *frame, ThreadContext *context, FrameClauseArgs *clause_args);
 
+#if HOST_BROWSER
+/*
+ * Zeroes the stretch of the C stack that the frame of mono_interp_exec_method, called next, comes to lie on. Most of that
+ * frame belongs to rare opcodes and is not written while an activation runs, and an activation can last as long as its
+ * thread. The GC scans it conservatively: what an earlier call left there pins the object it happens to point at, which in a
+ * nearly full 32-bit memory any integer does. INTERP_EXEC_FRAME_SIZE covers the static frame (288 bytes at -O2).
+ */
+#define INTERP_EXEC_FRAME_SIZE 320
+static MONO_NEVER_INLINE void
+interp_zero_exec_frame (void)
+{
+	volatile guint64 frame [INTERP_EXEC_FRAME_SIZE / sizeof (guint64)];
+	for (int i = 0; i < INTERP_EXEC_FRAME_SIZE / (int)sizeof (guint64); ++i)
+		frame [i] = 0;
+}
+#else
+#define interp_zero_exec_frame()
+#endif
+
 /*
  * This code synchronizes with interp_mark_stack () using compiler memory barriers.
  */
@@ -428,18 +447,124 @@ set_context (ThreadContext *context)
 	jit_tls->interp_context = context;
 }
 
+static gboolean
+interp_stack_alloc_segment (ThreadContext *context, int i)
+{
+	gsize size = INTERP_STACK_SEGMENT_SIZE (i);
+	guint8 *no_ref_slots = NULL;
+
+	// A bit for every pointer sized slot in the segment
+	if (mono_interp_opt & INTERP_OPT_PRECISE_GC) {
+		no_ref_slots = (guint8*)calloc (1, size / (8 * sizeof (gpointer)));
+		if (!no_ref_slots)
+			return FALSE;
+	}
+	context->segments [i].start = (guchar*)mono_valloc_aligned (size, MINT_STACK_ALIGNMENT, MONO_MMAP_READ | MONO_MMAP_WRITE, MONO_MEM_ACCOUNT_INTERP_STACK);
+	if (!context->segments [i].start) {
+		g_free (no_ref_slots);
+		return FALSE;
+	}
+	context->segments [i].no_ref_slots = no_ref_slots;
+	return TRUE;
+}
+
+static void
+interp_stack_use_segment (ThreadContext *context, int i)
+{
+	context->segment = i;
+	context->segment_start = context->segments [i].start;
+	context->stack_real_end = context->segments [i].start + INTERP_STACK_SEGMENT_SIZE (i);
+	context->stack_end = context->stack_real_end - (i == INTERP_STACK_SEGMENTS - 1 ? INTERP_REDZONE_SIZE : 0);
+}
+
+/*
+ * mono_interp_stack_grow:
+ *
+ *   Moves the stack pointer to the start of the next segment that has room for SIZE bytes. FALSE, and nothing changed: there
+ * is none, or no memory for it. The frames so far stay where they are, there can be pointers into them.
+ */
+gboolean
+mono_interp_stack_grow (ThreadContext *context, gsize size)
+{
+	int i = context->segment + 1;
+
+	while (i < INTERP_STACK_SEGMENTS && size >= INTERP_STACK_SEGMENT_SIZE (i) - (i == INTERP_STACK_SEGMENTS - 1 ? INTERP_REDZONE_SIZE : 0))
+		i++;
+	if (i >= INTERP_STACK_SEGMENTS || (!context->segments [i].start && !interp_stack_alloc_segment (context, i)))
+		return FALSE;
+	context->segments [context->segment].top = context->stack_pointer;
+	for (int skipped = context->segment + 1; skipped < i; ++skipped)
+		context->segments [skipped].top = context->segments [skipped].start;
+	interp_stack_use_segment (context, i);
+	context->stack_pointer = context->segments [i].start;
+	return TRUE;
+}
+
+/*
+ * mono_interp_stack_find_segment:
+ *
+ *   Makes the segment that the stack pointer is in the current one again. The later ones stay allocated for the next time.
+ */
+void
+mono_interp_stack_find_segment (ThreadContext *context)
+{
+	int i = INTERP_STACK_SEGMENTS - 1;
+
+	while (i >= 0 && !(context->segments [i].start && context->stack_pointer >= context->segments [i].start &&
+			context->stack_pointer <= context->segments [i].start + INTERP_STACK_SEGMENT_SIZE (i)))
+		i--;
+	g_assert (i >= 0);
+	interp_stack_use_segment (context, i);
+}
+
+/*
+ * Moves FRAME, which is about to start and does not fit where it is, to the next segment with its arguments, the only thing
+ * in it so far. FALSE: a stack overflow.
+ */
+static MONO_NEVER_INLINE gboolean
+interp_stack_move_frame (ThreadContext *context, InterpFrame *frame, gsize size)
+{
+	guchar *from = (guchar*)frame->stack;
+	/* the arguments are the first of the frame's locals; variable ones come after what the method declares */
+	gsize args = MIN (size + 1024, (gsize)(context->stack_real_end - from));
+
+	context->stack_pointer = from;
+	if (!mono_interp_stack_grow (context, size + 1024)) {
+		/* what runs to handle it finds the redzone */
+		context->stack_pointer = MIN (from + size, context->stack_end);
+		context->stack_end = context->stack_real_end;
+		return FALSE;
+	}
+	memcpy (context->stack_pointer, from, args);
+	frame->stack = (stackval*)context->stack_pointer;
+	context->stack_pointer += size;
+	return TRUE;
+}
+
+/*
+ * Sets the stack pointer to the end of FRAME, which is about to start, has SIZE bytes, and starts in its caller's last ones. That
+ * need not be in the current segment: a caller that runs a finally block for an exception is further out. Can move the frame.
+ */
+static inline gboolean
+interp_stack_push_frame (ThreadContext *context, InterpFrame *frame, gsize size)
+{
+	interp_stack_set_pointer (context, (guchar*)frame->stack);
+	if (G_UNLIKELY ((gsize)(context->stack_end - (guchar*)frame->stack) <= size))
+		return interp_stack_move_frame (context, frame, size);
+	context->stack_pointer = (guchar*)frame->stack + size;
+	return TRUE;
+}
+
 static ThreadContext *
 get_context (void)
 {
 	ThreadContext *context = (ThreadContext *) mono_native_tls_get_value (thread_context_id);
 	if (context == NULL) {
 		context = g_new0 (ThreadContext, 1);
-		context->stack_start = (guchar*)mono_valloc_aligned (INTERP_STACK_SIZE, MINT_STACK_ALIGNMENT, MONO_MMAP_READ | MONO_MMAP_WRITE, MONO_MEM_ACCOUNT_INTERP_STACK);
-		// A bit for every pointer sized slot in the stack. FIXME don't allocate whole bit array
-		if (mono_interp_opt & INTERP_OPT_PRECISE_GC)
-			context->no_ref_slots = (guchar*)mono_valloc (NULL, INTERP_STACK_SIZE / (8 * sizeof (gpointer)), MONO_MMAP_READ | MONO_MMAP_WRITE, MONO_MEM_ACCOUNT_INTERP_STACK);
-		context->stack_end = context->stack_start + INTERP_STACK_SIZE - INTERP_REDZONE_SIZE;
-		context->stack_real_end = context->stack_start + INTERP_STACK_SIZE;
+		if (!interp_stack_alloc_segment (context, 0))
+			g_error ("%s: no memory for the interpreter's stack", __func__);
+		context->stack_start = context->segments [0].start;
+		interp_stack_use_segment (context, 0);
 		/* We reserve a stack slot at the top of the interp stack to make temp objects visible to GC */
 		context->stack_pointer = context->stack_start + MINT_STACK_ALIGNMENT;
 
@@ -464,10 +589,14 @@ interp_free_context (gpointer ctx)
 		set_context (NULL);
 	}
 
-	mono_vfree (context->stack_start, INTERP_STACK_SIZE, MONO_MEM_ACCOUNT_INTERP_STACK);
-	/* Prevent interp_mark_stack from trying to scan the data_stack, before freeing it */
+	/* Prevent interp_mark_stack from trying to scan the stack and the data_stack, before freeing them */
 	context->stack_start = NULL;
 	mono_compiler_barrier ();
+	for (int i = 0; i < INTERP_STACK_SEGMENTS; ++i) {
+		if (context->segments [i].start)
+			mono_vfree (context->segments [i].start, INTERP_STACK_SEGMENT_SIZE (i), MONO_MEM_ACCOUNT_INTERP_STACK);
+		g_free (context->segments [i].no_ref_slots);
+	}
 	frame_data_allocator_free (&context->data_stack);
 	g_free (context);
 }
@@ -1389,10 +1518,10 @@ typedef struct _WjCallProfile {
 
 /* R484: blocks are sized by wj_prof_next_cap, not fixed at WJ_PROF_MAX_SITES. Most callers record one or two sites,
  * and a full 12-site block (~1.4 KB) for each of them was 47 MiB of mempool on the 1.16.1 plateau (R483). With
- * MONO_WASM_JIT_PROF_SMALL the head block holds WJ_PROF_HEAD_SITES, the second completes the first
- * WJ_PROF_MAX_SITES, and later blocks hold WJ_PROF_MAX_SITES -- so a chain still holds exactly
+ * MONO_WASM_JIT_PROF_SMALL the head block holds WJ_PROF_HEAD_SITES, each further one twice what the chain has so far
+ * until WJ_PROF_MAX_SITES are complete (2, 4, 6), and later blocks hold WJ_PROF_MAX_SITES -- so a chain still holds exactly
  * mono_wasm_jit_prof_blocks x WJ_PROF_MAX_SITES sites, appended in the same order and evicted at the same point:
- * the profile the emitter reads is unchanged. The cost is a second block walk for callers with 3-12 sites. */
+ * the profile the emitter reads is unchanged. The cost is a second block walk for callers with 3-12 sites, a third past 6. */
 #define WJ_PROF_HEAD_SITES 2
 
 /* MONO_WASM_JIT_DEVIRT_PROFILE=1: collect the profile above. Default off until the consumer lands.
@@ -1601,7 +1730,7 @@ wj_prof_next_cap (guint32 used_cap)
 	else if (used_cap == 0)
 		want = WJ_PROF_HEAD_SITES;
 	else if (used_cap < WJ_PROF_MAX_SITES)
-		want = WJ_PROF_MAX_SITES - used_cap;   /* complete the first WJ_PROF_MAX_SITES */
+		want = MIN (used_cap * 2, WJ_PROF_MAX_SITES - used_cap);   /* 2, 4, 6: most callers past the first two have three to five */
 	else
 		want = WJ_PROF_MAX_SITES;
 	return MIN (want, total - used_cap);
@@ -2382,6 +2511,10 @@ mono_wasm_jit_prof_predict_delegate (gpointer caller_ptr, MonoMethod *base,
 	nids2 = s->nids; total2 = s->total;
 	if (nids1 != nids2 || total1 != total2 || !best_id || !total1)
 		return FALSE;
+	/* A delegate's target is often a dynamic method, and the profile outlives those: a freed one is no prediction.
+	 * (The caller's callee_perm_unjittable answers "not unjittable" for a dead method, so it does not stop one.) */
+	if (!wj_method_usable_profile ((MonoMethod *) best_id))
+		return FALSE;
 	*out_target = (MonoMethod *) best_id;      /* identity IS the target here */
 	if (out_pct)
 		*out_pct = (guint32) ((guint64) best_c * 100 / total1);
@@ -3030,35 +3163,120 @@ g_static_assert ((sizeof (WjVcallSite) & 7) == 0);
 
 static volatile gint32 wj_vcall_site_count;
 #define WJ_VCALL_SITE_MAX 65536
-static __thread WjLocalVcallPicEntry *wj_vcall_pic;
+/* Both tables are paged. Site ids are global and a thread runs few of the sites, so a flat table cost every busy thread
+ * the whole program's (12 threads of a large modpack: 46 MB). The directory's entry for a page is BIASED: it is the page's
+ * address less the offset its first site has in the whole table, so the emitted code adds the same constant as to a flat
+ * one, after one more load. A wasm address cannot be negative, so sites whose offset is past the start of the heap (more
+ * than a million of them) get no entries: wj_pic_dir_cap. Pages nobody has made share one of zeroes. */
+static __thread guint8 **wj_vcall_pic;
 static __thread gint32 wj_vcall_pic_cap; /* sites, not entries */
 
-/* R502: a per-thread PIC's new capacity, in sites. Site ids are global (up to WJ_VCALL_SITE_MAX) and the PIC is dense up
- * to the highest one the thread has reached, so doubling to the next power of two held up to 2x that in every thread
- * (26.2 world creation: 29 + 18 MiB of vcall + delegate PIC at 41 threads, many at the full 65,536 sites). Grow to the
- * site needed with 1.25x headroom over the old capacity, in 256-site grains. The emitted code reads the pointer and the
- * capacity at each IC site (MONO_WASM_JIT_IC_REMAT, default on), so more frequent moves are safe. */
-static gint32
-wj_pic_grow_cap (gint32 oldcap, guint32 need)
+/* MONO_WASM_JIT_PIC_EARN: whether this thread has missed at sites without a page often enough for a page of `grow` bytes. */
+static gboolean
+wj_pic_earned (guint32 *credit, gsize grow)
 {
-	/* R507 bisection: MONO_WASM_JIT_PIC_DOUBLING=1 restores the pre-R502 growth (256, then doubling). */
-	static int doubling = -1;
-	if (G_UNLIKELY (doubling < 0)) {
-		char *v = g_getenv ("MONO_WASM_JIT_PIC_DOUBLING");
-		doubling = (v && *v == '1') ? 1 : 0;
-		g_free (v);
+	extern int mono_wasm_jit_pic_earn;
+	if (mono_wasm_jit_pic_earn <= 0)
+		return TRUE;
+	*credit += (guint32) mono_wasm_jit_pic_earn;
+	if (*credit < grow)
+		return FALSE;
+	*credit = 0;
+	return TRUE;
+}
+
+/* A page of zeroes: no key is 0, so nothing hits there. The one store into it that can happen is the emitted code's
+ * mid_vt memo, of an entry with no method, which leads to the entry's f-slot, 0, and so to the miss it would have been. */
+static guint8 *
+wj_pic_none (void)
+{
+	static guint8 *none;
+	guint8 *p = (guint8 *) mono_atomic_load_ptr ((volatile gpointer *) &none);
+	if (G_UNLIKELY (!p)) {
+		extern int mono_wasm_jit_vcall_ways;
+		guint8 *n = (guint8 *) g_malloc0 ((gsize) WJ_PIC_PAGE * mono_wasm_jit_vcall_ways * sizeof (WjLocalVcallPicEntry));
+		p = (guint8 *) mono_atomic_cas_ptr ((volatile gpointer *) &none, n, NULL);
+		if (p)
+			g_free (n);
+		else
+			p = n;
 	}
-	if (doubling) {
-		gint32 c = oldcap ? oldcap : 256;
-		while (need > (guint32) c)
-			c *= 2;
-		return c;
+	return p;
+}
+
+/* The capacity, in sites, of a directory that has room for site `need - 1`; 0 if it can have none (see wj_vcall_pic). */
+static gint32
+wj_pic_dir_cap (gint32 cap, guint32 need, gsize page_bytes)
+{
+	guint32 on = (guint32) cap >> WJ_PIC_PAGE_BITS, i = (need - 1) >> WJ_PIC_PAGE_BITS, max = G_MAXINT32 >> WJ_PIC_PAGE_BITS;
+#ifdef HOST_BROWSER
+	extern guint8 __heap_base;
+	max = (guint32) ((gsize) &__heap_base / page_bytes);
+#endif
+	if (i >= max)
+		return 0;
+	return (gint32) (MIN ((MAX (i + 1, on + on / 4) + 63) & ~63u, max) << WJ_PIC_PAGE_BITS);
+}
+
+/* DIR, of capacity CAP, made NCAP. `pre` bytes in front of it are kept (zeroes at first). */
+static guint8 **
+wj_pic_dir_grow (guint8 **dir, gint32 cap, gint32 ncap, gsize page_bytes, gsize pre, const char *tag)
+{
+	extern guint32 mono_wasm_jit_usable_size (const void *p);
+	extern void mono_wasm_jit_free_note (const void *p, guint32 usable, const char *tag);
+	guint8 *none = wj_pic_none ();
+	guint32 i, on = (guint32) cap >> WJ_PIC_PAGE_BITS, n = (guint32) ncap >> WJ_PIC_PAGE_BITS;
+	guint8 *oblk = dir ? (guint8 *) dir - pre : NULL, *blk;
+	guint32 osz = mono_wasm_jit_usable_size (oblk);   /* R471 */
+	blk = (guint8 *) g_realloc (oblk, pre + n * sizeof (guint8 *));
+	if (osz && blk != oblk)
+		mono_wasm_jit_free_note (oblk, osz, tag);
+	if (!dir)
+		memset (blk, 0, pre);
+	dir = (guint8 **) (blk + pre);
+	for (i = on; i < n; ++i)
+		dir [i] = none - i * page_bytes;
+#if HOST_BROWSER
+	{ extern void mono_wasm_jit_thread_state_note (void); mono_wasm_jit_thread_state_note (); }   /* R484 */
+#endif
+	return dir;
+}
+
+/* The page of `site`, made if there is none and the thread has earned it; NULL otherwise. */
+static guint8 *
+wj_pic_page (guint8 **dir, guint32 site, gsize page_bytes, guint32 *credit)
+{
+	guint32 i = site >> WJ_PIC_PAGE_BITS;
+	guint8 *page = dir [i] + i * page_bytes;
+	if (G_LIKELY (page != wj_pic_none ()))
+		return page;
+	if (!wj_pic_earned (credit, page_bytes))
+		return NULL;
+	page = (guint8 *) g_malloc0 (page_bytes);
+	dir [i] = page - i * page_bytes;
+	return page;
+}
+
+static gint64
+wj_pic_free (guint8 **dir, gint32 cap, gsize page_bytes, gsize pre, const char *tag)
+{
+	extern guint32 mono_wasm_jit_usable_size (const void *p);
+	extern void mono_wasm_jit_free_note (const void *p, guint32 usable, const char *tag);
+	extern guint32 mono_wasm_jit_alloc_size (const void *p);   /* the ungated size, for the byte count */
+	guint8 *none = wj_pic_none (), *blk = (guint8 *) dir - pre;
+	guint32 i, n = (guint32) cap >> WJ_PIC_PAGE_BITS;
+	gint64 bytes = mono_wasm_jit_alloc_size (blk);
+	for (i = 0; i < n; ++i) {
+		guint8 *page = dir [i] + i * page_bytes;
+		if (page == none)
+			continue;
+		bytes += mono_wasm_jit_alloc_size (page);
+		mono_wasm_jit_free_note (page, mono_wasm_jit_usable_size (page), tag);
+		g_free (page);
 	}
-	guint32 ncap = MAX (need, (guint32) oldcap + (guint32) oldcap / 4);
-	ncap = (ncap + 255) & ~255u;
-	if (ncap > WJ_VCALL_SITE_MAX)
-		ncap = MAX (need, WJ_VCALL_SITE_MAX);
-	return (gint32) ncap;
+	mono_wasm_jit_free_note (blk, mono_wasm_jit_usable_size (blk), tag);
+	g_free (blk);
+	return bytes;
 }
 
 static inline WjVcallSite *
@@ -3067,8 +3285,8 @@ wj_vcall_site (gpointer ic)
 	return (WjVcallSite *) ((guint8 *) ic - sizeof (WjVcallSite));
 }
 
-/* plan2x F9 (MONO_WASM_JIT_F9 & 1): the megamorphic cache. Lives in a prefix in FRONT of this thread's PIC array, so
- * the emitted probe addresses it from the PIC base it has already loaded -- no new import global. Per thread like the
+/* plan2x F9 (MONO_WASM_JIT_F9 & 1): the megamorphic cache. Lives in a prefix in FRONT of this thread's PIC directory,
+ * so the emitted probe finds it through the import it has -- no new import global. Per thread like the
  * PIC, so every f-slot in it was admitted on this thread (it is written only by the publish, after admission). */
 #define WJ_MCACHE_N 512
 typedef struct { MonoVTable *vt; MonoMethod *base; gint32 fslot; guint32 pad; } WjMcacheEntry;
@@ -3118,56 +3336,41 @@ wj_mcache_put (MonoVTable *vt, MonoMethod *base, gint32 fslot)
 #endif
 }
 
-static WjLocalVcallPicEntry *
-wj_vcall_pic_for_site (gpointer ic, gboolean grow)
+static inline gsize
+wj_vcall_pic_page_bytes (void)
 {
 	extern int mono_wasm_jit_vcall_ways;
+	return (gsize) WJ_PIC_PAGE * mono_wasm_jit_vcall_ways * sizeof (WjLocalVcallPicEntry);
+}
+
+/* A site's entries on this thread, for a site below the capacity; zeroes if it has none. */
+static inline WjLocalVcallPicEntry *
+wj_vcall_pic_at (guint32 site)
+{
+	extern int mono_wasm_jit_vcall_ways;
+	return (WjLocalVcallPicEntry *) wj_vcall_pic [site >> WJ_PIC_PAGE_BITS] + (gsize) site * mono_wasm_jit_vcall_ways;
+}
+
+static WjLocalVcallPicEntry *
+wj_vcall_pic_for_site (gpointer ic)
+{
+	static __thread guint32 credit;
 	WjVcallSite *site = wj_vcall_site (ic);
 	guint32 need = site->site_id + 1;
 	if (G_UNLIKELY (need > (guint32) wj_vcall_pic_cap)) {
-		gint32 oldcap, ncap;
-		gsize oldbytes, nbytes;
-		if (!grow)
+		gint32 ncap = wj_pic_dir_cap (wj_vcall_pic_cap, need, wj_vcall_pic_page_bytes ());
+		if (!ncap)
 			return NULL;
-		oldcap = wj_vcall_pic_cap;
-		ncap = wj_pic_grow_cap (oldcap, need);
-		oldbytes = (gsize) oldcap * mono_wasm_jit_vcall_ways * sizeof (WjLocalVcallPicEntry);
-		nbytes = (gsize) ncap * mono_wasm_jit_vcall_ways * sizeof (WjLocalVcallPicEntry);
-		{
-			/* plan2x F9: the allocation carries the megamorphic cache in front; wj_vcall_pic points past it. The
-			 * prefix size is fixed for the process (the knob is read once), and realloc keeps its contents. */
-			gsize pre = (gsize) mono_wasm_jit_mcache_prefix ();
-			guint8 *oblk = wj_vcall_pic ? (guint8 *) wj_vcall_pic - pre : NULL;
-			extern guint32 mono_wasm_jit_usable_size (const void *p);
-			extern void mono_wasm_jit_free_note (const void *p, guint32 usable, const char *tag);
-			guint32 osz = mono_wasm_jit_usable_size (oblk);   /* R471 */
-			guint8 *blk = (guint8 *) g_realloc (oblk, pre + nbytes);
-			if (osz && blk != oblk)
-				mono_wasm_jit_free_note (oblk, osz, "vcall_pic");
-			if (!wj_vcall_pic)
-				memset (blk, 0, pre);
-			wj_vcall_pic = (WjLocalVcallPicEntry *) (blk + pre);
-#if HOST_BROWSER
-			{ extern void mono_wasm_jit_thread_state_note (void); mono_wasm_jit_thread_state_note (); }   /* R484 */
-#endif
-		}
-		memset ((guint8 *) wj_vcall_pic + oldbytes, 0, nbytes - oldbytes);
+		/* plan2x F9: the allocation carries the megamorphic cache in front; wj_vcall_pic points past it. The
+		 * prefix size is fixed for the process (the knob is read once). */
+		wj_vcall_pic = wj_pic_dir_grow (wj_vcall_pic, wj_vcall_pic_cap, ncap, wj_vcall_pic_page_bytes (), (gsize) mono_wasm_jit_mcache_prefix (), "vcall_pic");
 		/* Publish the pointer before the capacity. Generated wasm reads cap first and only dereferences
 		 * the pointer when the site fits. Both are same-thread accesses; this ordering also makes the
 		 * invariant explicit for a future shared profile reader. */
 		mono_memory_barrier ();
 		wj_vcall_pic_cap = ncap;
 	}
-	{
-		/* Bounds invariant the generated code relies on but cannot check. If this ever fires, the inline
-		 * load at base + site_id*stride would have read past the array -- catching it here names the site
-		 * instead of leaving an opaque wasm trap. */
-		gsize off = (gsize) site->site_id * mono_wasm_jit_vcall_ways;
-		gsize lim = (gsize) wj_vcall_pic_cap * mono_wasm_jit_vcall_ways;
-		if (G_UNLIKELY (!wj_vcall_pic || off + mono_wasm_jit_vcall_ways > lim))
-			return NULL;
-	}
-	return wj_vcall_pic + (gsize) site->site_id * mono_wasm_jit_vcall_ways;
+	return wj_pic_page (wj_vcall_pic, site->site_id, wj_vcall_pic_page_bytes (), &credit) ? wj_vcall_pic_at (site->site_id) : NULL;
 }
 
 /* ================================================================================================== *
@@ -3943,7 +4146,7 @@ static void
 wj_vcall_pic_publish (gpointer ic, MonoVTable *vt, MonoMethod *target, gint32 fslot)
 {
 	extern int mono_wasm_jit_vcall_ways;
-	WjLocalVcallPicEntry *p = wj_vcall_pic_for_site (ic, TRUE);
+	WjLocalVcallPicEntry *p = wj_vcall_pic_for_site (ic);
 	/* THE MISS PATH IS AN OBSERVATION POINT. This is the half of the call profile the interpreter can
 	 * never supply: post-JIT, per-site, target-resolved, and still updating while the compiled code runs.
 	 * It is on the MISS path only, so the PIC hit path is unchanged -- a pure TLS load with no added
@@ -4188,41 +4391,36 @@ g_static_assert (sizeof (WjLocalDelegatePicEntry) == 16);
 extern int mono_wasm_jit_admit (int desc_id);   /* declared locally at several call sites; needed here too */
 extern int mono_wasm_jit_rendezvous_test;      /* MONO_WASM_JIT_RENDEZVOUS_TEST, ships 0 -- see mini-wasm.c */
 
-static __thread WjLocalDelegatePicEntry *wj_delegate_pic;
+static __thread guint8 **wj_delegate_pic;   /* paged, as wj_vcall_pic */
 static __thread gint32 wj_delegate_pic_cap;   /* sites, not entries */
 
-static WjLocalDelegatePicEntry *
-wj_delegate_pic_for_site (gpointer ic, gboolean grow)
+static inline gsize
+wj_delegate_pic_page_bytes (void)
 {
 	extern int mono_wasm_jit_vcall_ways;
+	return (gsize) WJ_PIC_PAGE * mono_wasm_jit_vcall_ways * sizeof (WjLocalDelegatePicEntry);
+}
+
+static WjLocalDelegatePicEntry *
+wj_delegate_pic_for_site (gpointer ic)
+{
+	extern int mono_wasm_jit_vcall_ways;
+	static __thread guint32 credit;
 	WjVcallSite *site = wj_vcall_site (ic);
 	guint32 need = site->site_id + 1;
+	guint8 *page;
 	if (G_UNLIKELY (need > (guint32) wj_delegate_pic_cap)) {
-		gint32 oldcap, ncap;
-		gsize oldbytes, nbytes;
-		if (!grow)
+		gint32 ncap = wj_pic_dir_cap (wj_delegate_pic_cap, need, wj_delegate_pic_page_bytes ());
+		if (!ncap)
 			return NULL;
-		oldcap = wj_delegate_pic_cap;
-		ncap = wj_pic_grow_cap (oldcap, need);
-		oldbytes = (gsize) oldcap * mono_wasm_jit_vcall_ways * sizeof (WjLocalDelegatePicEntry);
-		nbytes = (gsize) ncap * mono_wasm_jit_vcall_ways * sizeof (WjLocalDelegatePicEntry);
-		wj_delegate_pic = (WjLocalDelegatePicEntry *) g_realloc (wj_delegate_pic, nbytes);
-		memset ((guint8 *) wj_delegate_pic + oldbytes, 0, nbytes - oldbytes);
-#if HOST_BROWSER
-		{ extern void mono_wasm_jit_thread_state_note (void); mono_wasm_jit_thread_state_note (); }   /* R484 */
-#endif
+		wj_delegate_pic = wj_pic_dir_grow (wj_delegate_pic, wj_delegate_pic_cap, ncap, wj_delegate_pic_page_bytes (), 0, "delegate_pic");
 		/* Pointer before capacity, same as the vcall PIC: generated code reads cap first and only
 		 * dereferences the pointer for a site the cap admits. */
 		mono_memory_barrier ();
 		wj_delegate_pic_cap = ncap;
 	}
-	{
-		gsize off = (gsize) site->site_id * mono_wasm_jit_vcall_ways;
-		gsize lim = (gsize) wj_delegate_pic_cap * mono_wasm_jit_vcall_ways;
-		if (G_UNLIKELY (!wj_delegate_pic || off + mono_wasm_jit_vcall_ways > lim))
-			return NULL;
-	}
-	return wj_delegate_pic + (gsize) site->site_id * mono_wasm_jit_vcall_ways;
+	page = wj_pic_page (wj_delegate_pic, site->site_id, wj_delegate_pic_page_bytes (), &credit);
+	return page ? (WjLocalDelegatePicEntry *) page + (gsize) (site->site_id & (WJ_PIC_PAGE - 1)) * mono_wasm_jit_vcall_ways : NULL;
 }
 
 /* Publish one recipe for THIS worker. Called only from the miss helper, so it runs at most once per
@@ -4258,7 +4456,7 @@ wj_delegate_pic_publish (gpointer ic, MonoMethod *source, MonoVTable *receiver_v
 #if HOST_BROWSER
 	wj_role_bump (WJR_DG_PUBLISH);
 #endif
-	p = wj_delegate_pic_for_site (ic, TRUE);
+	p = wj_delegate_pic_for_site (ic);
 	if (G_UNLIKELY (!p))
 		return;   /* publishing is a pure optimisation */
 
@@ -4700,8 +4898,10 @@ wasm_jit_compile_publish (InterpMethod *im, MonoWasmJitResult *out, gboolean ree
 			 * is what applies it. */
 #if HOST_BROWSER
 			{ extern void mono_wasm_jit_bytes_forget (const void *bytes); mono_wasm_jit_bytes_forget (r.bytes); }
-#endif
+			{ extern void mono_wasm_jit_bytes_free (void *p); mono_wasm_jit_bytes_free (r.bytes); }
+#else
 			g_free (r.bytes);
+#endif
 			r.bytes = NULL;
 			r.bytes_len = 0;
 			r.e_slot = 0;
@@ -4721,8 +4921,10 @@ wasm_jit_compile_publish (InterpMethod *im, MonoWasmJitResult *out, gboolean ree
 			 * since each attempt also mints a NativeModule + Instance kept alive by the table entry. */
 #if HOST_BROWSER
 			{ extern void mono_wasm_jit_bytes_forget (const void *bytes); mono_wasm_jit_bytes_forget (r.bytes); }   /* R462 */
-#endif
+			{ extern void mono_wasm_jit_bytes_free (void *p); mono_wasm_jit_bytes_free (r.bytes); }
+#else
 			g_free (r.bytes);
+#endif
 			r.bytes = NULL;
 			r.bytes_len = 0;
 			r.e_slot = 0;
@@ -4732,8 +4934,11 @@ wasm_jit_compile_publish (InterpMethod *im, MonoWasmJitResult *out, gboolean ree
 		} else if (br > 0) {
 #if HOST_BROWSER
 			{ extern void mono_wasm_jit_bytes_forget (const void *bytes); mono_wasm_jit_bytes_forget (r.bytes); }   /* R462 */
+			{ extern void mono_wasm_jit_bytes_free (void *p); mono_wasm_jit_bytes_free (r.bytes); }
+#else
+			g_free (r.bytes);
 #endif
-			g_free (r.bytes); /* WebAssembly.Module consumed the temporary standalone bytes synchronously. */
+			/* WebAssembly.Module consumed the temporary standalone bytes synchronously. */
 			r.bytes = batch_bytes;
 			r.bytes_len = batch_len;
 		}
@@ -7665,7 +7870,8 @@ interp_runtime_invoke (MonoMethod *method, void *obj, void **params, MonoObject 
 {
 	ThreadContext *context = get_context ();
 	MonoMethodSignature *sig = mono_method_signature_internal (method);
-	stackval *sp = (stackval*)context->stack_pointer;
+	guchar *old_stack_pointer = context->stack_pointer;
+	stackval *sp = (stackval*)interp_stack_enter (context, INTERP_STACK_ENTRY_ROOM);
 	MonoMethod *target_method = method;
 
 	error_init (error);
@@ -7702,10 +7908,11 @@ interp_runtime_invoke (MonoMethod *method, void *obj, void **params, MonoObject 
 	g_assert (context->stack_pointer < context->stack_end);
 
 	MONO_ENTER_GC_UNSAFE;
+	interp_zero_exec_frame ();
 	mono_interp_exec_method (&frame, context, NULL);
 	MONO_EXIT_GC_UNSAFE;
 
-	context->stack_pointer = (guchar*)sp;
+	interp_stack_set_pointer (context, old_stack_pointer);
 
 	if (context->has_resume_state) {
 		/*
@@ -7862,6 +8069,7 @@ interp_entry (InterpEntryData *data)
 	InterpMethod *rmethod;
 	ThreadContext *context;
 	stackval *sp;
+	guchar *old_stack_pointer;
 	int stack_index = 0;
 	MonoMethod *method;
 	MonoMethodSignature *sig;
@@ -7893,7 +8101,8 @@ interp_entry (InterpEntryData *data)
 		orig_domain = mono_threads_attach_coop (mono_domain_get (), &attach_cookie);
 
 	context = get_context ();
-	sp = (stackval*)context->stack_pointer;
+	old_stack_pointer = context->stack_pointer;
+	sp = (stackval*)interp_stack_enter (context, INTERP_STACK_ENTRY_ROOM);
 
 	method = rmethod->method;
 
@@ -8054,10 +8263,13 @@ interp_entry (InterpEntryData *data)
 	}
 	if (!wj_did_jit_call)
 #endif
+	{
+		interp_zero_exec_frame ();
 		mono_interp_exec_method (&frame, context, NULL);
+	}
 	MONO_EXIT_GC_UNSAFE;
 
-	context->stack_pointer = (guchar*)sp;
+	interp_stack_set_pointer (context, old_stack_pointer);
 
 	if (rmethod->needs_thread_attach)
 		mono_threads_detach_coop (orig_domain, &attach_cookie);
@@ -8887,6 +9099,7 @@ wasm_jit_aot_call_lean (InterpMethod *imethod, MonoMethodSignature *sig, guint8 
 	ERROR_DECL (error);
 	ThreadContext *context;
 	stackval *sp;
+	guchar *old_stack_pointer;
 	int idx = 0, i;
 	gpointer orig_domain = NULL, attach_cookie;
 
@@ -8894,7 +9107,8 @@ wasm_jit_aot_call_lean (InterpMethod *imethod, MonoMethodSignature *sig, guint8 
 		orig_domain = mono_threads_attach_coop (mono_domain_get (), &attach_cookie);
 
 	context = get_context ();
-	sp = (stackval*)context->stack_pointer;
+	old_stack_pointer = context->stack_pointer;
+	sp = (stackval*)interp_stack_enter (context, INTERP_STACK_ENTRY_ROOM);
 
 	/* Copy `this` + args from the JITted scratch onto the GC-scanned interp stack at the interp arg
 	 * offsets. The copy is required: a ref arg must be a GC root across the AOT call (which can move it),
@@ -8947,7 +9161,7 @@ wasm_jit_aot_call_lean (InterpMethod *imethod, MonoMethodSignature *sig, guint8 
 		MONO_EXIT_GC_UNSAFE;
 	}
 
-	context->stack_pointer = (guchar*)sp;
+	interp_stack_set_pointer (context, old_stack_pointer);
 
 	if (imethod->needs_thread_attach)
 		mono_threads_detach_coop (orig_domain, &attach_cookie);
@@ -10245,24 +10459,20 @@ mono_wasm_jit_interp_thread_free (void)
 	guint32 us;
 
 	if (wj_vcall_pic) {
-		guint8 *blk = (guint8 *) wj_vcall_pic - mono_wasm_jit_mcache_prefix ();
+		guint8 **dir = wj_vcall_pic;
+		gint32 cap = wj_vcall_pic_cap;
 		wj_vcall_pic_cap = 0;
 		mono_memory_barrier ();
 		wj_vcall_pic = NULL;
-		us = mono_wasm_jit_usable_size (blk);
-		mono_wasm_jit_free_note (blk, us, "thread_exit_vpic");
-		bytes += mono_wasm_jit_alloc_size (blk);
-		g_free (blk);
+		bytes += wj_pic_free (dir, cap, wj_vcall_pic_page_bytes (), (gsize) mono_wasm_jit_mcache_prefix (), "thread_exit_vpic");
 	}
 	if (wj_delegate_pic) {
-		gpointer blk = wj_delegate_pic;
+		guint8 **dir = wj_delegate_pic;
+		gint32 cap = wj_delegate_pic_cap;
 		wj_delegate_pic_cap = 0;
 		mono_memory_barrier ();
 		wj_delegate_pic = NULL;
-		us = mono_wasm_jit_usable_size (blk);
-		mono_wasm_jit_free_note (blk, us, "thread_exit_dpic");
-		bytes += mono_wasm_jit_alloc_size (blk);
-		g_free (blk);
+		bytes += wj_pic_free (dir, cap, wj_delegate_pic_page_bytes (), 0, "thread_exit_dpic");
 	}
 	if (wj_vcall_memo) {
 		gpointer blk = wj_vcall_memo;
@@ -10309,7 +10519,7 @@ mono_wasm_jit_vslow_resolve (MonoObject *this_obj, gpointer desc, guint8 *scratc
 	if (G_LIKELY (this_obj) && d->site >= 0 && d->site < wj_vcall_pic_cap && d->ways > 0) {
 		extern int mono_wasm_jit_ic_mid;
 		MonoVTable *vt = this_obj->vtable;
-		WjLocalVcallPicEntry *e = wj_vcall_pic + (gsize) d->site * (gsize) d->ways;
+		WjLocalVcallPicEntry *e = wj_vcall_pic_at ((guint32) d->site);
 		guint32 f0;
 		int k;
 		for (k = 0; k < d->ways; ++k) {
@@ -11070,6 +11280,24 @@ mono_wasm_jit_rethrow (MonoObject *exc)
 	wasm_jit_throw_internal (exc, TRUE);    /* rethrow / re-raise: keep the captured trace */
 }
 
+/*
+ * After a runtime icall made through its C function: throw what it left as this thread's pending exception. A native JIT
+ * calls the icall's managed wrapper, which ends with this check; without it a failed allocation is a null reference that the
+ * method goes on with, and the exception surfaces in whatever asks next. Emitted JIT code calls this only while some thread
+ * has an interruption requested. An interruption that is not a pending exception is left for the next checkpoint: taking it
+ * could wait or collect, and the icall's result is not rooted here.
+ */
+void
+mono_wasm_jit_icall_exception (void)
+{
+	MonoThread *thread = mono_thread_current ();
+	if (!thread || !thread->pending_exception)
+		return;
+	MonoException *exc = mono_thread_interruption_checkpoint ();
+	if (exc)
+		wasm_jit_throw_internal ((MonoObject *) exc, FALSE);
+}
+
 /* --- interp->JIT entry-thunk boundary (cppeh) -------------------------------------------------------
  * When CPPEH is on, a JITted method that throws (or whose callees throw) C++/wasm-EH-unwinds through all
  * its frames with no per-call resume-state check. The unwind must be CAUGHT here — the interp e-thunk
@@ -11398,29 +11626,52 @@ wj_finally_trim (int baseline)
  * The record has no il_state data[]: nothing reads it for an island, because pass 1 stops at every island
  * clause (mini-exceptions.c) and filter clauses bail at the emitter gate.
  *
- * A slim record (MONO_WASM_JIT_EH_SLIM) is the same struct with less of it written. ext.lmf.lmf_addr, ext.lmf.method
- * and `prev` hold stack residue: no reader of an IL_STATE ext looks at the first two (the unwinders and the V8 walk
+ * Everything but the ext's own fields lies in the ext's ctx and interp_exit_data, which an IL_STATE ext does not use.
+ *
+ * A slim record (MONO_WASM_JIT_EH_SLIM) is the same struct with less of it in use. ext.lmf.lmf_addr, ext.lmf.method
+ * and `prev` are zero: no reader of an IL_STATE ext looks at the first two (the unwinders and the V8 walk
  * branch on the tag bit and the kind first), and nothing publishes cur_island_il_state, because the pad passes the
  * record itself to mono_wasm_jit_eh_dispatch_rec. `finally_sp` is valid only once bit 0 of ext.lmf.previous_lmf is
  * set, which the first finally / fault dispatch in the activation does; every walker of the chain masks the low two
  * bits off a link (~3, or ~7), so the mark is invisible to them. */
 typedef struct {
+	union {
 	MonoLMFExt ext;
-	guint32 magic;                  /* WJ_EHREC_MAGIC ^ (guint32) &il */
-	MonoMethodILState *prev;        /* the cur_island_il_state this record shadows (unwritten in a slim record) */
-	gint32 finally_sp;              /* wj_finally_exc_sp at entry (slim: at the first finally / fault dispatch, see above) */
+	struct {
+	struct MonoLMF ext_lmf;
+	int ext_kind;
+	guint32 magic;                  /* WJ_EHREC_MAGIC | (guint32) &il */
 	/* This compiled body's EH table (a compile-time constant; never freed). desc->body is the InterpMethod the body was
 	 * compiled against: exception handling for this frame resolves its clauses through it, not through the method's
 	 * CURRENT InterpMethod -- after a body swap those are compilations of different IL, and the frame is still running
 	 * the old one (H1); NULL body = use the current one. Under MONO_WASM_JIT_EH_JTAB, desc's own clauses answer
 	 * exception pass 1/2 instead (mono_wasm_jit_ehjt_frame). */
 	WasmEhTable *desc;
-	MonoMethodILState il;           /* method + il_offset only */
+	struct {
+		MonoMethod *method;
+		int il_offset;
+	} il;                           /* a MonoMethodILState without its data */
+	MonoMethodILState *prev;        /* the cur_island_il_state this record shadows (0 in a slim record) */
+	gint32 finally_sp;              /* wj_finally_exc_sp at entry (slim: at the first finally / fault dispatch, see above) */
+	gpointer ext_il_state;
+	guint32 pad;                    /* the frame is 16-byte aligned: a hole behind the record would keep stack residue */
+	};
+	};
 } WjEhRec;
 
-#define WJ_EHREC_MAGIC 0x5AE4C0DEu
+/* The magic is an address in the last 64 KB of memory, where no object is. The GC scans the C stacks conservatively, and a
+ * word that could be any address keeps whatever object lies there alive for as long as the frame lasts. */
+#define WJ_EHREC_MAGIC 0xFFFF0000u
 /* the emitter addresses &rec.ext as the record's base */
 g_static_assert (G_STRUCT_OFFSET (WjEhRec, ext) == 0);
+g_static_assert (G_STRUCT_OFFSET (WjEhRec, ext_kind) == G_STRUCT_OFFSET (WjEhRec, ext.kind));
+g_static_assert (G_STRUCT_OFFSET (WjEhRec, magic) == G_STRUCT_OFFSET (WjEhRec, ext.ctx));
+g_static_assert (G_STRUCT_OFFSET (WjEhRec, ext_il_state) == G_STRUCT_OFFSET (WjEhRec, ext.il_state));
+g_static_assert (G_STRUCT_OFFSET (WjEhRec, il.il_offset) - G_STRUCT_OFFSET (WjEhRec, il) == G_STRUCT_OFFSET (MonoMethodILState, il_offset));
+/* the slim push zeroes these two pairs with one store each */
+g_static_assert (G_STRUCT_OFFSET (WjEhRec, ext.lmf.method) == G_STRUCT_OFFSET (WjEhRec, ext.lmf.lmf_addr) + 4);
+g_static_assert (G_STRUCT_OFFSET (WjEhRec, finally_sp) == G_STRUCT_OFFSET (WjEhRec, prev) + 4);
+g_static_assert (sizeof (WjEhRec) % 16 == 0);
 
 static inline WjEhRec *
 wj_ehrec_of_il (MonoMethodILState *il)
@@ -11438,7 +11689,7 @@ wj_ehrec_is_record_il (MonoMethodILState *il)
 	if (!il || ((gsize) il & 3))
 		return FALSE;
 	r = wj_ehrec_of_il (il);
-	return r->magic == (WJ_EHREC_MAGIC ^ (guint32) (gsize) il) && r->ext.il_state == il && r->ext.kind == MONO_LMFEXT_IL_STATE;
+	return r->magic == (WJ_EHREC_MAGIC | (guint32) (gsize) il) && r->ext.il_state == il && r->ext.kind == MONO_LMFEXT_IL_STATE;
 }
 
 static WjEhRec *
@@ -11771,6 +12022,7 @@ static const WjEhRecLayout wj_ehrec_layout = {
 	G_STRUCT_OFFSET (WjEhRec, il) + G_STRUCT_OFFSET (MonoMethodILState, method),
 	G_STRUCT_OFFSET (WjEhRec, il) + G_STRUCT_OFFSET (MonoMethodILState, il_offset),
 	G_STRUCT_OFFSET (WjEhRec, desc),
+	G_STRUCT_OFFSET (WjEhRec, pad),
 	WJ_EHREC_MAGIC,
 	MONO_LMFEXT_IL_STATE
 };
@@ -12173,7 +12425,7 @@ mono_wasm_jit_island_lmf_method (gpointer lmf)
 	/* an EH record: keyed on the magic alone, so a record whose tag bit was clobbered is still named */
 	if (lmf && !((gsize) lmf & 3)) {
 		WjEhRec *r = (WjEhRec *) lmf;
-		if (r->magic == (WJ_EHREC_MAGIC ^ (guint32) (gsize) &r->il))
+		if (r->magic == (WJ_EHREC_MAGIC | (guint32) (gsize) &r->il))
 			return r->il.method;
 	}
 	if (!wj_island_chunks)
@@ -12338,7 +12590,7 @@ int
 mono_wasm_jit_eh_dispatch_rec (gpointer rec, int blk)
 {
 	WjEhRec *r = (WjEhRec *) rec;
-	if (G_UNLIKELY (!r || ((gsize) r & 3) || !wj_ehrec_is_record_il (&r->il) || !r->desc)) {
+	if (G_UNLIKELY (!r || ((gsize) r & 3) || !wj_ehrec_is_record_il (r->ext.il_state) || !r->desc)) {
 		mono_wasm_jit_count (WJC_EHREC_DISPATCH_NOREC);   /* must read 0 */
 		return -1;
 	}
@@ -12367,6 +12619,7 @@ mono_wasm_jit_endfinally_rethrow (void)
 		if (jit_tls->thrown_exc && jit_tls->thrown_exc != h)
 			mono_gchandle_free_internal (jit_tls->thrown_exc);
 		jit_tls->thrown_exc = h;
+		jit_tls->exc_after_finally = TRUE;
 		mono_wasm_jit_rethrow (exc);   /* CONTINUATION: preserve the original stack trace */
 		g_assert_not_reached ();
 	}
@@ -13499,6 +13752,7 @@ interp_entry_from_trampoline (gpointer ccontext_untyped, gpointer rmethod_untype
 {
 	ThreadContext *context;
 	stackval *sp;
+	guchar *old_stack_pointer;
 	MonoMethod *method;
 	MonoMethodSignature *sig;
 	CallContext *ccontext = (CallContext*) ccontext_untyped;
@@ -13511,7 +13765,8 @@ interp_entry_from_trampoline (gpointer ccontext_untyped, gpointer rmethod_untype
 		orig_domain = mono_threads_attach_coop (mono_domain_get (), &attach_cookie);
 
 	context = get_context ();
-	sp = (stackval*)context->stack_pointer;
+	old_stack_pointer = context->stack_pointer;
+	sp = (stackval*)interp_stack_enter (context, INTERP_STACK_ENTRY_ROOM);
 
 	method = rmethod->method;
 	sig = mono_method_signature_internal (method);
@@ -13582,6 +13837,7 @@ interp_entry_from_trampoline (gpointer ccontext_untyped, gpointer rmethod_untype
 	g_assert (context->stack_pointer < context->stack_end);
 
 	MONO_ENTER_GC_UNSAFE;
+	interp_zero_exec_frame ();
 	mono_interp_exec_method (&frame, context, NULL);
 	MONO_EXIT_GC_UNSAFE;
 
@@ -13590,7 +13846,7 @@ interp_entry_from_trampoline (gpointer ccontext_untyped, gpointer rmethod_untype
 		*(gpointer*)swift_error_data = *(gpointer*)swift_error_pointer;
 #endif
 
-	context->stack_pointer = (guchar*)sp;
+	interp_stack_set_pointer (context, old_stack_pointer);
 	g_assert (!context->has_resume_state);
 
 	if (rmethod->needs_thread_attach)
@@ -14265,7 +14521,7 @@ do_init_vtable (MonoVTable *vtable, MonoError *error, InterpFrame *frame, const 
 }
 
 #define INIT_VTABLE(vtable) do { \
-		if (G_UNLIKELY (!(vtable)->initialized)) { \
+		if (G_UNLIKELY (!__atomic_load_n (&(vtable)->initialized, __ATOMIC_ACQUIRE))) { \
 			MonoException *__init_vtable_ex = do_init_vtable ((vtable), error, frame, ip); \
 			if (G_UNLIKELY (__init_vtable_ex)) \
 				THROW_EX (__init_vtable_ex, ip); \
@@ -14701,6 +14957,7 @@ static volatile gint32 wj_osr_nbodies;
 static __thread WjOsrEntry *wj_osr_req;    /* the OSR compile in progress on this thread (mini.c, method-to-ir.c read it) */
 static __thread guint8 *wj_osr_state;      /* this thread's transfer state: a conservative GC root (wj_osr_state_ready) */
 static __thread int wj_osr_state_cap;
+static __thread int wj_osr_state_size;     /* ... of it in use by the transfer in progress, 0 = none */
 static __thread gpointer wj_osr_pending;   /* the state the next OSR body takes (mono_wasm_jit_osr_take) */
 
 static void
@@ -14957,7 +15214,8 @@ wj_osr_state_ready (int size)
 		wj_osr_state_cap = ncap;
 		mono_wasm_jit_thread_state_note ();
 	}
-	memset (wj_osr_state, 0, size);   /* no stale reference from an earlier transfer stays pinned */
+	memset (wj_osr_state, 0, size);
+	wj_osr_state_size = size;
 	wj_osr_pending = wj_osr_state;
 	return wj_osr_state;
 }
@@ -14999,6 +15257,17 @@ mono_wasm_jit_osr_take (void)
 	if (G_UNLIKELY (!p))
 		g_error ("[wasm-jit osr] an OSR body was entered with no transfer state pending");
 	return p;
+}
+
+/* icall, an OSR body's second act, after it loaded its locals: the transfer is over. The state is scanned conservatively for
+ * as long as the thread lives: left as it is, it keeps every object the loop's locals held at the time, and any that one of
+ * its numbers looks like the address of. */
+void mono_wasm_jit_osr_done (void);
+void
+mono_wasm_jit_osr_done (void)
+{
+	memset (wj_osr_state, 0, wj_osr_state_size);
+	wj_osr_state_size = 0;
 }
 
 /* wj_interp_thread_roots_release's part: the transfer state's root. ATTACHED: deregistered and freed; otherwise (the
@@ -15107,6 +15376,13 @@ wj_osr_from_interp (InterpFrame *frame, int bb_index)
 	for (i = 0; i < e->nlocals && i < e->ih->num_locals; ++i)
 		stackval_to_data (e->ih->locals [i], (stackval *) (frame_locals (frame) + im->local_offsets [i]), st + e->offs [i], FALSE);
 	{
+		/* only the arguments of this frame are still in use, but all of it is scanned until the loop is over */
+		MonoMethodSignature *sig = mono_method_signature_internal (im->method);
+		guint32 args_end = get_arg_offset (im, sig, sig->hasthis + sig->param_count);
+		if (args_end < im->alloca_size)
+			memset ((guint8 *) frame->stack + args_end, 0, im->alloca_size - args_end);
+	}
+	{
 		/* THE LEAVING FRAME PROTECTS NOTHING FROM HERE: the OSR body runs every handler of the rest of the activation, so an
 		 * exception it lets escape must pass this frame by. Its ip is put just past the code (interp_frame_get_ip takes 1
 		 * off), inside no clause's range; the frame only returns after this. A stack trace shows the method twice. */
@@ -15200,7 +15476,7 @@ interp_soe_report (InterpMethod *imethod, ThreadContext *context)
 		char *name = imethod ? mono_method_full_name (imethod->method, TRUE) : NULL;
 		printf ("INTERP_STACK_OVERFLOW #%d: C stack used %u of %u bytes (headroom %d), interp stack %u of %u, thread %p, calling %s\n",
 			n, (unsigned) (base - cur), (unsigned) (base - end), (int) (cur - end),
-			(unsigned) (context->stack_pointer - context->stack_start), (unsigned) (context->stack_real_end - context->stack_start),
+			(unsigned) (INTERP_STACK_SIZE - (context->stack_real_end - context->stack_pointer)), (unsigned) INTERP_STACK_SIZE,
 			(gpointer) (gsize) mono_native_thread_id_get (), name ? name : "?");
 		g_free (name);
 	}
@@ -15265,8 +15541,8 @@ mono_interp_exec_method (InterpFrame *frame, ThreadContext *context, FrameClause
 	}
 
 	if (!clause_args) {
-		context->stack_pointer = (guchar*)frame->stack + frame->imethod->alloca_size;
-		g_assert (context->stack_pointer < context->stack_end);
+		gboolean fits = interp_stack_push_frame (context, frame, frame->imethod->alloca_size);
+		g_assert (fits);
 		/* Make sure the stack pointer is bumped before we store any references on the stack */
 		mono_compiler_barrier ();
 	}
@@ -15445,9 +15721,7 @@ main_loop:
 			 * It's possible for the caller stack frame to be smaller
 			 * than the callee stack frame (at the interp level)
 			 */
-			context->stack_pointer = (guchar*)frame->stack + new_method->alloca_size;
-			if (G_UNLIKELY (context->stack_pointer >= context->stack_end)) {
-				context->stack_end = context->stack_real_end;
+			if (G_UNLIKELY (!interp_stack_push_frame (context, frame, new_method->alloca_size))) {
 #if HOST_BROWSER
 				interp_soe_report (new_method, context);
 #endif
@@ -15456,6 +15730,7 @@ main_loop:
 
 			frame->imethod = new_method;
 			ip = frame->imethod->code;
+			locals = (guchar*)frame->stack;
 			MINT_IN_BREAK;
 		}
 		MINT_IN_CASE(MINT_MOV_STACK_UNOPT) {
@@ -15760,7 +16035,8 @@ interp_call:
 			{
 				InterpFrame *child_frame = frame->next_free;
 				if (!child_frame) {
-					child_frame = g_newa0 (InterpFrame, 1);
+					/* whole units of the stack's alignment: the GC would find residue in the rest */
+					child_frame = (InterpFrame*)memset (alloca (ALIGN_TO (sizeof (InterpFrame), 16)), 0, ALIGN_TO (sizeof (InterpFrame), 16));
 					// Not free currently, but will be when allocation attempted.
 					frame->next_free = child_frame;
 				}
@@ -15781,10 +16057,7 @@ interp_call:
 				CHECK_RESUME_STATE (context);
 			}
 
-			context->stack_pointer = (guchar*)frame->stack + cmethod->alloca_size;
-
-			if (G_UNLIKELY (context->stack_pointer >= context->stack_end)) {
-				context->stack_end = context->stack_real_end;
+			if (G_UNLIKELY (!interp_stack_push_frame (context, frame, cmethod->alloca_size))) {
 #if HOST_BROWSER
 				interp_soe_report (cmethod, context);
 #endif
@@ -19555,7 +19828,7 @@ exit_frame:
 		 * FIXME We should be able to avoid dereferencing imethod here, if we will have
 		 * a param_area and all calls would inherit the same sp, or if we are full coop.
 		 */
-		context->stack_pointer = (guchar*)frame->stack + frame->imethod->alloca_size;
+		interp_stack_set_pointer (context, (guchar*)frame->stack + frame->imethod->alloca_size);
 		LOAD_INTERP_STATE (frame);
 
 		CHECK_RESUME_STATE (context);
@@ -19745,7 +20018,8 @@ interp_run_filter (StackFrameInfo *frame, MonoException *ex, int clause_index, g
 	InterpFrame child_frame = {0};
 	child_frame.parent = iframe;
 	child_frame.imethod = iframe->imethod;
-	child_frame.stack = (stackval*)context->stack_pointer;
+	guchar *old_stack_pointer = context->stack_pointer;
+	child_frame.stack = (stackval*)interp_stack_enter (context, iframe->imethod->alloca_size);
 	child_frame.retval = &retval;
 
 	/* Copy the stack frame of the original method */
@@ -19765,7 +20039,7 @@ interp_run_filter (StackFrameInfo *frame, MonoException *ex, int clause_index, g
 	/* Copy back the updated frame */
 	memcpy (iframe->stack, child_frame.stack, iframe->imethod->locals_size);
 
-	context->stack_pointer = (guchar*)child_frame.stack;
+	interp_stack_set_pointer (context, old_stack_pointer);
 
 	if (need_native_unwind (context)) {
 		mono_llvm_start_native_unwind ();
@@ -19800,7 +20074,9 @@ interp_run_clause_with_il_state (gpointer il_state_ptr, int clause_index, MonoOb
 		mono_error_assert_ok (error);
 	}
 
-	sp = (stackval*)context->stack_pointer;
+	guchar *old_stack_pointer = context->stack_pointer;
+	/* the arguments, and the frame, which starts with them */
+	sp = (stackval*)interp_stack_enter (context, 2 * (gsize)imethod->alloca_size + INTERP_STACK_ENTRY_ROOM);
 
 	gpointer ret_addr = NULL;
 
@@ -19837,6 +20113,7 @@ interp_run_clause_with_il_state (gpointer il_state_ptr, int clause_index, MonoOb
 	context->stack_pointer = (guchar*)ALIGN_TO ((guchar*)sp + params_size, MINT_STACK_ALIGNMENT);
 	context->stack_pointer += imethod->alloca_size;
 	g_assert (context->stack_pointer < context->stack_end);
+	guchar *frame_end = context->stack_pointer;
 
 	MonoMethodHeader *header = imethod->bound_header ? imethod->bound_header : mono_method_get_header_internal (il_state->method, error);
 	mono_error_assert_ok (error);
@@ -19857,6 +20134,12 @@ interp_run_clause_with_il_state (gpointer il_state_ptr, int clause_index, MonoOb
 	// For filter clauses, if filtered is set, then we run the filter, otherwise we run the catch handler
 	if (clause_type == MONO_EXCEPTION_CLAUSE_FILTER && !filtered)
 		clause_type = MONO_EXCEPTION_CLAUSE_NONE;
+
+	/* ENDFILTER stores its result into frame.retval. In sp that is the first argument's slot, and the write back below
+	 * would hand the caller's frame the result as that argument: a static method's first one after `catch ... when`. */
+	stackval filter_ret = {{0}};
+	if (clause_type == MONO_EXCEPTION_CLAUSE_FILTER)
+		frame.retval = &filter_ret;
 
 	if (clause_type == MONO_EXCEPTION_CLAUSE_FILTER)
 		clause_args.start_with_ip = (const guint16*)ei->data.filter;
@@ -19913,8 +20196,9 @@ interp_run_clause_with_il_state (gpointer il_state_ptr, int clause_index, MonoOb
 		*filtered = frame.retval->data.i;
 	}
 
+	interp_stack_set_pointer (context, frame_end);
 	memset (sp, 0, (guint8*)context->stack_pointer - (guint8*)sp);
-	context->stack_pointer = (guchar*)sp;
+	interp_stack_set_pointer (context, old_stack_pointer);
 
 	if (need_native_unwind (context)) {
 		mono_llvm_start_native_unwind ();
@@ -20097,16 +20381,26 @@ interp_mark_frame_no_ref_slots (ThreadContext *context, InterpFrame *frame, gpoi
 	//
 	// We mark no ref slots from top to bottom and we use the top limit to ignore slots
 	// that were already handled in the called frame.
-	if (top_limit && top_limit < frame_stack_end)
+	int segment = 0;
+	while (segment < INTERP_STACK_SEGMENTS && !(context->segments [segment].start && (guchar*)frame_stack >= context->segments [segment].start &&
+			(guchar*)frame_stack < context->segments [segment].start + INTERP_STACK_SEGMENT_SIZE (segment)))
+		segment++;
+	if (segment > context->segment)
+		return;
+	gpointer *segment_start = (gpointer*)context->segments [segment].start;
+	gpointer *segment_end = (gpointer*)((guchar*)segment_start + INTERP_STACK_SEGMENT_SIZE (segment));
+
+	/* A called frame that did not fit after this one is in a later segment */
+	if (top_limit && top_limit >= segment_start && top_limit < frame_stack_end)
 		frame_stack_end = top_limit;
+	if (frame_stack_end > segment_end)
+		frame_stack_end = segment_end;
 
 	for (gpointer *current = frame_stack; current < frame_stack_end; current++) {
 		gsize slot_index = current - frame_stack;
 		if (!mono_bitset_test_fast (imethod->ref_slots, slot_index)) {
-			gsize global_slot_index = current - (gpointer*)context->stack_start;
-			gsize table_index = global_slot_index / 8;
-			int bit_index = global_slot_index % 8;
-			context->no_ref_slots [table_index] |= 1 << bit_index;
+			gsize segment_slot_index = current - segment_start;
+			context->segments [segment].no_ref_slots [segment_slot_index / 8] |= 1 << (segment_slot_index % 8);
 		}
 	}
 }
@@ -20114,7 +20408,9 @@ interp_mark_frame_no_ref_slots (ThreadContext *context, InterpFrame *frame, gpoi
 static void
 interp_mark_no_ref_slots (ThreadContext *context, MonoLMF* lmf)
 {
-	memset (context->no_ref_slots, 0, (context->stack_pointer - context->stack_start) / (8 * sizeof (gpointer)) + 1);
+	for (int i = 0; i <= context->segment; ++i)
+		if (context->segments [i].start)
+			memset (context->segments [i].no_ref_slots, 0, INTERP_STACK_SEGMENT_SIZE (i) / (8 * sizeof (gpointer)));
 	while (lmf) {
 		if ((gsize)lmf->previous_lmf & 2) {
 			MonoLMFExt *lmf_ext = (MonoLMFExt*) lmf;
@@ -20172,13 +20468,20 @@ interp_mark_stack (gpointer thread_data, GcScanFunc func, gpointer gc_data, gboo
 			interp_mark_no_ref_slots (context, *lmf_addr);
 	}
 
-	int slot_index = 0;
-	for (gpointer *p = (gpointer*)context->stack_start; p < (gpointer*)context->stack_pointer; p++) {
-		if (context->no_ref_slots && (context->no_ref_slots [slot_index / 8] & (1 << (slot_index % 8))))
-			;// This slot is marked as no ref, we don't scan it
-		else
-			func (p, gc_data);
-		slot_index++;
+	for (int i = 0; i <= context->segment; ++i) {
+		guint8 *no_ref_slots = context->segments [i].no_ref_slots;
+		guchar *top = i == context->segment ? context->stack_pointer : context->segments [i].top;
+		guchar *segment_end = context->segments [i].start + INTERP_STACK_SEGMENT_SIZE (i);
+		if (top < context->segments [i].start || top > segment_end)
+			top = segment_end;   /* stopped on its way from one segment to another */
+		int slot_index = 0;
+		for (gpointer *p = (gpointer*)context->segments [i].start; p < (gpointer*)top; p++) {
+			if (no_ref_slots && (no_ref_slots [slot_index / 8] & (1 << (slot_index % 8))))
+				;// This slot is marked as no ref, we don't scan it
+			else
+				func (p, gc_data);
+			slot_index++;
+		}
 	}
 
 	FrameDataFragment *frag;
@@ -20422,7 +20725,9 @@ interp_sufficient_stack (gsize size)
 {
 	ThreadContext *context = get_context ();
 
-	return (context->stack_pointer + size) < (context->stack_start + INTERP_STACK_SIZE);
+	if (size < (gsize)(context->stack_real_end - context->stack_pointer))
+		return TRUE;
+	return context->segment < INTERP_STACK_SEGMENTS - 1 && size < INTERP_STACK_SEGMENT_SIZE (INTERP_STACK_SEGMENTS - 1) - INTERP_REDZONE_SIZE;
 }
 
 static void
@@ -20651,7 +20956,7 @@ mono_jiterp_interp_entry (void *res)
 			mono_wasm_jit_invoke_caught (fm->method, wj_fast_eslot, sp, sp);
 			MONO_EXIT_GC_UNSAFE;
 
-			header.context->stack_pointer = (guchar*)sp;
+			interp_stack_set_pointer (header.context, header.old_stack_pointer);
 
 			if (fm->needs_thread_attach)
 				mono_threads_detach_coop (header.orig_domain, &header.attach_cookie);
@@ -20773,15 +21078,18 @@ mono_jiterp_interp_entry (void *res)
 		}
 		if (!wj_rm->is_invoke)
 			interp_pop_lmf (&wj_entry_ext);
-		if (!wj_dispatched)
+		if (!wj_dispatched) {
+			interp_zero_exec_frame ();
 			mono_interp_exec_method (&frame, header.context, NULL);
+		}
 	}
 #else
+	interp_zero_exec_frame ();
 	mono_interp_exec_method (&frame, header.context, NULL);
 #endif
 	MONO_EXIT_GC_UNSAFE;
 
-	header.context->stack_pointer = (guchar*)sp;
+	interp_stack_set_pointer (header.context, header.old_stack_pointer);
 
 	if (header.rmethod->needs_thread_attach)
 		mono_threads_detach_coop (header.orig_domain, &header.attach_cookie);

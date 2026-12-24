@@ -312,6 +312,8 @@ void sgen_update_heap_boundaries (mword low, mword high);
 
 void sgen_check_section_scan_starts (GCMemSection *section);
 
+/* When the thread whose stacks are being scanned went to sleep, 0 if it is not asleep or nobody's stacks are */
+extern gint32 sgen_scanned_thread_parked_since;
 void sgen_conservatively_pin_objects_from (void **start, void **end, void *start_nursery, void *end_nursery, int pin_type);
 
 gboolean sgen_gc_initialized (void);
@@ -967,6 +969,7 @@ extern mword sgen_los_memory_usage;
 extern mword sgen_los_memory_usage_total;
 
 void sgen_los_free_object (LOSObject *obj);
+gboolean sgen_los_is_newer_than_park (mword addr, gint32 parked_since);
 void* sgen_los_alloc_large_inner (GCVTable vtable, size_t size)
 	MONO_PERMIT (need (sgen_gc_locked, sgen_stop_world));
 void sgen_los_sweep (void);

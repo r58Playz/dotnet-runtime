@@ -833,6 +833,8 @@ mono_interp_tier_up_frame_enter (InterpFrame *frame, ThreadContext *context)
 		optimized_method = tier_up_method (frame->imethod, context);
 	if (!optimized_method)
 		return NULL;   /* refused (body swap): the caller stays in the unoptimized code */
+	if ((gsize)(context->stack_end - (guchar*)frame->stack) <= optimized_method->alloca_size)
+		return NULL;   /* its frame is larger and does not fit in this segment, and this one cannot move any more */
 	context->stack_pointer = (guchar*)frame->stack + optimized_method->alloca_size;
 	frame->imethod = optimized_method;
 	return optimized_method->code;
@@ -861,6 +863,9 @@ mono_interp_tier_up_frame_patchpoint (InterpFrame *frame, ThreadContext *context
 		optimized_method = tier_up_method (unoptimized_method, context);
 	if (!optimized_method)
 		return NULL;   /* refused (body swap): the caller stays in the unoptimized code */
+	if ((gsize)(context->stack_end - (guchar*)frame->stack) <= optimized_method->alloca_size)
+		return NULL;   /* its frame is larger and does not fit in this segment, and this one cannot move any more */
+	context->stack_pointer = (guchar*)frame->stack + optimized_method->alloca_size;
 	for (int i = 0; i < unoptimized_method->num_clauses; i++) {
 		MonoExceptionClause *clause = &unoptimized_method->clauses [i];
 		if (clause->flags != MONO_EXCEPTION_CLAUSE_FINALLY)
@@ -879,7 +884,6 @@ mono_interp_tier_up_frame_patchpoint (InterpFrame *frame, ThreadContext *context
 			*ip_addr = optimized_method->code + offset;
 		}
 	}
-	context->stack_pointer = (guchar*)frame->stack + optimized_method->alloca_size;
 	frame->imethod = optimized_method;
 	int offset = lookup_patchpoint_data (optimized_method, bb_index);
 	g_assert (offset != G_MAXINT32);

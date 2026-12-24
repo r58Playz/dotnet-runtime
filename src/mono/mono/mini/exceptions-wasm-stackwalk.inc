@@ -1080,7 +1080,8 @@ static MONO_NEVER_INLINE int
 wjsw_capture (WjswScratch *s, int limit, gboolean *truncated)
 {
 	gint32 total = 0;
-	int cap = MIN (limit, WJSW_MAX_FRAMES), r;
+	/* Few stacks come near LIMIT, and the buffer stays with the thread: start small, and a deep one finds it grown the next time */
+	int cap = MIN (limit, MAX (s->v8_cap / 4, 512)), r;
 	for (;;) {
 		WJSW_GROW (s->v8, s->v8_cap, cap * 4, gint32);
 		r = wjsw_js_capture ((int) (gsize) s->v8, s->v8_cap / 4, limit, (int) (gsize) &total);

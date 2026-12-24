@@ -671,8 +671,10 @@ retry_top:
 	}
 
 	/* Have to set this here since we check it inside the global lock */
-	if (do_initialization && !vtable->init_failed)
+	if (do_initialization && !vtable->init_failed) {
+		mono_memory_barrier (); /* the check of it takes no lock: what the initializer wrote comes first */
 		vtable->initialized = 1;
+	}
 	mono_type_initialization_unlock ();
 
 	/* If vtable init fails because of TAE, we don't throw TIE, only the TAE */
@@ -7328,10 +7330,6 @@ mono_string_is_interned_lookup (MonoStringHandle str, gboolean insert, MonoError
 		MONO_HANDLE_ASSIGN_RAW (s, res);
 	else {
 		mono_g_hash_table_insert_internal (ldstr_table, MONO_HANDLE_RAW (s), MONO_HANDLE_RAW (s));
-
-#ifdef HOST_WASM
-		mono_set_string_interned_internal ((MonoObject *)MONO_HANDLE_RAW (s));
-#endif
 	}
 	ldstr_unlock ();
 	return s;
@@ -7340,14 +7338,22 @@ mono_string_is_interned_lookup (MonoStringHandle str, gboolean insert, MonoError
 #ifdef HOST_WASM
 /**
  * mono_string_instance_is_interned:
- * Checks to see if the string instance has its interned flag set.
+ * Checks to see if this very instance is the one in the interned string table. (Only strings passed to JavaScript are
+ * asked about. The answer was a flag in the string's inflated monitor, which cost every literal a program loads a
+ * MonoThreadsSync and a weak GC handle, that each collection then went through.)
  * \param str String to probe
  * \returns TRUE if the string instance is interned, FALSE otherwise.
  */
 int
 mono_string_instance_is_interned (MonoString *str)
 {
-	return mono_is_string_interned_internal ((MonoObject *)str);
+	gboolean res;
+	if (!ldstr_table)
+		return FALSE;
+	ldstr_lock ();
+	res = mono_g_hash_table_lookup (ldstr_table, str) == (gpointer)str;
+	ldstr_unlock ();
+	return res;
 }
 #endif
 

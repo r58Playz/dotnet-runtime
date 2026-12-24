@@ -87,9 +87,11 @@ static inline void
 mono_coop_cond_wait (MonoCoopCond *cond, MonoCoopMutex *mutex)
 {
 	MONO_ENTER_GC_SAFE;
+	mono_thread_info_begin_park ();
 
 	mono_os_cond_wait (&cond->c, &mutex->m);
 
+	mono_thread_info_end_park ();
 	MONO_EXIT_GC_SAFE;
 }
 
@@ -99,9 +101,11 @@ mono_coop_cond_timedwait (MonoCoopCond *cond, MonoCoopMutex *mutex, guint32 time
 	gint res;
 
 	MONO_ENTER_GC_SAFE;
+	mono_thread_info_begin_park ();
 
 	res = mono_os_cond_timedwait (&cond->c, &mutex->m, timeout_ms);
 
+	mono_thread_info_end_park ();
 	MONO_EXIT_GC_SAFE;
 
 	return res;

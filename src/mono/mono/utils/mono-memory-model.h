@@ -49,6 +49,7 @@ extern "C" {
 #endif
 extern __thread int mono_wasm_fence_word;
 extern int mono_wasm_hw_fence;
+extern int mono_wasm_weak_host;
 #ifdef __cplusplus
 }
 #endif
@@ -60,6 +61,15 @@ mono_memory_barrier (void)
 		(void) __atomic_exchange_n (&mono_wasm_fence_word, 0, __ATOMIC_SEQ_CST);
 	else
 		__sync_synchronize ();
+}
+
+/* An acquire or release barrier between ordinary accesses. A wasm engine compiles those to the host's plain loads and stores,
+ * so an x86 host orders them itself and an ARM host does not: a barrier there, nothing elsewhere (mono_wasm_weak_host). */
+static inline void
+mono_memory_barrier_weak_host (void)
+{
+	if (__builtin_expect (mono_wasm_weak_host, 0))
+		mono_memory_barrier ();
 }
 
 #define mono_compiler_barrier() asm volatile("": : :"memory")
@@ -76,6 +86,11 @@ mono_memory_barrier (void)
 
 #else
 #error "Don't know how to do memory barriers!"
+#endif
+
+#if !(defined(HOST_WASM) && defined(__wasm_atomics__))
+#define mono_wasm_weak_host 0
+#define mono_memory_barrier_weak_host() do { } while (0)
 #endif
 
 void mono_memory_barrier_process_wide (void);

@@ -287,7 +287,18 @@ mini_emit_interface_bitmap_check (MonoCompile *cfg, int intf_bit_reg, int base_r
 			int iid_one_bit_reg = alloc_preg (cfg);
 			int iid_bit_reg = alloc_preg (cfg);
 			MONO_EMIT_NEW_AOTCONST (cfg, iid_reg, klass, MONO_PATCH_INFO_IID);
+#ifdef MONO_PAGED_INTERFACE_BITMAP
+			int page_reg = alloc_preg (cfg), page_offset_reg = alloc_preg (cfg), page_address_reg = alloc_preg (cfg), byte_reg = alloc_preg (cfg);
+			MONO_EMIT_NEW_BIALU_IMM (cfg, OP_SHR_UN_IMM, page_reg, iid_reg, MONO_IBITMAP_PAGE_SHIFT);
+			MONO_EMIT_NEW_BIALU_IMM (cfg, OP_SHL_IMM, page_offset_reg, page_reg, TARGET_SIZEOF_VOID_P == 8 ? 3 : 2);
+			MONO_EMIT_NEW_BIALU (cfg, OP_PADD, page_address_reg, ibitmap_reg, page_offset_reg);
+			ibitmap_reg = alloc_preg (cfg);
+			MONO_EMIT_NEW_LOAD_MEMBASE (cfg, ibitmap_reg, page_address_reg, 0);
+			MONO_EMIT_NEW_BIALU_IMM (cfg, OP_SHR_UN_IMM, byte_reg, iid_reg, 3);
+			MONO_EMIT_NEW_BIALU_IMM (cfg, OP_AND_IMM, shifted_iid_reg, byte_reg, MONO_IBITMAP_PAGE_BYTES - 1);
+#else
 			MONO_EMIT_NEW_BIALU_IMM (cfg, OP_SHR_IMM, shifted_iid_reg, iid_reg, 3);
+#endif
 			MONO_EMIT_NEW_BIALU (cfg, OP_PADD, ibitmap_byte_address_reg, ibitmap_reg, shifted_iid_reg);
 			MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADU1_MEMBASE, ibitmap_byte_reg, ibitmap_byte_address_reg, 0);
 			MONO_EMIT_NEW_BIALU_IMM (cfg, OP_IAND_IMM, masked_iid_reg, iid_reg, 7);
@@ -295,8 +306,17 @@ mini_emit_interface_bitmap_check (MonoCompile *cfg, int intf_bit_reg, int base_r
 			MONO_EMIT_NEW_BIALU (cfg, OP_ISHL, iid_bit_reg, iid_one_bit_reg, masked_iid_reg);
 			MONO_EMIT_NEW_BIALU (cfg, OP_IAND, intf_bit_reg, ibitmap_byte_reg, iid_bit_reg);
 		} else {
-			MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADI1_MEMBASE, ibitmap_byte_reg, ibitmap_reg, m_class_get_interface_id (klass) >> 3);
-			WJ_NAME_INS (cfg, cfg->cbb->last_ins, m_class_get_interface_id (klass) >> 3, WJ_SYM_IID_BYTE, klass);
+			guint32 iid_byte = m_class_get_interface_id (klass) >> 3;
+#ifdef MONO_PAGED_INTERFACE_BITMAP
+			guint32 iid_page = (m_class_get_interface_id (klass) >> MONO_IBITMAP_PAGE_SHIFT) * TARGET_SIZEOF_VOID_P;
+			int page_reg = alloc_preg (cfg);
+			MONO_EMIT_NEW_LOAD_MEMBASE (cfg, page_reg, ibitmap_reg, iid_page);
+			WJ_NAME_INS (cfg, cfg->cbb->last_ins, iid_page, WJ_SYM_IID_PAGE, klass);
+			ibitmap_reg = page_reg;
+			iid_byte &= MONO_IBITMAP_PAGE_BYTES - 1;
+#endif
+			MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADI1_MEMBASE, ibitmap_byte_reg, ibitmap_reg, iid_byte);
+			WJ_NAME_INS (cfg, cfg->cbb->last_ins, iid_byte, WJ_SYM_IID_BYTE, klass);
 			MONO_EMIT_NEW_BIALU_IMM (cfg, OP_AND_IMM, intf_bit_reg, ibitmap_byte_reg, ((target_mgreg_t)1) << (m_class_get_interface_id (klass) & 7));
 			WJ_NAME_INS (cfg, cfg->cbb->last_ins, 1u << (m_class_get_interface_id (klass) & 7), WJ_SYM_IID_BIT, klass);
 	    }

@@ -840,6 +840,15 @@ sgen_sort_addresses (void **array, size_t size)
 	}
 }
 
+#ifdef HOST_BROWSER
+/* mono-mmap-wasm.c places huge objects where no word points to. Set while a major collection scans conservatively. */
+extern guint8 mono_wasm_valloc_high_avoid [4096];
+static guint8 *scanned_words_map;
+#endif
+
+/* When the thread whose stack is being scanned parked (mono_thread_info_begin_park), 0 if it is not parked. */
+gint32 sgen_scanned_thread_parked_since;
+
 /*
  * Scan the memory between start and end and queue values which could be pointers
  * to the area between start_nursery and end_nursery for later consideration.
@@ -876,8 +885,13 @@ sgen_conservatively_pin_objects_from (void **start, void **end, void *start_nurs
 		 * alignment, so the unique process is more effective.
 		 */
 		mword addr = (mword)*start;
+#ifdef HOST_BROWSER
+		if (scanned_words_map)
+			scanned_words_map [addr >> 20] |= 0x80;
+#endif
 		addr &= ~(ALLOC_ALIGN - 1);
-		if (addr >= (mword)start_nursery && addr < (mword)end_nursery) {
+		if (addr >= (mword)start_nursery && addr < (mword)end_nursery &&
+				!(sgen_scanned_thread_parked_since && sgen_los_is_newer_than_park (addr, sgen_scanned_thread_parked_since))) {
 			SGEN_LOG (6, "Pinning address %p from %p", (void*)addr, start);
 			sgen_pin_stage_ptr ((void*)addr);
 			sgen_binary_protocol_pin_stage (start, (void*)addr);
@@ -2099,7 +2113,16 @@ major_copy_or_mark_from_roots (SgenGrayQueue *gc_thread_gray_queue, size_t *old_
 	if (mode == COPY_OR_MARK_FROM_ROOTS_START_CONCURRENT)
 		sgen_init_pinning_for_conc ();
 	SGEN_LOG (6, "Collecting pinned addresses");
+#ifdef HOST_BROWSER
+	/* A word's weight halves with every collection that does not see it again */
+	for (gsize i = 0; i < G_N_ELEMENTS (mono_wasm_valloc_high_avoid); ++i)
+		mono_wasm_valloc_high_avoid [i] >>= 1;
+	scanned_words_map = mono_wasm_valloc_high_avoid;
+#endif
 	pin_from_roots ((void*)lowest_heap_address, (void*)highest_heap_address, ctx);
+#ifdef HOST_BROWSER
+	scanned_words_map = NULL;
+#endif
 	if (mode == COPY_OR_MARK_FROM_ROOTS_FINISH_CONCURRENT) {
 		/* Pin cemented objects that were forced */
 		sgen_pin_cemented_objects ();
@@ -3220,6 +3243,7 @@ mono_gc_wbarrier_generic_store_internal (void volatile* ptr, GCObject* value)
 		sgen_check_stored_ref (NULL, (void**)ptr, value, "generic_store");
 
 	SGEN_LOG (8, "Wbarrier store at %p to %p (%s)", ptr, value, value ? sgen_client_vtable_get_name (SGEN_LOAD_VTABLE (value)) : "null");
+	mono_memory_barrier_weak_host (); /* what is in the object before the reference to it */
 	SGEN_UPDATE_REFERENCE_ALLOW_NULL ((void*)ptr, value); // FIXME volatile
 	if (ptr_in_nursery (value) || sgen_concurrent_collection_in_progress)
 		mono_gc_wbarrier_generic_nostore_internal ((void*)ptr); // FIXME volatile

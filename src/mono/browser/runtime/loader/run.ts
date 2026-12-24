@@ -443,7 +443,16 @@ async function createEmscriptenMain (): Promise<RuntimeAPI> {
     return exportedRuntimeAPI;
 }
 
+const CMD_LOAD = 1; // emscripten/src/lib/libpthread.js CMD_LOAD
+
 async function createEmscriptenWorker (): Promise<EmscriptenModuleInternal> {
+    // The page posts a CMD_LOAD of its own to every worker it makes. The worker loads itself (below), so that one is of no
+    // use, and it is usually lost: nobody listens yet when it comes. Should it come late, emscripten's handler would load
+    // the module a second time. The event this worker dispatches itself is not a trusted one.
+    self.addEventListener("message", (ev) => {
+        if (ev.isTrusted && ev.data && ev.data.cmd === CMD_LOAD)
+            ev.stopImmediatePropagation();
+    });
     setupPreloadChannelToMainThread();
 
     await loaderHelpers.afterConfigLoaded.promise;
@@ -468,7 +477,6 @@ async function createEmscriptenWorker (): Promise<EmscriptenModuleInternal> {
 
     await mono_download_assets();
 
-    const CMD_LOAD = 1; // emscripten/src/lib/libpthread.js CMD_LOAD
     self.dispatchEvent(new MessageEvent("message", {
         data: {
             cmd: CMD_LOAD,

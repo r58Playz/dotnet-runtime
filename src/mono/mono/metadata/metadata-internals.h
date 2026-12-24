@@ -309,6 +309,8 @@ typedef struct {
 char *mono_image_rva_map_sized (MonoImage *image, guint32 addr, guint32 size);
 char *mono_image_rva_map_method_body (MonoImage *image, guint32 addr);
 gboolean mono_image_is_webcil_range (MonoImage *image);
+gboolean mono_image_get_resource_range (MonoImage *image, guint32 offset, guint32 *payload_offset, guint32 *size);
+gboolean mono_image_read_range (MonoImage *image, guint32 payload_offset, void *to, guint32 size);
 /* Registration by the host (browser driver.c) before the image opens: EAGER is the bundled data pointer it registers
  * (the webcil header + section table, EAGER_LEN bytes); HANDLE names the wrapper module; READER copies LEN payload bytes
  * at OFFSET to DST and returns FALSE on failure. */

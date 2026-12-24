@@ -53,6 +53,20 @@ export function resolveThreadPromises (pthreadPtr: PThreadPtr, thread?: Thread):
     }
 }
 
+// The buffer beside the wasm memory where the JIT keeps the modules it emitted (mini-wasm-cold.inc): one for the page, made
+// before the first worker asks for its configuration. Without growable shared buffers the JIT uses the heap.
+function jitColdStore (): SharedArrayBuffer | undefined {
+    const g = globalThis as any;
+    if (g.__monoJitCold === undefined) {
+        try {
+            g.__monoJitCold = new (SharedArrayBuffer as any)(0, { maxByteLength: 1024 * 1024 * 1024 });
+        } catch (e) {
+            g.__monoJitCold = null;
+        }
+    }
+    return g.__monoJitCold || undefined;
+}
+
 // handler that runs in the main thread when a message is received from a pthread worker
 function monoWorkerMessageHandler (worker: PThreadWorker, wasmModule: WebAssembly.Module, ev: MessageEvent<any>): void {
     if (!WasmEnableThreads) return;
@@ -101,6 +115,7 @@ function monoWorkerMessageHandler (worker: PThreadWorker, wasmModule: WebAssembl
                     wasmModule,
                     webcilModules: (globalThis as any).__monoWebcilModules,
                     codeUnit,
+                    jitCold: jitColdStore(),
                 });
             });
             break;

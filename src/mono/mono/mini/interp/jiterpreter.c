@@ -604,7 +604,8 @@ mono_jiterp_interp_entry_prologue (InterpMethod *rmethod, void *this_arg, int pa
 		data->header.orig_domain = data->header.attach_cookie = NULL;
 
 	data->header.context = context = mono_jiterp_get_context ();
-	sp_args = (stackval*)context->stack_pointer;
+	data->header.old_stack_pointer = context->stack_pointer;
+	sp_args = (stackval*)interp_stack_enter (context, INTERP_STACK_ENTRY_ROOM);
 
 	return sp_args;
 }

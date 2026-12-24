@@ -319,7 +319,21 @@ union _MonoClassSizes {
 int mono_compress_bitmap (uint8_t *dest, const uint8_t *bitmap, int size);
 int mono_class_interface_match_compressed (const uint8_t *bitmap, int id);
 
+/*
+ * A class's interface bitmap has a bit for every interface up to the last the class implements, so in a program of 20,000
+ * interfaces it is 2 KB of zeroes with a few bits in them, and classes that differ in one interface share none of it.
+ * wasm, where memory is 4 GB at most, has it in pages: `interface_bitmap` points to pointers to pages of
+ * MONO_IBITMAP_PAGE_BYTES bytes, equal pages are one (class_intern_array), and nearly all are the page of zeroes. What
+ * reads it: the macros below, mini_emit_interface_bitmap_check, and marshal-lightweight.c's STELEMREF_INTERFACE.
+ */
+#ifdef TARGET_WASM
+#define MONO_PAGED_INTERFACE_BITMAP 1
+#define MONO_IBITMAP_PAGE_BYTES 64
+#define MONO_IBITMAP_PAGE_SHIFT 9	/* log2 of the bits of a page */
+#define mono_class_interface_match(bmap,uiid) (((guint8 * const *)(bmap)) [(uiid) >> MONO_IBITMAP_PAGE_SHIFT] [((uiid) >> 3) & (MONO_IBITMAP_PAGE_BYTES - 1)] & (1 << ((uiid)&7)))
+#else
 #define mono_class_interface_match(bmap,uiid) ((bmap) [(uiid) >> 3] & (1 << ((uiid)&7)))
+#endif
 
 #define MONO_CLASS_IMPLEMENTS_INTERFACE(k,uiid) (((uiid) <= m_class_get_max_interface_id (k)) && (mono_opt_compressed_interface_bitmap ? mono_class_interface_match_compressed (m_class_get_interface_bitmap (k), (uiid)) : mono_class_interface_match (m_class_get_interface_bitmap (k), (uiid))))
 

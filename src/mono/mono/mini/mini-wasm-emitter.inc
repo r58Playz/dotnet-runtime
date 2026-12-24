@@ -2951,7 +2951,9 @@ wj_cd_bbidx (MonoBasicBlock *bb, MonoCompile *cfg, const int *bbidx, int N)
  * loads U reads as 0 (DZERO) and every instruction that reads their value, through copies: the check must come between
  * the last flip point and the instruction that acts on the word, wherever a pass put the load. A flip point needs a check
  * when a site is reachable from it before the next flip point, whose own check covers the site; the entry needs one when
- * a site is reachable before any (*need_entry). Backward to a fixpoint, as wj_dep_plan, over every successor the emitter
+ * a site is reachable before any (*need_entry). A safepoint poll needs a check like any other but covers no site: the
+ * check is in the arm that calls the helper, so a body entered after a flip would pass the poll of its loop and act on
+ * the word (trove's insertKeyRehash: entry, loop header, an equals () that a class loaded meanwhile overrides). Backward to a fixpoint, as wj_dep_plan, over every successor the emitter
  * could take (out_bb, branch targets, the next block when the block has no terminator). Each planned flip point that is
  * not its block's last instruction gets the rest of its block split off into a new block, its fallthrough successor, so U
  * resumes in G at a block start. Returns the blocks whose end is a check (NULL: no site is reachable, nothing to check);
@@ -3124,7 +3126,9 @@ wj_cd_plan_split (MonoCompile *cfg, GSList *dzero, gboolean eh, GHashTable **kep
 				} else if (wj_cd_is_flip (cfg, bb, ins)) {
 					if (p)
 						g_hash_table_insert (need, ins, ins);
-					p = 0;
+					/* a poll's check is in its slow path: one that is not taken covers nothing for what comes before it */
+					if (ins->opcode != OP_GC_SAFE_POINT)
+						p = 0;
 				}
 			}
 			if (p && !pin [bb->block_num]) {
@@ -3841,6 +3845,7 @@ mono_wasm_emit_method (MonoCompile *cfg)
 	 * value must never be cached or reused by LCSE — see WJ_LCSE_UNPINNED at the LOADM macro. NULL when
 	 * slot elision is not in play, in which case every isref vreg is pinned and the question is moot. */
 	guint8 *lcse_nopin = NULL;
+	MonoInst *rel_store = NULL;   /* the store that a REL barrier just emitted made an atomic one */
 	int *sl_kill_next = NULL;          /* [nvreg] chain */
 	/* MONO_WASM_JIT_PIN_COLD: the plan (wj_pin_cold_plan), and the PIN_ALIAS pairs it must see (carrier, source, call
 	 * ordinal), stashed from the SLOTLIVE block. pc.cold NULL = off for this method. */
@@ -5803,8 +5808,8 @@ co_ranges_done:
 		/* R353: in record mode an EH method's WjEhRec sits after the address slots, so every EH method now has a
 		 * frame. The prologue writes every field it uses and the zeroing below stops short of it. */
 		if (ehrec_on) {
-			ehrec_off = (refbytes_al + naddrbytes + 7) & ~7;
-			framebytes = (ehrec_off + mono_wasm_jit_ehrec_layout ()->size + 15) & ~15;
+			ehrec_off = (refbytes_al + naddrbytes + 15) & ~15;
+			framebytes = ehrec_off + mono_wasm_jit_ehrec_layout ()->size;
 		} else
 #endif
 		framebytes = (refbytes_al + naddrbytes + 15) & ~15;
@@ -5969,8 +5974,8 @@ co_ranges_done:
 				nrefslots = ns;
 				refbytes_al = (nrefslots * 4 + 7) & ~7;
 				if (ehrec_on) {
-					ehrec_off = (refbytes_al + naddrbytes + 7) & ~7;
-					framebytes = (ehrec_off + mono_wasm_jit_ehrec_layout ()->size + 15) & ~15;
+					ehrec_off = (refbytes_al + naddrbytes + 15) & ~15;
+					framebytes = ehrec_off + mono_wasm_jit_ehrec_layout ()->size;
 				} else {
 					framebytes = (refbytes_al + naddrbytes + 15) & ~15;
 				}
@@ -6263,6 +6268,11 @@ co_ranges_done:
 #define EMIT_IC_VPIC_CAPVAL() do { if (mono_wasm_jit_ic_remat) { wasm_op (&body, WASM_OP_GLOBAL_GET); wasm_uleb (&body, 4); \
 	wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 0); } \
 	else wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) vpic_capval_idx); } while (0)
+/* The tables are paged (interp.c WJ_PIC_PAGE): from the directory's address to its entry for this site's page. The entry is
+ * biased, so the site's offset in the whole table is still its offset from there. */
+#define EMIT_IC_PAGE() do { wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 0); \
+	wasm_const_name (&body, WJ_SYM_SITE_PAGE, vic, WJ_PIC_DIR_OFF (vpic_site), 0); \
+	wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, WJ_PIC_DIR_OFF (vpic_site)); } while (0)
 #define EMIT_IC_DPIC_PTR() do { if (mono_wasm_jit_ic_remat) { wasm_op (&body, WASM_OP_GLOBAL_GET); wasm_uleb (&body, 5); } \
 	else wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) dpic_ptr_idx); } while (0)
 #define EMIT_IC_DPIC_CAPVAL() do { if (mono_wasm_jit_ic_remat) { wasm_op (&body, WASM_OP_GLOBAL_GET); wasm_uleb (&body, 6); \
@@ -6293,10 +6303,11 @@ co_ranges_done:
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); wasm_i32_const (&body, 0); EHREC_I32_STORE (_L->lmf_addr); \
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); wasm_i32_const (&body, 0); EHREC_I32_STORE (_L->lmf_method); \
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); wasm_i32_const (&body, _L->kind_il_state); EHREC_I32_STORE (_L->kind); \
+	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); wasm_i32_const (&body, 0); EHREC_I32_STORE (_L->pad); \
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); EHREC_ADDR (_L->il); EHREC_I32_STORE (_L->il_state); \
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); EHREC_ADDR (_L->il); \
 	wasm_const_name (&body, WASM_CONST_PLAIN, NULL, (guint32) _L->magic_key, 0); \
-	wasm_i32_const (&body, (gint32) _L->magic_key); wasm_op (&body, WASM_OP_I32_XOR); EHREC_I32_STORE (_L->magic); \
+	wasm_i32_const (&body, (gint32) _L->magic_key); wasm_op (&body, WASM_OP_I32_OR); EHREC_I32_STORE (_L->magic); \
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); wasm_i32_const (&body, (gint32) (intptr_t) cfg->method); EHREC_I32_STORE (_L->il_method); \
 	/* this body's EH table: it carries the InterpMethod the body was compiled against (an exception in this frame resolves \
 	 * clauses through it, H1) and, under MONO_WASM_JIT_EH_JTAB, the body's own clauses for exception pass 1/2 */ \
@@ -6350,9 +6361,9 @@ co_ranges_done:
 	wasm_op (&body, WASM_OP_END); \
 	} while (0)
 /* MONO_WASM_JIT_EH_SLIM (knob comment in mini-wasm.c, record in interp.c). The head is at s.b + WJ_SCRATCH_LMFHEAD_SLOT,
- * re-derived at each use like the mirror was. The push writes seven record words and the head; `prev`, the two
- * plain-LMF words and the finally-save depth stay unwritten (the frame scan is conservative, so a stale word there is at
- * most a pin), and the IL offset written is the entry block's, whose own store is skipped (the block loop tests the same
+ * re-derived at each use like the mirror was. The push writes seven record words and the head, and zeroes `prev`, the two
+ * plain-LMF words, the finally-save depth and the padding: nothing reads them, but the frame scan is conservative, and a
+ * stale word in the frame of a thread's main loop pins what it happens to point at for good. The IL offset written is the entry block's, whose own store is skipped (the block loop tests the same
  * condition). ehlmf_idx is free in this mode and holds the pop's link. */
 #define EHSLIM_HEAD_LOAD() do { wasm_op (&body, WASM_OP_GLOBAL_GET); wasm_uleb (&body, 7); \
 	wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, WJ_SCRATCH_LMFHEAD_SLOT); } while (0)
@@ -6363,10 +6374,13 @@ co_ranges_done:
 	wasm_i32_const (&body, 2); wasm_op (&body, WASM_OP_I32_OR); \
 	EHREC_I32_STORE (_L->previous_lmf); \
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); wasm_i32_const (&body, _L->kind_il_state); EHREC_I32_STORE (_L->kind); \
+	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); wasm_i64_const (&body, 0); wasm_op (&body, WASM_OP_I64_STORE); wasm_memarg (&body, 2, (guint32) (ehrec_off + _L->lmf_addr)); \
+	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); wasm_i64_const (&body, 0); wasm_op (&body, WASM_OP_I64_STORE); wasm_memarg (&body, 2, (guint32) (ehrec_off + _L->prev)); \
+	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); wasm_i32_const (&body, 0); EHREC_I32_STORE (_L->pad); \
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); EHREC_ADDR (_L->il); EHREC_I32_STORE (_L->il_state); \
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); EHREC_ADDR (_L->il); \
 	wasm_const_name (&body, WASM_CONST_PLAIN, NULL, (guint32) _L->magic_key, 0); \
-	wasm_i32_const (&body, (gint32) _L->magic_key); wasm_op (&body, WASM_OP_I32_XOR); EHREC_I32_STORE (_L->magic); \
+	wasm_i32_const (&body, (gint32) _L->magic_key); wasm_op (&body, WASM_OP_I32_OR); EHREC_I32_STORE (_L->magic); \
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); wasm_i32_const (&body, (gint32) (intptr_t) cfg->method); EHREC_I32_STORE (_L->il_method); \
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); wasm_i32_const (&body, (gint32) (intptr_t) eh_table); EHREC_I32_STORE (_L->desc); \
 	wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) refbase_idx); \
@@ -8584,7 +8598,8 @@ wj_ug_again:
 			}
 			case OP_MEMORY_BARRIER:
 #ifndef DISABLE_THREADS
-				/* Only a SEQ barrier gets a fence, as mini-amd64.c does.
+				/* On a host with x86's memory model only a SEQ barrier gets a fence, as mini-amd64.c does. The rest of
+				 * this comment is about such a host; an ARM one is at its end.
 				 *
 				 * This used to fence unconditionally ("match the jiterpreter"), but
 				 * MINT_MONO_MEMORY_BARRIER is the lowering of the SEQ case only; copying it for ACQ/REL
@@ -8618,8 +8633,19 @@ wj_ug_again:
 				 *
 				 * SEQ keeps a real fence here deliberately: Java volatile (IKVM emits Thread.MemoryBarrier)
 				 * needs StoreLoad, and so do .NET patterns that expect a physical full barrier. These
-				 * modules never pass through wasm-opt, so this atomic.fence survives to V8's mfence. */
-				if (ins->backend.memory_barrier_kind == MONO_MEMORY_BARRIER_SEQ) {
+				 * modules never pass through wasm-opt, so this atomic.fence survives to V8's mfence.
+				 *
+				 * An ARM host reorders ordinary loads and ordinary stores, and what wasm's memory model promises is
+				 * beside the point: the front end's ACQ and REL barriers have to be there (mono_wasm_weak_host). One
+				 * LinkedBlockingQueue in ten broke without them: take () saw the count of an element before the link
+				 * to it. An ACQ barrier is mostly gone by now, its load made an atomic one
+				 * (mono_wasm_ir_volatile_loads); a REL one right before the store of a pointer makes that store
+				 * an atomic one, which V8 lowers to stlr; any other is a fence. */
+				if (mono_wasm_weak_host && ins->backend.memory_barrier_kind == MONO_MEMORY_BARRIER_REL && ins->next &&
+						(ins->next->opcode == OP_STORE_MEMBASE_REG || ins->next->opcode == OP_STOREI4_MEMBASE_REG) &&
+						ins->next->inst_offset >= 0 && !(ins->next->inst_offset & 3) && !(ins->next->flags & MONO_INST_UNALIGNED)) {
+					rel_store = ins->next;
+				} else if (ins->backend.memory_barrier_kind == MONO_MEMORY_BARRIER_SEQ || mono_wasm_weak_host) {
 					/* A Java volatile READ carries none since 2026-12-08 (the IKVM fork drops the leading barrier: the
 					 * store's trailing one is the StoreLoad); MONO_WASM_JIT_VOLATILE_LOAD, which turned that barrier and
 					 * its load into an atomic load in Java code only, is gone with it (findings 2026-12-08). */
@@ -9690,7 +9716,12 @@ wj_ug_again:
 		if (PFX) { wasm_op (&body, (WasmOpcode) (PFX)); wasm_u8 (&body, (guint8) (WOP)); } \
 		else wasm_op (&body, (WOP)); \
 		wasm_memarg (&body, (AL), (guint32) ins->inst_offset); } while (0)
-			case OP_STORE_MEMBASE_REG: case OP_STOREI4_MEMBASE_REG: STOREM (WASM_OP_I32_STORE, 2); break;
+			case OP_STORE_MEMBASE_REG: case OP_STOREI4_MEMBASE_REG:
+				if (ins == rel_store)   /* see OP_MEMORY_BARRIER */
+					STOREM_PFX (WASM_OP_ATOMIC_PREFIX, 0x17 /* i32.atomic.store */, 2);
+				else
+					STOREM (WASM_OP_I32_STORE, 2);
+				break;
 			case OP_STOREI1_MEMBASE_REG: STOREM (WASM_OP_I32_STORE8, 0); break;
 			case OP_STOREI2_MEMBASE_REG: STOREM (WASM_OP_I32_STORE16, 1); break;
 			case OP_STOREI8_MEMBASE_REG: STOREM (WASM_OP_I64_STORE, 3); break;
@@ -10317,6 +10348,7 @@ wj_ug_again:
 					 * icall wrapper (call->fptr = a wasm table index) with its signature +
 					 * captured args, so the cold path resolves the slot instead of trapping. */
 					gint32 ifptr;
+					gboolean may_fail = FALSE;
 #ifdef HOST_BROWSER
 					/* R317 (MONO_WASM_JIT_FAST_TLS): the current MonoInternalThread without the call --
 					 *     *(*(s.b + WJ_SCRATCH_THREAD_SLOT))   this thread's mono_wasm_tls_thread (threads.c)
@@ -10340,6 +10372,7 @@ wj_ug_again:
 					{
 						MonoJitICallInfo *iinfo = call->jit_icall_id ? mono_find_jit_icall_info (call->jit_icall_id) : NULL;
 						ifptr = (iinfo && iinfo->func) ? (gint32) (intptr_t) iinfo->func : (gint32) (intptr_t) call->fptr;
+						may_fail = iinfo && iinfo->func && iinfo->wrapper != iinfo->func;   /* not registered as needing no wrapper */
 					}
 #else
 					ifptr = 0x7ffe; /* offline dump: placeholder slot for encoder validation */
@@ -10383,6 +10416,19 @@ wj_ug_again:
 						mono_atomic_inc_i32 (&mono_wasm_jit_native_calli_emitted);
 					}
 					if (ct.ret != WASM_VOID && !wasm_st (&body, &lc, ins->dreg)) { fail = "icall dreg"; goto done; }
+#ifdef HOST_BROWSER
+					/* The end of the wrapper that was skipped: the exception the icall reports (mono_wasm_jit_icall_exception) */
+					if (may_fail) {
+						extern void mono_wasm_jit_icall_exception (void);
+						wasm_i32_const (&body, 0);
+						wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, (guint32) (gsize) &mono_thread_interruption_request_flag);
+						wasm_op (&body, WASM_OP_IF); wasm_u8 (&body, 0x40);
+						wj_emit_helper_call (&body, (gpointer) mono_wasm_jit_icall_exception, (guint32) resid_void_ti);
+						wasm_op (&body, WASM_OP_END);
+					}
+#else
+					(void) may_fail;
+#endif
 					break;
 				}
 				if (!csig) { fail = "null sig call"; goto done; }
@@ -12080,8 +12126,8 @@ vcall_nullchk_done:
 									WJ_HINT2 (0, WJC_BRANCH_HINT_IC);
 									wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 1 + l0d);   /* no PIC yet -> $cslow */
 									EMIT_IC_VPIC_PTR ();
-									wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 0);
-									wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) aic_ti_idx);   /* the PIC array base */
+									EMIT_IC_PAGE ();
+									wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) aic_ti_idx);   /* the site's (biased) page */
 									/* way 0 */
 									wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_vtab_idx);
 									wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_ti_idx);
@@ -12125,7 +12171,7 @@ vcall_nullchk_done:
 										wasm_i32_const (&body, (gint32) wj_mcache_bhash (_b)); wasm_op (&body, WASM_OP_I32_XOR);
 										wasm_i32_const (&body, WJ_MCACHE_N - 1); wasm_op (&body, WASM_OP_I32_AND);
 										wasm_i32_const (&body, 4); wasm_op (&body, WASM_OP_I32_SHL);
-										wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_ti_idx);
+										EMIT_IC_VPIC_PTR (); wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 0);   /* the directory, which the cache is in front of */
 										wasm_op (&body, WASM_OP_I32_ADD);
 										wasm_i32_const (&body, _mcp); wasm_op (&body, WASM_OP_I32_SUB);
 										wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) vc_fslot_idx);   /* scratch: the entry address */
@@ -12192,9 +12238,9 @@ vcall_nullchk_done:
 									EMIT_IC_VPIC_CAPVAL ();
 									wasm_op (&body, WASM_OP_I32_GE_U);
 									wasm_op (&body, WASM_OP_BR_IF); wasm_uleb (&body, 0);
-									/* entry = *TLS-ptr + site * ways * stride */
+									/* entry = page + site * ways * stride */
 									EMIT_IC_VPIC_PTR ();
-									wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 0);
+									EMIT_IC_PAGE ();
 									wasm_const_name (&body, WJ_SYM_SITE_VPIC, vic, (guint32) (vpic_site * mono_wasm_jit_vcall_ways * vpic_stride), (guint32) (0));
 									wasm_i32_const (&body, (gint32) (vpic_site * mono_wasm_jit_vcall_ways * vpic_stride));
 									wasm_op (&body, WASM_OP_I32_ADD);
@@ -12279,7 +12325,7 @@ vcall_nullchk_done:
 									 * below, exactly as for the fslot IC, so the `i32.const; i32.add` disappears from
 									 * every delegate dispatch (~1015M per window). */
 									EMIT_IC_DPIC_PTR ();
-									wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 0);
+									EMIT_IC_PAGE ();
 									wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) dic_base_idx);
 								}
 								/*
@@ -12662,7 +12708,7 @@ vcall_nullchk_done:
 								 * moving cursor, so it is computed inside $way_fail below, i.e. only when way zero
 								 * misses. Net: 2 fewer ops per dispatch on ~822M fslot-IC dispatches per window. */
 								EMIT_IC_VPIC_PTR ();
-								wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 0);
+								EMIT_IC_PAGE ();
 								wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) aic_ti_idx);
 								/* Only the monomorphic/MRU way is emitted straight-line. */
 							for (way = 0; way < 1; ++way) {
@@ -12755,8 +12801,8 @@ vcall_nullchk_done:
 								wj_count (vc_mid_slot == -2 ? WJC_MID_IC_SKIP_IFACE : WJC_MID_IC_SKIP_OTHER);
 							}
 							{ extern int mono_wasm_jit_f9, mono_wasm_jit_mcache_prefix (void);
-							  /* plan2x F9: (vtable, base) -> f-slot, per thread, in front of the PIC array (aic_ti is the
-							   * array base here, and way zero's bounds check already proved the array exists). A
+							  /* plan2x F9: (vtable, base) -> f-slot, per thread, in front of the PIC directory (way zero's
+							   * bounds check already proved it exists). A
 							   * non-generic base only: for a shared generic site the pair does not determine the target. */
 							  MonoMethod *_b = call->method;
 #ifdef HOST_BROWSER   /* the prefix lives in interp.c's HOST_BROWSER region; mono-aot-cross links this file too */
@@ -12777,7 +12823,7 @@ vcall_nullchk_done:
 									wasm_i32_const (&body, (gint32) wj_mcache_bhash (_b)); wasm_op (&body, WASM_OP_I32_XOR);
 									wasm_i32_const (&body, WJ_MCACHE_N - 1); wasm_op (&body, WASM_OP_I32_AND);
 									wasm_i32_const (&body, 4); wasm_op (&body, WASM_OP_I32_SHL);
-									wasm_op_local (&body, WASM_OP_LOCAL_GET, (guint32) aic_ti_idx);
+									EMIT_IC_VPIC_PTR (); wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 0);   /* the directory, which the cache is in front of */
 									wasm_op (&body, WASM_OP_I32_ADD);
 									wasm_i32_const (&body, _mcp); wasm_op (&body, WASM_OP_I32_SUB);
 									wasm_op_local (&body, WASM_OP_LOCAL_SET, (guint32) vc_fslot_idx);   /* scratch: the entry address */
@@ -12842,7 +12888,7 @@ vcall_nullchk_done:
 										wasm_i32_const (&body, vpic_stride); wasm_op (&body, WASM_OP_I32_ADD);
 										wasm_op_local (&body, WASM_OP_LOCAL_TEE, (guint32) aic_ti_idx);
 										EMIT_IC_VPIC_PTR ();
-										wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, 0);
+										EMIT_IC_PAGE ();
 										/* End of the ways this site actually checks. The site's REGION is still
 										 * global-width (stride unchanged), so this is base + ic_ways entries, not
 										 * the start of the next site — those two coincide only when the site was
@@ -13974,7 +14020,11 @@ wj_ug_done:
 				int di;
 				memset (&sdeps, 0, sizeof (sdeps));
 				wj_site_bytes = wasm_count_bytes;
-				wj_assemble (am, 1, 1, &pol, &out, NULL, &sdeps, wj_sw_sites);
+				if (!wj_assemble (am, 1, 1, &pol, &out, NULL, &sdeps, wj_sw_sites)) {
+					wj_asm_deps_free (&sdeps);
+					fail = "no memory for the module";
+					goto done;
+				}
 				wj_site_bytes = wasm_count_bytes - wj_site_bytes;   /* compiles are serialized: the delta is this module's */
 				for (di = 0; di < sdeps.n; ++di) {
 					int before = cfg->wasm_jit_result.ndirect_deps;
@@ -14164,17 +14214,16 @@ wj_ug_done:
 			mono_wasm_jit_counters [WJC_EPOCH_REFUSED_LOCAL]++;
 			cfg->wasm_jit_result.retriable = 1;
 		} else if (e_slot > 0 && f_slot > 0) {
-			void *cached = g_malloc ((gsize) out.len);
+			void *cached = wj_bytes_keep (out.data, out.len);
 			guint32 payload = wj_payload_new ();   /* W1 C0: this module, here and in the registry */
 			char ierr [512]; ierr [0] = 0;   /* R470: room for the R459 [h ...] probe after V8's message */
-			memcpy (cached, out.data, out.len);
 			/* R516: what a V8 frame in this module is -- method, and the InterpMethod its IL came from -- for the
 			 * stack walk, keyed by the payload every instantiation of these bytes is handed. */
 			{ const void *swi = wj_sw_tab;
 			  const guint8 has_g = wj_cd_glen > 0;
 			  mono_wasm_stackwalk_module_note (payload, 1, &cfg->method, (gpointer const *) &cfg->wasm_jit_caller_imethod,
 			                                   (const WasmSites *const *) wj_sw_sites, &swi, &wj_sw_n,
-			                                   has_g ? &has_g : NULL, (const guint8 *) cached, (int) out.len); }
+			                                   has_g ? &has_g : NULL, out.data, (int) out.len); }
 			/* Validate by instantiating once on THIS thread (also populates this thread's table).
 			 * If the module is invalid (a codegen bug for some opcode shape), bail to the interpreter
 			 * here rather than letting another thread trap on a placeholder slot at invoke time. */
@@ -14235,7 +14284,7 @@ wj_ug_done:
 						cfg->wasm_jit_result.retriable = 1;
 					cfg->wasm_jit_result.desc_id = 0;
 					{ extern void mono_wasm_jit_bytes_forget (const void *bytes); mono_wasm_jit_bytes_forget (cached); }   /* R462 */
-					g_free (cached);
+					mono_wasm_jit_bytes_free (cached);
 					cached = NULL;
 				} else {
 					{ WjRegEntry *sre = wj_reg_at (cfg->wasm_jit_result.desc_id - 1);
@@ -14255,6 +14304,8 @@ wj_ug_done:
 						{ extern int mono_wasm_jit_b4_seed;
 						  if ((mono_wasm_jit_b4_seed & 2) && old_body && wj_stored_body && old_body != wj_stored_body)
 							wj_edge_inherit (wj_stored_body, old_body); }
+						wj_body_cool (wj_stored_body);
+						mono_memory_write_barrier ();
 						sre->body = wj_stored_body;
 						sre->body_nparams_p1 = wj_stored_body ? (gint16) (wj_stored_body->nparams + 1) : sre->body_nparams_p1;
 						sre->body_tier = (guint8) (0x80 | (cfg->wasm_jit_tier & 0xf) | (cfg->wasm_jit_t1_down ? 0x10 : 0));
@@ -14313,7 +14364,7 @@ wj_ug_done:
 				  cfg->wasm_jit_result.retriable = _perm ? 0 : 1;
 				  if (G_UNLIKELY (mono_wasm_jit_stats) && _perm) mono_wasm_jit_count (WJC_INVALID_PERM); }
 				{ extern void mono_wasm_jit_bytes_forget (const void *bytes); mono_wasm_jit_bytes_forget (cached); }   /* R462 */
-				g_free (cached);
+				mono_wasm_jit_bytes_free (cached);
 				if (G_UNLIKELY (mono_wasm_jit_stats)) mono_wasm_jit_count (WJC_INVALID);
 				if (mono_wasm_jit_verbose >= 1) { printf ("WASM_JIT_INVALID %s e_slot=%d len=%u : %s\n", mname, e_slot, (unsigned) out.len, ierr); }
 			}

@@ -62,6 +62,87 @@ namespace System.Reflection
             }
         }
 
+        // A resource of an assembly that is read on demand: its bytes stay where the assembly is, instead of being copied to
+        // memory for as long as the assembly lives (a jar of tens of MB, for a caller that asks for its length).
+        private sealed class ManifestResourceRangeStream : Stream
+        {
+            private readonly IntPtr image;
+            private readonly uint start;
+            private readonly int length;
+            private readonly Module module; // keeps the image
+            private long position;
+
+            public ManifestResourceRangeStream(IntPtr image, uint start, int length, Module module)
+            {
+                this.image = image;
+                this.start = start;
+                this.length = length;
+                this.module = module;
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => true;
+            public override bool CanWrite => false;
+            public override long Length => length;
+
+            public override long Position
+            {
+                get => position;
+                set
+                {
+                    ArgumentOutOfRangeException.ThrowIfNegative(value);
+                    position = value;
+                }
+            }
+
+            public override unsafe int Read(Span<byte> buffer)
+            {
+                int count = (int)Math.Min(buffer.Length, Math.Max(0, length - position));
+                if (count == 0)
+                    return 0;
+
+                fixed (byte* to = buffer)
+                {
+                    if (!ReadManifestResourceRange(image, start + (uint)position, to, count))
+                        throw new IOException();
+                }
+
+                GC.KeepAlive(module);
+                position += count;
+                return count;
+            }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                ValidateBufferArguments(buffer, offset, count);
+                return Read(buffer.AsSpan(offset, count));
+            }
+
+            public override int ReadByte()
+            {
+                byte value = 0;
+                return Read(new Span<byte>(ref value)) == 0 ? -1 : value;
+            }
+
+            public override long Seek(long offset, SeekOrigin origin)
+            {
+                long to = offset + origin switch
+                {
+                    SeekOrigin.Begin => 0,
+                    SeekOrigin.Current => position,
+                    SeekOrigin.End => length,
+                    _ => throw new ArgumentException(SR.Argument_InvalidSeekOrigin, nameof(origin))
+                };
+                if (to < 0)
+                    throw new IOException(SR.IO_SeekBeforeBegin);
+                return position = to;
+            }
+
+            public override void Flush() { }
+            public override void SetLength(long value) => throw new NotSupportedException(SR.NotSupported_UnwritableStream);
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException(SR.NotSupported_UnwritableStream);
+        }
+
         //
         // KEEP IN SYNC WITH _MonoReflectionAssembly in /mono/mono/metadata/object-internals.h
         // and AssemblyBuilder.cs.
@@ -228,6 +309,10 @@ namespace System.Reflection
                 int length;
                 Module? resourceModule = null;
                 RuntimeAssembly? assembly = this;
+                IntPtr range = GetManifestResourceRange(new QCallAssembly(ref assembly), name, out uint start, out length, ObjectHandleOnStack.Create(ref resourceModule));
+                if (range != IntPtr.Zero)
+                    return new ManifestResourceRangeStream(range, start, length, resourceModule!);
+
                 byte* data = (byte*)GetManifestResourceInternal(new QCallAssembly(ref assembly), name, out length, ObjectHandleOnStack.Create(ref resourceModule));
                 if (data == null) {
                     assembly = AssemblyLoadContext.OnResourceResolve(assembly!, name);
@@ -482,6 +567,12 @@ namespace System.Reflection
 
         [MethodImplAttribute(MethodImplOptions.InternalCall)]
         private static extern bool GetManifestResourceInfoInternal(QCallAssembly assembly, string name, ManifestResourceInfo info);
+
+        [MethodImplAttribute(MethodImplOptions.InternalCall)]
+        private static extern IntPtr GetManifestResourceRange(QCallAssembly assembly, string name, out uint start, out int size, ObjectHandleOnStack module);
+
+        [MethodImplAttribute(MethodImplOptions.InternalCall)]
+        private static extern unsafe bool ReadManifestResourceRange(IntPtr image, uint start, byte* to, int size);
 
         [MethodImplAttribute(MethodImplOptions.InternalCall)]
         private static extern IntPtr /* byte* */ GetManifestResourceInternal(QCallAssembly assembly, string name, out int size, ObjectHandleOnStack module);

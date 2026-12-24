@@ -1075,6 +1075,17 @@ mono_wasm_seq_fence (void)
 	mono_memory_barrier ();
 }
 
+/*
+ * mono_wasm_weak_fence:
+ *
+ *   The same for an ACQ or REL OP_MEMORY_BARRIER, which only a host with a weak memory model needs.
+ */
+void
+mono_wasm_weak_fence (void)
+{
+	mono_memory_barrier_weak_host ();
+}
+
 void
 mini_llvmonly_throw_nullref_exception (void)
 {

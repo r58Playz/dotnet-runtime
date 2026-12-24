@@ -9661,8 +9661,9 @@ generate_compacted_code (InterpMethod *rtm, TransformData *td)
 	// super instruction pass
 	size = interp_compute_native_offset_estimates (td, TRUE);
 
-	// Generate the compacted stream of instructions
-	td->new_code = ip = (guint16*)imethod_alloc0 (td, size * sizeof (guint16));
+	// Generate the compacted stream of instructions. The size is an estimate, a quarter over on average, so it goes to the
+	// transform's own memory first and what the method keeps is as long as the code is.
+	td->new_code = ip = (guint16*)mono_mempool_alloc0 (td->mempool, size * sizeof (guint16));
 
 	if (td->patchpoint_data_n) {
 		g_assert (mono_interp_tiering_enabled ());
@@ -9718,6 +9719,13 @@ generate_compacted_code (InterpMethod *rtm, TransformData *td)
 	handle_relocations (td);
 
 	g_ptr_array_free (td->relocs, TRUE);
+
+	// Everything that refers to the code does so by offset until here
+	gsize code_len = td->new_code_end - td->new_code;
+	guint16 *code = (guint16*)imethod_alloc0 (td, code_len * sizeof (guint16));
+	memcpy (code, td->new_code, code_len * sizeof (guint16));
+	td->new_code = code;
+	td->new_code_end = code + code_len;
 }
 
 /*

@@ -6,6 +6,7 @@
 
 #include <config.h>
 #include <glib.h>
+#include <stdlib.h>
 #include <string.h>
 #include "wasm-encoder.h"
 
@@ -644,8 +645,9 @@ wasm_buf_ensure (WasmBuf *b, guint32 extra)
 	if (need <= b->cap)
 		return;
 	cap = b->cap ? b->cap : WASM_BUF_MIN_CAP;
+	/* by a quarter past 1 MB: a group's module is a few MB, and doubling asks a nearly full memory for 8 in one piece */
 	while (cap < need)
-		cap *= 2;
+		cap = cap < (1 << 20) ? cap * 2 : cap + cap / 4;
 	if (cap > 0xffffffffu)
 		g_error ("wasm-encoder buffer exceeds 4GB");   /* unreachable for real JIT modules */
 	b->cap = (guint32) cap;
@@ -891,27 +893,63 @@ emit_section (WasmBuf *out, guint8 id, const WasmBuf *sec)
 }
 
 
-static void
-emit_code_entry (WasmBuf *sec, const WasmLocalGroup *locals, guint32 nlocal_groups, const WasmBuf *body)
+static guint32
+uleb_len (guint32 value)
 {
-	WasmBuf entry;
-	guint32 i, ngroups = 0;
-	wasm_buf_init (&entry);
-	for (i = 0; i < nlocal_groups; ++i)
-		if (locals [i].count > 0)
-			ngroups++;
-	wasm_uleb (&entry, ngroups);
+	guint32 n = 1;
+	while (value >>= 7)
+		n++;
+	return n;
+}
+
+/* The bytes of one function in the code section after its size: local declarations, body, end. */
+static guint32
+code_entry_len (const WasmLocalGroup *locals, guint32 nlocal_groups, const WasmBuf *body)
+{
+	guint32 i, ngroups = 0, len = body->len + 1;
 	for (i = 0; i < nlocal_groups; ++i) {
 		if (locals [i].count == 0)
 			continue;
-		wasm_uleb (&entry, locals [i].count);
-		wasm_u8 (&entry, (guint8) locals [i].type);
+		ngroups++;
+		len += uleb_len (locals [i].count) + 1;
 	}
-	wasm_bytes (&entry, body->data, body->len);
-	wasm_u8 (&entry, WASM_OP_END);
-	wasm_uleb (sec, entry.len);
-	wasm_bytes (sec, entry.data, entry.len);
-	wasm_buf_free (&entry);
+	return len + uleb_len (ngroups);
+}
+
+static void
+emit_code_entry (WasmBuf *out, const WasmLocalGroup *locals, guint32 nlocal_groups, const WasmBuf *body)
+{
+	guint32 i, ngroups = 0, start;
+	wasm_uleb (out, code_entry_len (locals, nlocal_groups, body));
+	start = out->len;
+	for (i = 0; i < nlocal_groups; ++i)
+		if (locals [i].count > 0)
+			ngroups++;
+	wasm_uleb (out, ngroups);
+	for (i = 0; i < nlocal_groups; ++i) {
+		if (locals [i].count == 0)
+			continue;
+		wasm_uleb (out, locals [i].count);
+		wasm_u8 (out, (guint8) locals [i].type);
+	}
+	wasm_bytes (out, body->data, body->len);
+	wasm_u8 (out, WASM_OP_END);
+	g_assert (out->len - start == code_entry_len (locals, nlocal_groups, body));
+}
+
+/* Room for EXTRA more bytes, or FALSE and an unchanged buffer. The other writers end the process when memory is out. */
+static gboolean
+wasm_buf_try_reserve (WasmBuf *b, guint32 extra)
+{
+	guint64 need = (guint64) b->len + extra;
+	guint8 *data;
+	if (need <= b->cap)
+		return TRUE;
+	if (need > 0xffffffffu || !(data = (guint8 *) realloc (b->data, (size_t) need)))
+		return FALSE;
+	b->data = data;
+	b->cap = (guint32) need;
+	return TRUE;
 }
 
 
@@ -1103,7 +1141,7 @@ asm_method_body (const WasmAsmMember *members, guint32 nmembers, guint32 k, guin
 	return NULL;
 }
 
-void
+gboolean
 wasm_module_assemble_ex (const WasmAsmMember *members, guint32 nmembers, guint32 nexport,
                          gboolean import_table, gboolean import_eh_tag, guint32 eh_type_idx,
                          const WasmFuncImport *fimports, guint32 nfimports,
@@ -1274,18 +1312,36 @@ wasm_module_assemble_ex (const WasmAsmMember *members, guint32 nmembers, guint32
 		}
 	}
 
-	/* Code section (10): same order as the function section. */
-	wasm_buf_init (&sec);
-	wasm_uleb (&sec, nmembers * 2 + ng);
-	for (i = 0; i < nmembers; ++i)
-		emit_code_entry (&sec, members [i].locals, members [i].nlocal_groups, members [i].f_body);
-	for (i = 0; i < nmembers; ++i)
-		emit_code_entry (&sec, no_locals, 1, members [i].e_body);
-	for (i = 0; i < nmembers; ++i)
-		if (members [i].g_body)
-			emit_code_entry (&sec, members [i].locals, members [i].nlocal_groups, members [i].g_body);
-	emit_section (out, 10, &sec);
-	wasm_buf_free (&sec);
+	/* Code section (10): same order as the function section. Nearly all of the module, several MB for a big group, so its
+	 * size is worked out first: it is written in place into one allocation (an eighth more, for the names), and a memory
+	 * that has no such piece free is the caller's to deal with. */
+	{
+		guint32 len = uleb_len (nmembers * 2 + ng), l;
+#define ADD_ENTRY(locals, n, body) do { l = code_entry_len ((locals), (n), (body)); len += uleb_len (l) + l; } while (0)
+		for (i = 0; i < nmembers; ++i) {
+			ADD_ENTRY (members [i].locals, members [i].nlocal_groups, members [i].f_body);
+			ADD_ENTRY (no_locals, 1, members [i].e_body);
+			if (members [i].g_body)
+				ADD_ENTRY (members [i].locals, members [i].nlocal_groups, members [i].g_body);
+		}
+#undef ADD_ENTRY
+		if (!wasm_buf_try_reserve (out, len + len / 8 + 64)) {
+			out->len = 0;
+			return FALSE;
+		}
+		wasm_u8 (out, 10);
+		wasm_uleb (out, len);
+		l = out->len;
+		wasm_uleb (out, nmembers * 2 + ng);
+		for (i = 0; i < nmembers; ++i)
+			emit_code_entry (out, members [i].locals, members [i].nlocal_groups, members [i].f_body);
+		for (i = 0; i < nmembers; ++i)
+			emit_code_entry (out, no_locals, 1, members [i].e_body);
+		for (i = 0; i < nmembers; ++i)
+			if (members [i].g_body)
+				emit_code_entry (out, members [i].locals, members [i].nlocal_groups, members [i].g_body);
+		g_assert (out->len - l == len);
+	}
 
 	/* Origin map (MONO_WASM_JIT_ORIGIN): custom section "wj.origin", after the code section. Offsets are relative
 	 * to the start of each function's local declarations, like the branch hints above, and that length is
@@ -1342,6 +1398,7 @@ wasm_module_assemble_ex (const WasmAsmMember *members, guint32 nmembers, guint32
 			wasm_buf_free (&osec);
 		}
 	}
+	return TRUE;
 }
 
 /*

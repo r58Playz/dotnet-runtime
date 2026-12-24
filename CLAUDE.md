@@ -207,6 +207,28 @@ call"). Line numbers drift: if something surprising turns up, re-check the tree 
   captures only `MONO_WASM_EXC_SW_PREFIX` frames and extends past them only when the handler is further down, and a
   fresh throw of an object thrown before (Java's stackless singletons) keeps the LMF trace (`MONO_WASM_EXC_REUSED`,
   `exc_reused=`): 26.4.1's Netty threads throw one ~440 times a second (findings 2026-12-21).
+* **A wasm engine compiles ordinary loads and stores to the host's own** (2026-12-22), so a pointer published with a plain store is seen after
+  what it points to on x86, and not always on ARM. Acquire and release barriers go through `mono_memory_barrier_weak_host` (C) and
+  `mono_wasm_weak_fence` (JIT and AOT), which do nothing on x86; `MONO_WASM_WEAK_HOST=0/1` overrides the detection. A barrier that is empty
+  on wasm because x86 needs none is a bug here.
+* **What fills the 4 GiB** (modded 1.7.10, 41,000 classes, in a world): the GC heap 2.2 GB, native 1.45-1.55 GB. Whatever is sized by the
+  number of interfaces, methods or threads needs pages or chunks: interface bitmaps (`MONO_PAGED_INTERFACE_BITMAP`; read one through the
+  macros only) and the JIT's per-thread tables have them. `sbrk` never goes down, and "native" in the page header is what malloc has in use.
+* **GC objects of 64 MB and more lie at the end of memory, from the top down** (`mono-mmap-wasm.c`, needs FNA-WASM-Build's `emsdk.15.patch`;
+  malloc'ed without it). A stack is scanned conservatively and is full of words that look like addresses (the low half of 60 s in
+  nanoseconds is 0xF8475800, a `ThreadPoolExecutor`'s state 0xE0000000), and one of them kept a dead 256 MB array for good. So a major
+  collection notes which MB such words point into (`mono_wasm_valloc_high_avoid`) and a block goes where the fewest do: it can lie anywhere
+  above `sbrk`, with others above it, in memory that has not been grown yet. Two more things keep what is dead from being
+  found: `parked_since` (a thread asleep since before a huge object was made cannot refer to it) and clearing a frame's dead slots.
+* **Anything scanned conservatively for the length of a thread must be cleared after use.** The OSR transfer state was not, and pinned what
+  the last transfer had in its locals (`mono_wasm_jit_osr_done`). Still open: a JIT body's C frame keeps stale copies of locals while it runs.
+* **An interpreter stack is four segments** (64/128/256/576 KB, allocated on demand), because a program with 150 threads had 150 MB of
+  them. `stack_pointer` can be in another segment than the caller's frame: enter with `interp_stack_enter`, go back with
+  `interp_stack_set_pointer`, and never take the difference of two stack pointers.
+* **The first pass of an exception runs again after every finally block in JIT code** (`mono_wasm_jit_endfinally_rethrow`). The trace is
+  complete by then: `exc_after_finally` keeps it. Recording the frames again made unwinding 80 frames of `synchronized` take 5 s and a trace
+  of 41 frames 902 long.
+* **An icall called without a wrapper can still raise**: JIT code tests `mono_wasm_jit_icall_exception` after those marked `may_fail`.
 
 ## Architecture invariants -- check a design against these before building it
 
@@ -825,6 +847,9 @@ unread (below), 2026-12-22: FO 19.8 s against 29.2 compared, 262n 13.1 against 1
   without the image, and remembers it as refused (localStorage `ikvmcraft-class-images`; a crash or a dead page has to happen twice).
   So a run on a reused profile may not be using its image. `IKVM_CLASS_IMAGE_TEST_CHANGE=<class>` defines one class from other bytes,
   to provoke it: one a loader defines (`world.level.block.Block`; `util.Mth` is reached by compiled code alone, and nothing notices).
+* **What the runtime's compiler does to a class under `#if !IMPORTER`, an image's class does not have.** Until 2026-12-23 that was JLS 12.4.2 step 7, initializing
+  superinterfaces that declare default methods before the class: nothing failed, but where an interface and an enum need each other's statics, the one that is first
+  decides, and GTNH's `IAlignment.STATES_COUNT` was 0 for good. A log that is compared line by line with HotSpot's shows such things.
 * **A transform inserted with `JavaMoveType.Before` at a jump's target is dead code**: it lands in front of the label. Use `AfterLabels`, and look at the transformed class
   (`~/fna-wasm/xrt-build/knotform/go.sh` does it for Fabric's loader without a deploy).
 * **Saved code** (`mini-wasm-codeimage.inc`, `MONO_WASM_JIT_CODE_IMAGE_FILE=/code/<file>`, off by default) is a separate mechanism: a
@@ -865,7 +890,8 @@ measured.
 * **The canvas must not be transferred**: `wjharness/build/deploy.sh`'s post-publish patch decides it by testing
   `window.WINK_GL_MAIN`, and deploy refuses without that test (the Makefile's copy is not what deploy runs).
 * **A GPU readback on main stalls the render thread too.** gex_wgpu keeps CPU shadows only for indirect command buffers
-  and buffers up to 64 KiB (`GEX_WGPU_ADOPT_SHADOW`); the census's `GPU readbacks a frame on main` must read 0.
+  and buffers up to 64 KiB (`GEX_WGPU_ADOPT_SHADOW`); the census's `GPU readbacks a frame on main` must read 0. The destination of a copy
+  gets one only if the CPU has read the source (`gex_wgpu_copy_known`, 2026-12-23): every arena filled from a mapped ring had one before.
 * **A write-mapped persistent buffer is re-sent at every submit** unless it is FLUSH_EXPLICIT and non-coherent (GL leaves
   its unflushed writes undefined, and `glFlushMappedBufferRange` already uploaded the rest); other mappings send a diff.
   26.2's Sodium maps a 32 MB staging buffer that way, and sending it whole was 16 fps against 108 (R509; unconditional

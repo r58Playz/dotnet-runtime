@@ -205,6 +205,133 @@ valloc_tab_remove (void *addr)
 	return raw;
 }
 
+/*
+ * Huge GC objects lie at the end of memory, from the top down, like what a Unix process mmaps, and the malloc heap grows
+ * towards them from below (emscripten_sbrk_set_limit, FNA-WASM-Build's emsdk.15.patch; without it they are malloc'ed as
+ * the rest). Two reasons:
+ *   - the heap never shrinks, so a block of hundreds of MB in it leaves a hole that small blocks soon break up. Freed at
+ *     the end of memory it is part of the contiguous room again.
+ *   - the GC scans the C stacks conservatively, and a thread's stack has a dozen words that look like addresses: dates,
+ *     sizes, floats, flags in the high bits, the low half of a minute in nanoseconds. An array that covers a sixteenth of
+ *     memory is hit by one of them more often than not, and many stay for as long as the program runs. So the GC notes where
+ *     they point (mono_wasm_valloc_high_avoid), as Boehm's collector does with its black list, and a block goes to the
+ *     highest place that none points to, or that the fewest do.
+ */
+#ifdef HOST_BROWSER
+#include <emscripten/heap.h>
+extern int emscripten_sbrk_set_limit (uintptr_t limit) __attribute__ ((weak));
+#define HIGH_BLOCK_MIN ((size_t)64 << 20)   /* a smaller one below a huge one that dies would keep malloc out of its room */
+/* The last 16 MB are where small negative integers and opaque ARGB colours point, words that any stack is full of */
+#define HIGH_END_GAP ((size_t)16 << 20)
+#define HIGH_MALLOC_ROOM ((size_t)32 << 20)   /* what malloc can still take while there is a block above it */
+#define HIGH_MAX_BLOCKS 64
+static struct { uintptr_t start, end; } high_blocks [HIGH_MAX_BLOCKS];   /* from the highest down */
+static int high_count;
+static uintptr_t high_used_from = UINTPTR_MAX;   /* the lowest address a block ever started at: from there on memory may be dirty */
+static pthread_mutex_t high_lock = PTHREAD_MUTEX_INITIALIZER;
+size_t mono_wasm_valloc_high_bytes;
+
+/* For every MB of the address space whether a word that the GC scanned conservatively pointed there: bit 7 for the last major
+ * collection, bit 6 for the one before it... Written by the GC (sgen-gc.c), read here in no particular order. */
+guint8 mono_wasm_valloc_high_avoid [4096];
+
+/* The best place for a block in [LO, HI): the start and, in COST, how much points there. 0 = none fits. */
+static uintptr_t
+high_block_place (uintptr_t lo, uintptr_t hi, size_t size, size_t alignment, unsigned *cost)
+{
+	const uintptr_t step = MAX (alignment, (size_t)1 << 20);
+	uintptr_t best = 0;
+
+	if (hi < lo || hi - lo < size)
+		return 0;
+	for (uintptr_t start = (hi - size) & ~(uintptr_t)(alignment - 1); start >= lo; start -= step) {
+		unsigned c = 0;
+		for (uintptr_t mb = start >> 20; mb <= (start + size - 1) >> 20; ++mb)
+			c += mono_wasm_valloc_high_avoid [mb];
+		if (!best || c < *cost) {
+			best = start;
+			*cost = c;
+		}
+		if (!c || start < step)
+			break;
+	}
+	return best;
+}
+
+static void*
+high_block_alloc (size_t size, size_t alignment, gboolean zero)
+{
+	uintptr_t start = 0, dirty_from;
+	unsigned cost = 0;
+	int i = 0;
+
+	pthread_mutex_lock (&high_lock);
+	if (high_count < HIGH_MAX_BLOCKS) {
+		const uintptr_t end = emscripten_get_heap_max () - HIGH_END_GAP, brk = (uintptr_t)sbrk (0);
+		uintptr_t hi = end;
+		/* between the blocks, and below them all with some room left for malloc; if need be right at its end */
+		for (int k = 0; k <= high_count + 1; ++k) {
+			uintptr_t lo = k < high_count ? high_blocks [k].end : k == high_count ? brk + HIGH_MALLOC_ROOM : brk;
+			unsigned c = 0;
+			uintptr_t at = k <= high_count || !start ? high_block_place (lo, hi, size, alignment, &c) : 0;
+			if (at && (!start || c < cost)) {
+				start = at;
+				cost = c;
+				i = MIN (k, high_count);
+			}
+			if (k < high_count)
+				hi = high_blocks [k].start;
+		}
+		const gboolean lowest = i == high_count;
+		if (start && lowest && !emscripten_sbrk_set_limit (start))
+			start = 0;
+		/* above the others too: they need not reach the end of memory, so it may not have grown that far yet */
+		if (start && emscripten_get_heap_size () < start + size && !emscripten_resize_heap (start + size)) {
+			if (lowest)
+				emscripten_sbrk_set_limit (high_count ? high_blocks [high_count - 1].start : 0);
+			start = 0;
+		}
+	}
+	if (!start) {
+		pthread_mutex_unlock (&high_lock);
+		return NULL;
+	}
+	memmove (&high_blocks [i + 1], &high_blocks [i], (high_count - i) * sizeof (high_blocks [0]));
+	high_blocks [i].start = start;
+	high_blocks [i].end = start + size;
+	high_count++;
+	mono_wasm_valloc_high_bytes += size;
+	dirty_from = high_used_from;
+	high_used_from = MIN (high_used_from, start);
+	pthread_mutex_unlock (&high_lock);
+
+	if (zero && dirty_from < start + size) {
+		dirty_from = MAX (dirty_from, start);
+		memset ((void *)dirty_from, 0, start + size - dirty_from);
+	}
+	return (void *)start;
+}
+
+static gboolean
+high_block_free (uintptr_t addr)
+{
+	gboolean found = FALSE;
+
+	pthread_mutex_lock (&high_lock);
+	for (int i = 0; i < high_count && !found; ++i) {
+		if (high_blocks [i].start != addr)
+			continue;
+		found = TRUE;
+		mono_wasm_valloc_high_bytes -= high_blocks [i].end - addr;
+		high_count--;
+		memmove (&high_blocks [i], &high_blocks [i + 1], (high_count - i) * sizeof (high_blocks [0]));
+		emscripten_sbrk_set_limit (high_count ? high_blocks [high_count - 1].start : 0);
+	}
+	pthread_mutex_unlock (&high_lock);
+	return found;
+}
+#endif /* HOST_BROWSER */
+
 void*
 mono_valloc_aligned (size_t size, size_t alignment, int flags, MonoMemAccountType type)
 {
@@ -216,6 +343,15 @@ mono_valloc_aligned (size_t size, size_t alignment, int flags, MonoMemAccountTyp
 #endif
 
 	void *res = NULL;
+#ifdef HOST_BROWSER
+	if (type == MONO_MEM_ACCOUNT_SGEN_LOS && size >= HIGH_BLOCK_MIN && emscripten_sbrk_set_limit) {
+		res = high_block_alloc (size, alignment, (flags & MONO_MMAP_NOZERO) == 0);
+		if (res) {
+			mono_account_mem (type, (ssize_t)size);
+			return res;
+		}
+	}
+#endif
 	if (valloc_slack < 0) {
 		const char *e = getenv ("MONO_WASM_VALLOC_SLACK");
 		valloc_slack = e ? atoi (e) : 1;
@@ -235,7 +371,12 @@ mono_valloc_aligned (size_t size, size_t alignment, int flags, MonoMemAccountTyp
 		return NULL;
 
 #ifdef DISABLE_THREADS
-	if ((flags & MONO_MMAP_NOZERO) == 0 && old_sbrk > res) {
+	gboolean dirty = old_sbrk > res;
+#ifdef HOST_BROWSER
+	// or that a huge block used to be there
+	dirty |= (uintptr_t)res + size > high_used_from;
+#endif
+	if ((flags & MONO_MMAP_NOZERO) == 0 && dirty) {
 		// this means that we got an old block, not the new block from sbrk
 		memset (res, 0, size);
 	}
@@ -255,6 +396,12 @@ mono_vfree (void *addr, size_t length, MonoMemAccountType type)
 {
 	// NOTE: this doesn't implement partial freeing like munmap does
 	// (sgen's major heap frees only whole arenas on wasm, R502)
+#ifdef HOST_BROWSER
+	if (type == MONO_MEM_ACCOUNT_SGEN_LOS && length >= HIGH_BLOCK_MIN && high_block_free ((uintptr_t)addr)) {
+		mono_account_mem (type, -(ssize_t)length);
+		return 0;
+	}
+#endif
 	void *raw = valloc_cap ? valloc_tab_remove (addr) : NULL;
 	g_free (raw ? raw : addr);
 

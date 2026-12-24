@@ -1646,10 +1646,25 @@ emit_virtual_stelemref_ilgen (MonoMethodBuilder *mb, const char **param_names, M
 		mono_mb_emit_ldflda (mb, MONO_STRUCT_OFFSET (MonoVTable, interface_bitmap));
 		mono_mb_emit_byte (mb, CEE_LDIND_I);
 
+#ifdef MONO_PAGED_INTERFACE_BITMAP
+		/* the page: [uiid >> MONO_IBITMAP_PAGE_SHIFT] */
+		mono_mb_emit_ldloc (mb, uiid);
+		mono_mb_emit_icon (mb, MONO_IBITMAP_PAGE_SHIFT);
+		mono_mb_emit_byte (mb, CEE_SHR_UN);
+		mono_mb_emit_icon (mb, TARGET_SIZEOF_VOID_P);
+		mono_mb_emit_byte (mb, CEE_MUL);
+		mono_mb_emit_byte (mb, CEE_ADD);
+		mono_mb_emit_byte (mb, CEE_LDIND_I);
+#endif
+
 		/*uiid >> 3*/
 		mono_mb_emit_ldloc (mb, uiid);
 		mono_mb_emit_icon (mb, 3);
 		mono_mb_emit_byte (mb, CEE_SHR_UN);
+#ifdef MONO_PAGED_INTERFACE_BITMAP
+		mono_mb_emit_icon (mb, MONO_IBITMAP_PAGE_BYTES - 1);
+		mono_mb_emit_byte (mb, CEE_AND);
+#endif
 
 		/*vt->interface_bitmap [(uiid) >> 3]*/
 		mono_mb_emit_byte (mb, CEE_ADD); /*interface_bitmap is a guint8 array*/

@@ -177,6 +177,7 @@ typedef struct {
 	gpointer orig_domain;
 	gpointer attach_cookie;
 	int params_count;
+	guchar *old_stack_pointer;   /* interp_stack_enter */
 } JiterpEntryDataHeader;
 
 // we optimize delegate calls by attempting to cache the delegate invoke

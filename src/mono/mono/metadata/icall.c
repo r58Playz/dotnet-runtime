@@ -4850,10 +4850,10 @@ exit:
 	HANDLE_FUNCTION_RETURN_REF (MonoReflectionAssembly, MONO_HANDLE_CAST (MonoReflectionAssembly, ret));
 }
 
-void *
-ves_icall_System_Reflection_RuntimeAssembly_GetManifestResourceInternal (MonoQCallAssemblyHandle assembly_h, MonoStringHandle name, gint32 *size, MonoObjectHandleOnStack ref_module, MonoError *error)
+/* The image with the assembly's resource NAME, and the resource's offset in it. */
+static MonoImage *
+find_manifest_resource (MonoAssembly *assembly, MonoStringHandle name, guint32 *offset, MonoObjectHandleOnStack ref_module, MonoError *error)
 {
-	MonoAssembly *assembly = assembly_h.assembly;
 	MonoTableInfo *table = &assembly->image->tables [MONO_TABLE_MANIFESTRESOURCE];
 	guint32 i;
 	guint32 cols [MONO_MANIFEST_SIZE];
@@ -4896,7 +4896,33 @@ ves_icall_System_Reflection_RuntimeAssembly_GetManifestResourceInternal (MonoQCa
 	return_val_if_nok (error, NULL);
 	HANDLE_ON_STACK_SET (ref_module, MONO_HANDLE_RAW (rm));
 
-	return (void*)mono_image_get_resource (module, cols [MONO_MANIFEST_OFFSET], (guint32*)size);
+	*offset = cols [MONO_MANIFEST_OFFSET];
+	return module;
+}
+
+void *
+ves_icall_System_Reflection_RuntimeAssembly_GetManifestResourceInternal (MonoQCallAssemblyHandle assembly_h, MonoStringHandle name, gint32 *size, MonoObjectHandleOnStack ref_module, MonoError *error)
+{
+	guint32 offset;
+	MonoImage *module = find_manifest_resource (assembly_h.assembly, name, &offset, ref_module, error);
+	return module ? (void*)mono_image_get_resource (module, offset, (guint32*)size) : NULL;
+}
+
+/* For a resource of an image that is read on demand: the image, and where in it ReadManifestResourceRange finds the bytes. Else NULL. */
+void *
+ves_icall_System_Reflection_RuntimeAssembly_GetManifestResourceRange (MonoQCallAssemblyHandle assembly_h, MonoStringHandle name, guint32 *payload_offset, gint32 *size, MonoObjectHandleOnStack ref_module, MonoError *error)
+{
+	guint32 offset;
+	if (!mono_image_is_webcil_range (assembly_h.assembly->image))
+		return NULL;
+	MonoImage *module = find_manifest_resource (assembly_h.assembly, name, &offset, ref_module, error);
+	return module && mono_image_get_resource_range (module, offset, payload_offset, (guint32*)size) ? module : NULL;
+}
+
+MonoBoolean
+ves_icall_System_Reflection_RuntimeAssembly_ReadManifestResourceRange (MonoImage *image, guint32 payload_offset, guint8 *to, gint32 size)
+{
+	return mono_image_read_range (image, payload_offset, to, (guint32)size);
 }
 
 static gboolean

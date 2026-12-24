@@ -32,7 +32,14 @@
 #define MINT_SIMD_ALIGNMENT (MINT_STACK_ALIGNMENT)
 #define SIZEOF_V128 16
 
+/*
+ * A thread's interpreter stack: up to INTERP_STACK_SEGMENTS pieces, each allocated when a frame does not fit in the one
+ * before it. The memory of a stack is committed from the start on wasm and touched pages stay so elsewhere, and most of a
+ * program's threads never get past the first few KB. The sizes add up to INTERP_STACK_SIZE.
+ */
 #define INTERP_STACK_SIZE (1024*1024)
+#define INTERP_STACK_SEGMENTS 4
+#define INTERP_STACK_SEGMENT_SIZE(i) ((i) < INTERP_STACK_SEGMENTS - 1 ? (64 * 1024) << (i) : INTERP_STACK_SIZE - (64 * 1024) * ((1 << (INTERP_STACK_SEGMENTS - 1)) - 1))
 #define INTERP_REDZONE_SIZE (8*1024)
 
 enum {
@@ -475,9 +482,18 @@ typedef struct {
 	MonoJitExceptionInfo *handler_ei;
 	/* Exception that is being thrown. Set with rest of resume state */
 	MonoGCHandle exc_gchandle;
-	/* This is a contiguous space allocated for interp execution stack */
+	/* The start of the first segment, whose first slot is the temp object pointer */
 	guchar *stack_start;
-	/* End of the stack space excluding the redzone used to handle stack overflows */
+	/* The segments; `segment` is the one that stack_pointer, stack_end and stack_real_end are in */
+	struct {
+		guchar *start;   /* NULL: not allocated yet */
+		guchar *top;     /* below the current one: stack_pointer when it was left, start if it was passed over */
+		/* If bit n is set, it means that the n-th stack slot (pointer sized) from start doesn't contain any refs */
+		guint8 *no_ref_slots;
+	} segments [INTERP_STACK_SEGMENTS];
+	int segment;
+	guchar *segment_start;
+	/* End of the segment, in the last one excluding the redzone used to handle stack overflows */
 	guchar *stack_end;
 	guchar *stack_real_end;
 	/*
@@ -489,9 +505,37 @@ typedef struct {
 	guchar *stack_pointer;
 	/* Used for allocation of localloc regions */
 	FrameDataAllocator data_stack;
-	/* If bit n is set, it means that the n-th stack slot (pointer sized) from stack_start doesn't contain any refs */
-	guint8 *no_ref_slots;
 } ThreadContext;
+
+/* The room an entry into the interpreter finds for its arguments */
+#define INTERP_STACK_ENTRY_ROOM (8*1024)
+
+gboolean
+mono_interp_stack_grow (ThreadContext *context, gsize size);
+
+void
+mono_interp_stack_find_segment (ThreadContext *context);
+
+/*
+ * Where an entry into the interpreter pushes its arguments: the stack pointer, with room for SIZE bytes from it on. The entry
+ * keeps the stack pointer it found and hands it to interp_stack_set_pointer () when it is done.
+ */
+static inline guchar*
+interp_stack_enter (ThreadContext *context, gsize size)
+{
+	if (G_UNLIKELY ((gsize)(context->stack_end - context->stack_pointer) <= size))
+		mono_interp_stack_grow (context, size);
+	return context->stack_pointer;
+}
+
+/* To the stack pointer of another frame: one further out, or, after a finally block ran out there, back to one further in */
+static inline void
+interp_stack_set_pointer (ThreadContext *context, guchar *stack_pointer)
+{
+	context->stack_pointer = stack_pointer;
+	if (G_UNLIKELY (stack_pointer < context->segment_start || stack_pointer > context->stack_real_end))
+		mono_interp_stack_find_segment (context);
+}
 
 typedef struct {
 	gint64 transform_time;

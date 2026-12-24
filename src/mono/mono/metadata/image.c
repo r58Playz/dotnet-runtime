@@ -2751,6 +2751,43 @@ mono_image_get_entry_point (MonoImage *image)
 }
 
 /**
+ * mono_image_get_resource_range:
+ * \returns TRUE if IMAGE is read on demand and has a resource at OFFSET: its SIZE and where its bytes start
+ * (PAYLOAD_OFFSET, for mono_image_read_range), without the copy mono_image_get_resource makes, which lives as long as the image.
+ */
+gboolean
+mono_image_get_resource_range (MonoImage *image, guint32 offset, guint32 *payload_offset, guint32 *size)
+{
+#if defined(ENABLE_WEBCIL) && defined(HOST_BROWSER)
+	MonoCLIHeader *ch = &image->image_info->cli_cli_header;
+	guint32 base, len;
+	if (!image->storage || !image->storage->webcil_range || !ch->ch_resources.rva || ch->ch_resources.size < 4 || offset > ch->ch_resources.size - 4)
+		return FALSE;
+	base = mono_cli_rva_image_map (image, ch->ch_resources.rva);
+	if (base == INVALID_ADDRESS || !webcil_range_read (image->storage->webcil_range, &len, base + offset, 4))
+		return FALSE;
+	len = GUINT32_FROM_LE (len);
+	if (len > ch->ch_resources.size - offset - 4)
+		return FALSE;
+	*payload_offset = base + offset + 4;
+	*size = len;
+	return TRUE;
+#else
+	return FALSE;
+#endif
+}
+
+gboolean
+mono_image_read_range (MonoImage *image, guint32 payload_offset, void *to, guint32 size)
+{
+#if defined(ENABLE_WEBCIL) && defined(HOST_BROWSER)
+	return image->storage && image->storage->webcil_range && webcil_range_read (image->storage->webcil_range, to, payload_offset, size);
+#else
+	return FALSE;
+#endif
+}
+
+/**
  * mono_image_get_resource:
  * \param image the image where the resource will be looked up.
  * \param offset The offset to add to the resource

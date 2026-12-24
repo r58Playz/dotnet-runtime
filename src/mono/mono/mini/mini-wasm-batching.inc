@@ -443,8 +443,8 @@ wj_batch_rollback (const int *desc_ids, int n, WjRegSaved *saved, WjBatchDesc *b
 		 * runs is self-healing: its cached generation no longer matches, so it re-admits. */
 		re->generation = saved [i].generation;
 		wj_desc_state_ensure (desc_ids [i] + 1);
-		wj_desc_state [desc_ids [i]] = 0;
-		wj_desc_generation [desc_ids [i]] = saved [i].generation;
+		wj_desc_w (desc_ids [i])->state = 0;
+		wj_desc_w (desc_ids [i])->generation = saved [i].generation;
 		/* DO NOT CLEAR THE INSTALLED BITS -- it is either a no-op or actively harmful, and it opens the
 		 * one window in which a slot can go backwards.
 		 *
@@ -670,8 +670,8 @@ mono_wasm_jit_batch_bind (const int *desc_ids, const int *e_slots, const int *f_
 		 * is not admission. Invalidate the old standalone/batch admission cache before walking the
 		 * complete new batch's external dependency union below. */
 		wj_desc_state_ensure (desc_ids [i] + 1);
-		wj_desc_state [desc_ids [i]] = 0;
-		wj_desc_generation [desc_ids [i]] = bd->generation;
+		wj_desc_w (desc_ids [i])->state = 0;
+		wj_desc_w (desc_ids [i])->generation = bd->generation;
 	}
 	/* Admit from one member: mono_wasm_jit_admit premarks every sibling, admits the union of all their
 	 * external closures, and only then republishes every e/f slot live. Keep the registry binding even
@@ -946,6 +946,22 @@ wj_rebatch_core (const int *desc_ids, int n, const int *copy_ids, int ncopy, gin
 		}
 	}
 
+	/* The module is built in one piece, a few MB for a group of hundreds, and a buffer that cannot grow ends the process.
+	 * The members run as they are, so a memory without that piece keeps them so. */
+	{
+		gsize total = 0;
+		void *probe;
+		for (i = 0; i < n; ++i) {
+			WjBody *b = wj_reg_at (desc_ids [i] - 1)->body;
+			total += (gsize) b->f_body.len + b->e_body.len + b->g_body.len;
+		}
+		if (total > (1 << 20)) {
+			if (!(probe = malloc (2 * total + total / 4)))   /* the patched copies of the bodies, and the module */
+				return 0;
+			free (probe);
+		}
+	}
+
 	/* Every member's WjBody is borrowed by POINTER below -- name, param_types, extra_types, groups, and
 	 * the two code buffers -- and held across wj_assemble and a JS WebAssembly.Module compile. A
 	 * re-emission of any of those members retires that body. Held until `done:`. */
@@ -1051,8 +1067,7 @@ wj_rebatch_core (const int *desc_ids, int n, const int *copy_ids, int ncopy, gin
 	{ extern int mono_wasm_jit_capture;
 	  if (G_UNLIKELY (mono_wasm_jit_capture))
 		mono_wasm_jit_capture_module ("b", "wasmjit-batch", out.data, out.len); }
-	cached = g_malloc ((gsize) out.len);
-	memcpy (cached, out.data, out.len);
+	cached = wj_bytes_keep (out.data, out.len);
 
 	eb [0] = 0;
 	payload = wj_payload_new ();   /* W1 C0 */
@@ -1073,7 +1088,7 @@ wj_rebatch_core (const int *desc_ids, int n, const int *copy_ids, int ncopy, gin
 			anyg |= swg [i];
 		}
 		mono_wasm_stackwalk_module_note (payload, n + nc, swm, swi, (const WasmSites *const *) sw_sites, swl, swn,
-		                                 anyg ? swg : NULL, (const guint8 *) cached, (int) out.len);
+		                                 anyg ? swg : NULL, out.data, (int) out.len);
 		g_free (swm);
 		g_free (swi);
 		g_free (swl);
@@ -1085,7 +1100,7 @@ wj_rebatch_core (const int *desc_ids, int n, const int *copy_ids, int ncopy, gin
 		 * on failure -- so declining here really does leave the members exactly as they were. */
 		printf ("WASM_JIT_REBATCH_FAIL members=%d bytes=%u : %s\n", n, (unsigned) out.len, eb);
 		{ extern void mono_wasm_jit_bytes_forget (const void *bytes); mono_wasm_jit_bytes_forget (cached); }   /* R462 */
-		g_free (cached);
+		mono_wasm_jit_bytes_free (cached);
 		wasm_buf_free (&out);
 		goto done;
 	}
@@ -1155,6 +1170,8 @@ done:
 			wj_b4_copy_bytes += members [n + i].f_body ? members [n + i].f_body->len : 0;
 	}
 	wj_sw_sites_free (sw_sites, 2 * (n + nc));
+	for (i = 0; i < n + ncopy; ++i)
+		wj_member_done (&members [i]);
 	g_free (members); g_free (e_slots); g_free (f_slots);
 	wj_reg_read_leave ();
 	return ok;
@@ -2432,6 +2449,23 @@ mono_wasm_jit_b4_copy_invalidate (int fslot)
  * a member's descriptor for the caller to publish through the next rendezvous (adopting any member installs the
  * group), or 0. Called only by the single re-emit drainer. */
 int mono_wasm_jit_b4_step (void);
+#ifdef HOST_BROWSER
+extern size_t emscripten_dlmalloc_inuse (void) __attribute__ ((weak));   /* FNA-WASM-Build's emsdk.10.patch */
+#endif
+/* Framing methods into one module only makes them faster, but it needs several times the module's size for a moment, and
+ * g_malloc ends the program when there is none. Not with less than this left: what waits stays queued. */
+#define WJ_FRAME_ROOM ((size_t) 128 << 20)
+static gboolean
+wj_no_room_to_frame (void)
+{
+#ifdef HOST_BROWSER
+	size_t max = emscripten_get_heap_max ();
+	size_t used = emscripten_dlmalloc_inuse ? emscripten_dlmalloc_inuse () : (size_t) sbrk (0);
+	return used >= max || max - used < WJ_FRAME_ROOM;
+#else
+	return FALSE;
+#endif
+}
 int
 mono_wasm_jit_b4_step (void)
 {
@@ -2446,6 +2480,8 @@ mono_wasm_jit_b4_step (void)
 	WjBatchDesc *first = NULL;
 	WjB4Group *g;
 
+	if (wj_no_room_to_frame ())
+		return 0;
 	while (wj_reframe_due ()) {
 		/* MONO_WASM_JIT_REFRAME_MS: one re-frame takes every member re-emitted since the group's framing (refresh_batch
 		 * deferred them). The image stays the image (wj_rebatch_core's wj_img_same). */

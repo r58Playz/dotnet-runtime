@@ -16,6 +16,9 @@ export function setupPreloadChannelToMainThread () {
             (globalThis as any).__monoWebcilModules = event.data.webcilModules;
         if (event.data.codeUnit)
             (globalThis as any).__monoCodeUnit = event.data.codeUnit;
+        // where the wasm JIT keeps the modules it emitted (mini-wasm-cold.inc)
+        if (event.data.jitCold)
+            (globalThis as any).__monoJitCold = event.data.jitCold;
         onMonoConfigReceived(event.data);
         workerPort.close();
         mainPort.close();

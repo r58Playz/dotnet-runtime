@@ -1129,7 +1129,26 @@ enum { WJ_S4_UNK = 0, WJ_S4_OBJ = 1, WJ_S4_VT = 2, WJ_S4_KLASS = 3, WJ_S4_CONST 
  * matches the entry; set only for a vreg with exactly one def, a PCONST / ICONST, that is not a variable. */
 typedef struct { gint32 op, base, off, val; guint8 inv, cls, ck; gssize cv; } WjS4Ent;
 #define WJ_S4_ENTS 64
-typedef struct { WjS4Ent e [WJ_S4_ENTS]; int n; } WjS4Tab;
+typedef struct { int n; WjS4Ent e [WJ_S4_ENTS]; } WjS4Tab;
+/* What a finished block leaves: a table cut off after its entries. A whole one for each of a generated method's 23,000
+ * blocks was a 36 MB allocation, which ended a process that had no such hole left. */
+static WjS4Tab *
+wj_s4_tab_keep (MonoCompile *cfg, const WjS4Tab *t)
+{
+	static WjS4Tab none;
+	gsize bytes = G_STRUCT_OFFSET (WjS4Tab, e) + (gsize) t->n * sizeof (WjS4Ent);
+	WjS4Tab *k;
+	if (!t->n)
+		return &none;
+	k = (WjS4Tab *) mono_mempool_alloc (cfg->mempool, (guint) bytes);
+	memcpy (k, t, bytes);
+	return k;
+}
+static void
+wj_s4_tab_load (WjS4Tab *t, const WjS4Tab *k)
+{
+	memcpy (t, k, G_STRUCT_OFFSET (WjS4Tab, e) + (gsize) k->n * sizeof (WjS4Ent));
+}
 typedef struct { const char *meth; gint32 il; gint32 op; gint32 n, rem, hoist; guint8 mask; } WjS4Row;
 typedef struct { gint32 base, off, sz; guint8 cls, kind; } WjS4St;
 #define WJ_S4_LSTORES 64
@@ -2488,7 +2507,7 @@ wj_s4_run (MonoCompile *cfg, const char *mname, int nvreg, gboolean apply, gbool
 	MonoInst *ins;
 	guint8 *cls, *bad;
 	int i, this_dreg, nbb = 0, nrows = 0, caprows = 256;
-	WjS4Tab *exits, *cur;
+	WjS4Tab **exits, *cur;   /* exits [b]: set once block b is done, and read only then */
 	int *order;
 	WjS4Row *rows;
 	gint64 tl = 0, tr = 0, th = 0;
@@ -2598,7 +2617,7 @@ wj_s4_run (MonoCompile *cfg, const char *mname, int nvreg, gboolean apply, gbool
 	}
 	for (bb = cfg->bb_entry; bb; bb = bb->next_bb)
 		nbb = MAX (nbb, bb->block_num + 1);
-	exits = (WjS4Tab *) mono_mempool_alloc0 (cfg->mempool, sizeof (WjS4Tab) * (gsize) (nbb ? nbb : 1));
+	exits = (WjS4Tab **) mono_mempool_alloc0 (cfg->mempool, sizeof (WjS4Tab *) * (gsize) (nbb ? nbb : 1));
 	order = (int *) mono_mempool_alloc0 (cfg->mempool, sizeof (int) * (gsize) (nbb ? nbb : 1));
 	for (i = 0; i < nbb; ++i) order [i] = -1;
 	cur = (WjS4Tab *) mono_mempool_alloc0 (cfg->mempool, sizeof (WjS4Tab));
@@ -2617,6 +2636,8 @@ wj_s4_run (MonoCompile *cfg, const char *mname, int nvreg, gboolean apply, gbool
 		MonoBasicBlock *h;
 		for (h = cfg->bb_entry; h; h = h->next_bb)
 			if (h->loop_blocks) nloops++;
+		if ((guint64) nloops * (guint64) nvreg > (8u << 20))
+			nloops = 0;   /* a byte per vreg and loop: a method this size does without the hoists */
 		if (nloops) {
 			int li_ = 0;
 			loops = (WjS4Loop *) mono_mempool_alloc0 (cfg->mempool, sizeof (WjS4Loop) * (gsize) nloops);
@@ -2671,7 +2692,7 @@ wj_s4_run (MonoCompile *cfg, const char *mname, int nvreg, gboolean apply, gbool
 			bb->in_bb [0]->block_num < nbb && order [bb->in_bb [0]->block_num] >= 0 &&
 			order [bb->in_bb [0]->block_num] < order [bb->block_num];
 		if (inherit)
-			*cur = exits [bb->in_bb [0]->block_num];
+			wj_s4_tab_load (cur, exits [bb->in_bb [0]->block_num]);
 		else
 			cur->n = 0;
 		/* S4 & 4: a join whose predecessors are all done starts from what EVERY one of them holds, under the same
@@ -2692,7 +2713,7 @@ wj_s4_run (MonoCompile *cfg, const char *mname, int nvreg, gboolean apply, gbool
 			if (ok && ncold && h0 >= 0) {
 				/* S4 & 128: the meet of the hot predecessors (each in this join's region: the moves go there) */
 				int q, r, j;
-				*cur = exits [bb->in_bb [h0]->block_num];
+				wj_s4_tab_load (cur, exits [bb->in_bb [h0]->block_num]);
 				for (p = 0; p < bb->in_count && cur->n; ++p) {
 					MonoBasicBlock *pb = bb->in_bb [p];
 					const WjS4Tab *o;
@@ -2704,7 +2725,7 @@ wj_s4_run (MonoCompile *cfg, const char *mname, int nvreg, gboolean apply, gbool
 					}
 					if (p == h0)
 						continue;
-					o = &exits [pb->block_num];
+					o = exits [pb->block_num];
 					for (q = 0, j = 0; q < cur->n; ++q) {
 						WjS4Ent *e = &cur->e [q];
 						for (r = 0; r < o->n; ++r)
@@ -2725,7 +2746,7 @@ wj_s4_run (MonoCompile *cfg, const char *mname, int nvreg, gboolean apply, gbool
 						const WjS4Tab *o;
 						if (!wj_s4_cold_pred (bb->in_bb [p], bb))
 							continue;
-						o = &exits [bb->in_bb [p]->block_num];
+						o = exits [bb->in_bb [p]->block_num];
 						for (r = 0; r < o->n; ++r)
 							if (o->e [r].op == e->op && o->e [r].base == e->base && o->e [r].off == e->off && o->e [r].val == e->val)
 								break;
@@ -2749,9 +2770,9 @@ wj_s4_run (MonoCompile *cfg, const char *mname, int nvreg, gboolean apply, gbool
 				}
 				cur->n = j;
 			} else if (ok && s4_meet) {
-				*cur = exits [bb->in_bb [0]->block_num];
+				wj_s4_tab_load (cur, exits [bb->in_bb [0]->block_num]);
 				for (p = 1; p < bb->in_count && cur->n; ++p) {
-					const WjS4Tab *o = &exits [bb->in_bb [p]->block_num];
+					const WjS4Tab *o = exits [bb->in_bb [p]->block_num];
 					int q, r, j = 0;
 					for (q = 0; q < cur->n; ++q) {
 						WjS4Ent *e = &cur->e [q];
@@ -2914,7 +2935,7 @@ wj_s4_run (MonoCompile *cfg, const char *mname, int nvreg, gboolean apply, gbool
 				wj_s4_kill_vreg (cur, ins->dreg);
 		}
 		if (bb->block_num < nbb)
-			exits [bb->block_num] = *cur;
+			exits [bb->block_num] = wj_s4_tab_keep (cfg, cur);
 	}
 	if (!apply) {
 		/* calls_kill = FALSE is the R417 ORACLE (MONO_WASM_JIT_S4C=2): a call kills nothing but what stores, atomics,
@@ -5576,7 +5597,7 @@ typedef struct _WjBody {
 	WasmLocalGroup groups [4];
 	WasmBuf        f_body;        /* instruction bytes + relocations; owned */
 	WasmBuf        e_body;
-	WasmFuncType  *extra_types;   /* owned, nextra entries */
+	const WasmFuncType **extra_types;   /* nextra entries: the array is owned, the types are everybody's (wj_functype_intern) */
 	guint32        nextra;
 	guint8         uses_calls;
 	guint8         uses_eh_tag;
@@ -5591,6 +5612,7 @@ typedef struct _WjBody {
 	WasmBuf        g_body;        /* MONO_WASM_JIT_CHA_DEP: the guarded twin G (same functype and locals), owned; empty = none.
 	                               * Framed into every module this body is (WasmAsmMember.g_body), reached only by f_body's
 	                               * WASM_RELOC_AUX holes */
+	struct _WjCold *cold;         /* wj_body_cool: the code and relocations of the three buffers, which then have only their lengths */
 } WjBody;
 
 static int
@@ -5679,11 +5701,61 @@ wj_site_dump_registry (int seq)
 }
 #endif
 
+#ifdef HOST_BROWSER
+/* A body is read again only when a group is framed with it (wj_member_from_body), so once it is published its code and
+ * relocations go to the cold store (mini-wasm-cold.inc) as one block: each buffer's relocations, then each one's code.
+ * Without room there it stays as it is. Before the store that publishes it: a reader never sees it change. */
+static void
+wj_body_cool (WjBody *b)
+{
+	WasmBuf *bufs [3];
+	gsize total = 0, off = 0;
+	guint8 *pack;
+	int i;
+	if (!b || b->cold)
+		return;
+	bufs [0] = &b->f_body; bufs [1] = &b->e_body; bufs [2] = &b->g_body;
+	for (i = 0; i < 3; ++i)
+		total += bufs [i]->len + (bufs [i]->relocs ? sizeof (WasmReloc) * (gsize) bufs [i]->relocs->n : 0);
+	if (!total || !(b->cold = wj_cold_alloc ((guint32) total)))
+		return;
+	pack = (guint8 *) g_malloc (total);
+	for (i = 0; i < 3; ++i) {
+		WasmRelocs *rl = bufs [i]->relocs;
+		if (rl && rl->n) {
+			memcpy (pack + off, rl->r, sizeof (WasmReloc) * (gsize) rl->n);
+			off += sizeof (WasmReloc) * (gsize) rl->n;
+		}
+	}
+	for (i = 0; i < 3; ++i) {
+		if (bufs [i]->len)
+			memcpy (pack + off, bufs [i]->data, bufs [i]->len);
+		off += bufs [i]->len;
+	}
+	wj_cold_write (b->cold, 0, pack, (guint32) total);
+	g_free (pack);
+	for (i = 0; i < 3; ++i) {
+		g_free (bufs [i]->data);
+		bufs [i]->data = NULL;
+		bufs [i]->cap = 0;
+		if (bufs [i]->relocs) {
+			g_free (bufs [i]->relocs->r);
+			bufs [i]->relocs->r = NULL;
+			bufs [i]->relocs->cap = 0;
+		}
+	}
+}
+#endif
+
 static void
 wj_body_free (WjBody *b)
 {
 	if (!b)
 		return;
+#ifdef HOST_BROWSER
+	if (b->cold)
+		wj_cold_free (b->cold);
+#endif
 	wasm_buf_free (&b->f_body);
 	wasm_buf_free (&b->e_body);
 	wasm_buf_free (&b->g_body);
@@ -5692,6 +5764,40 @@ wj_body_free (WjBody *b)
 	g_free (b->edges);
 	g_free (b->sw_inl);
 	g_free (b);
+}
+
+/* The one copy of T that is kept: a program's methods call through a few hundred distinct functypes, and every stored body
+ * names several. The chains only grow, so a lookup takes no lock; two threads adding one type at once make two of it. */
+typedef struct _WjFuncTypeNode {
+	WasmFuncType t;
+	struct _WjFuncTypeNode *next;
+} WjFuncTypeNode;
+static WjFuncTypeNode *volatile wj_functype_chains [256];
+
+static const WasmFuncType *
+wj_functype_intern (const WasmFuncType *t)
+{
+	guint32 h = t->nparams * 31 + (guint32) t->ret, i;
+	WjFuncTypeNode *head, *n;
+	for (i = 0; i < t->nparams; ++i)
+		h = h * 31 + (guint32) t->params [i];
+	h = (h ^ (h >> 8) ^ (h >> 16)) & 255;
+	head = (WjFuncTypeNode *) mono_atomic_load_ptr ((volatile gpointer *) &wj_functype_chains [h]);
+	for (n = head; n; n = n->next)
+		if (functype_eq (&n->t, t))
+			return &n->t;
+	n = g_new0 (WjFuncTypeNode, 1);
+	n->t.nparams = t->nparams;
+	n->t.ret = t->ret;
+	memcpy (n->t.params, t->params, sizeof (WasmValtype) * t->nparams);
+	for (;;) {
+		WjFuncTypeNode *seen;
+		n->next = head;
+		seen = (WjFuncTypeNode *) mono_atomic_cas_ptr ((volatile gpointer *) &wj_functype_chains [h], n, head);
+		if (seen == head)
+			return &n->t;
+		head = seen;
+	}
 }
 
 /* Take ownership of the two body buffers (the caller's are left zeroed) and copy the small side tables. */
@@ -5716,8 +5822,10 @@ wj_body_take (MonoMethod *method, const char *name, WasmBuf *f, WasmBuf *e,
 	wasm_buf_shrink (&b->f_body);
 	wasm_buf_shrink (&b->e_body);
 	if (nextra) {
-		b->extra_types = (WasmFuncType *) g_malloc (sizeof (WasmFuncType) * (gsize) nextra);
-		memcpy (b->extra_types, extras, sizeof (WasmFuncType) * (gsize) nextra);
+		guint32 k;
+		b->extra_types = g_new (const WasmFuncType *, nextra);
+		for (k = 0; k < nextra; ++k)
+			b->extra_types [k] = wj_functype_intern (&extras [k]);
 	}
 	b->nextra = nextra;
 	b->uses_calls = uses_calls ? 1 : 0;
@@ -5747,7 +5855,8 @@ typedef struct {
 	const WasmValtype    *param_types;
 	guint32               nparams;
 	WasmValtype           ret_type;
-	const WasmFuncType   *extra_types;
+	const WasmFuncType   *extra_types;    /* the emitter's own array, or ... */
+	const WasmFuncType  **extra_typep;    /* ... a stored body's (WjBody.extra_types) */
 	guint32               nextra;
 	const WasmLocalGroup *groups;
 	guint32               nlocal_groups;
@@ -5759,6 +5868,11 @@ typedef struct {
 	int                   sw_ninl;
 	guint32               nglobals;       /* WjBody.nglobals */
 	WasmBuf              *g_body;         /* WjBody.g_body when it holds a twin, else NULL */
+	/* a body from the cold store, for as long as this member is framed (wj_member_done): the memory its three buffers
+	 * lie in, and what f_body, e_body and g_body point to then */
+	guint8               *warm;
+	WasmBuf               warm_buf [3];
+	WasmRelocs            warm_rl [3];
 } WjAsmMember;
 
 typedef struct {
@@ -6103,7 +6217,7 @@ wj_member_from_body (WjAsmMember *m, WjBody *b, int f_slot)
 	m->param_types   = b->param_types;
 	m->nparams       = b->nparams;
 	m->ret_type      = b->ret_type;
-	m->extra_types   = b->extra_types;
+	m->extra_typep   = b->extra_types;
 	m->nextra        = b->nextra;
 	m->groups        = b->groups;
 	m->nlocal_groups = 4;
@@ -6115,6 +6229,42 @@ wj_member_from_body (WjAsmMember *m, WjBody *b, int f_slot)
 	m->sw_ninl       = b->sw_ninl;
 	m->nglobals      = b->nglobals;
 	m->g_body        = b->g_body.len ? &b->g_body : NULL;
+#ifdef HOST_BROWSER
+	if (b->cold) {
+		const WasmBuf *bufs [3] = { &b->f_body, &b->e_body, &b->g_body };
+		gsize off = 0;
+		int i;
+		m->warm = (guint8 *) g_malloc (b->cold->len);
+		wj_cold_read (b->cold, 0, m->warm, b->cold->len);
+		for (i = 0; i < 3; ++i) {
+			m->warm_buf [i] = *bufs [i];
+			if (bufs [i]->relocs) {
+				m->warm_rl [i] = *bufs [i]->relocs;
+				m->warm_buf [i].relocs = &m->warm_rl [i];
+				if (m->warm_rl [i].n)
+					m->warm_rl [i].r = (WasmReloc *) (m->warm + off);
+				off += sizeof (WasmReloc) * (gsize) m->warm_rl [i].n;
+			}
+		}
+		for (i = 0; i < 3; ++i) {
+			if (bufs [i]->len)
+				m->warm_buf [i].data = m->warm + off;
+			off += bufs [i]->len;
+		}
+		m->f_body = &m->warm_buf [0];
+		m->e_body = &m->warm_buf [1];
+		if (m->g_body)
+			m->g_body = &m->warm_buf [2];
+	}
+#endif
+}
+
+/* Done with a member wj_member_from_body filled. */
+static void
+wj_member_done (WjAsmMember *m)
+{
+	g_free (m->warm);
+	m->warm = NULL;
 }
 
 /* wj_shadow_candidate, WjShadowCand and wj_collect_shadows lived here -- the eligibility test, the
@@ -6376,7 +6526,8 @@ wj_asm_policy_init (WjAsmPolicy *pol, gboolean local_calls)
 /*
  * Frame `n` members into one module.
  *
- * `out` receives the module bytes. Returns FALSE only on an internal inconsistency; running out of import
+ * `out` receives the module bytes. Returns FALSE, with `out` empty and OUT_DEPS still the caller's to free, on an internal
+ * inconsistency and when memory has no free piece of the module's size; running out of import
  * slots is not a failure, it just leaves those sites as call_indirect.
  */
 static gboolean
@@ -6393,6 +6544,7 @@ wj_assemble (const WjAsmMember *mem, int n, int nexport, const WjAsmPolicy *pol,
 	guint32 *ti_base;
 	gboolean import_table = FALSE, import_eh_tag = FALSE;
 	guint32 eh_type_idx = 0;
+	gboolean ok;
 	int nhimp = 0, i;
 
 	if (n <= 0 || nexport <= 0 || nexport > n)
@@ -6420,7 +6572,7 @@ wj_assemble (const WjAsmMember *mem, int n, int nexport, const WjAsmPolicy *pol,
 		types [i][1].params [1] = entry_params [1];
 		types [i][1].ret = WASM_VOID;
 		for (j = 0; j < mem [i].nextra; ++j)
-			types [i][2 + j] = mem [i].extra_types [j];
+			types [i][2 + j] = mem [i].extra_typep ? *mem [i].extra_typep [j] : mem [i].extra_types [j];
 		if (mem [i].uses_calls)
 			import_table = TRUE;
 		if (mem [i].uses_eh_tag && !import_eh_tag) {
@@ -6492,8 +6644,8 @@ wj_assemble (const WjAsmMember *mem, int n, int nexport, const WjAsmPolicy *pol,
 		am [i].nglobals = mem [i].nglobals;
 		am [i].g_body = mem [i].g_body ? &bodies [2 * n + i] : NULL;
 	}
-	wasm_module_assemble_ex (am, (guint32) n, (guint32) nexport, import_table || pol->image, import_eh_tag, eh_type_idx,
-	                         himp, (guint32) nhimp, pol->image ? (guint32) nexport : 0, out);
+	ok = wasm_module_assemble_ex (am, (guint32) n, (guint32) nexport, import_table || pol->image, import_eh_tag, eh_type_idx,
+	                              himp, (guint32) nhimp, pol->image ? (guint32) nexport : 0, out);
 	if (G_UNLIKELY (mono_wasm_jit_stats)) {
 		mono_wasm_jit_add (WJC_CALL_LOCAL, st.nlocal);
 		mono_wasm_jit_add (WJC_CALL_IMPORT, st.nimport);
@@ -6503,7 +6655,7 @@ wj_assemble (const WjAsmMember *mem, int n, int nexport, const WjAsmPolicy *pol,
 	/* Symbolise. Without this every member is wasm-function[N] to V8, so perf attributes all JITted time to
 	 * one anonymous bucket -- which once moved ~45% of in-game samples into 4,250 unnamed symbols and made
 	 * whole method families read as 0% of the profile. */
-	if (pol->names) {
+	if (ok && pol->names) {
 		char **names = g_new0 (char *, n);
 		char modname [256];
 		guint8 *has_g = NULL;
@@ -6543,7 +6695,7 @@ wj_assemble (const WjAsmMember *mem, int n, int nexport, const WjAsmPolicy *pol,
 
 	/* R516: each member's call sites (its f body's), for the stack walk's module record; the caller owns them. Room for
 	 * 2n: [n + i] is member i's twin's (MONO_WASM_JIT_CHA_DEP), NULL without one. */
-	if (out_sites)
+	if (ok && out_sites)
 		for (i = 0; i < n; ++i) {
 			out_sites [i] = bodies [2 * i].sites;
 			bodies [2 * i].sites = NULL;
@@ -6559,7 +6711,7 @@ wj_assemble (const WjAsmMember *mem, int n, int nexport, const WjAsmPolicy *pol,
 	g_free (types); g_free (bodies); g_free (fixes); g_free (am); g_free (ti_base); g_free (himp);
 	if (out_st)
 		*out_st = st;
-	return TRUE;
+	return ok;
 }
 
 

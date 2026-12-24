@@ -1947,6 +1947,8 @@ typedef enum {
 	WJ_SYM_SPECIAL_STATIC, /* a thread-static field's offset */
 	WJ_SYM_TLS_ARRAY,     /* ... the part of it that picks the array in the thread's static_data, in bytes */
 	WJ_SYM_TLS_OFFSET,    /* ... and the place in that array */
+	WJ_SYM_IID_PAGE,      /* where an interface's page is in a class's interface bitmap, in bytes */
+	WJ_SYM_SITE_PAGE,     /* where a call site's page of the inline cache tables is in their directories, in bytes */
 	WJ_SYM_PATCH = 0x100, /* + a MonoJumpInfoType: what mono's AOT compiler would have written a patch for */
 	WJ_SYM_CLASS = WJ_SYM_PATCH + MONO_PATCH_INFO_CLASS,
 	WJ_SYM_VTABLE = WJ_SYM_PATCH + MONO_PATCH_INFO_VTABLE,

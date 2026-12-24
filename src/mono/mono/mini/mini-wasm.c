@@ -47,6 +47,8 @@ static int wj_emit_line;
 int mono_wasm_jit_get_callee_fslot (MonoMethod *m); /* interp/transform.c */
 #ifdef HOST_BROWSER
 #include <emscripten.h>
+#include <emscripten/heap.h>
+#include <unistd.h>
 #include <emscripten/threading.h>   /* emscripten_is_main_browser_thread: the modfree census */
 int mono_jiterp_allocate_table_entry (int type); /* interp/jiterpreter.c */
 gpointer mono_interp_get_imethod (MonoMethod *method); /* interp/interp.c; kept opaque in this emitter */
@@ -1953,9 +1955,13 @@ mono_wasm_jit_auto_init (void)
 		printf ("[wasm-jit roles] on: %s (census role sets %s)\n", mono_wasm_jit_roles, wasm_count_roles ? "on" : "off");
 	  } }
 	{ extern int mono_wasm_jit_gcp_pure; const char *gp = g_getenv ("MONO_WASM_JIT_GCP_PURE"); if (gp && *gp) mono_wasm_jit_gcp_pure = atoi (gp); }
-	{ extern int mono_wasm_jit_delegate_dyn_pic, mono_wasm_jit_entry_poll, mono_wasm_jit_max_params;
+	{ extern int mono_wasm_jit_delegate_dyn_pic, mono_wasm_jit_entry_poll, mono_wasm_jit_pic_earn, mono_wasm_jit_max_params;
 	  const char *v;
 	  if ((v = g_getenv ("MONO_WASM_JIT_DELEGATE_DYN_PIC")) && *v) mono_wasm_jit_delegate_dyn_pic = atoi (v);
+	  if ((v = g_getenv ("MONO_WASM_JIT_PIC_EARN")) && *v) mono_wasm_jit_pic_earn = atoi (v);
+#if HOST_BROWSER
+	  { extern int mono_wasm_jit_cold; if ((v = g_getenv ("MONO_WASM_JIT_COLD")) && *v) mono_wasm_jit_cold = atoi (v); }
+#endif
 	  if ((v = g_getenv ("MONO_WASM_JIT_ENTRY_POLL")) && *v) mono_wasm_jit_entry_poll = atoi (v);
 	  if ((v = g_getenv ("MONO_WASM_JIT_MAX_PARAMS")) && *v) {
 		int n = atoi (v);
@@ -2240,6 +2246,7 @@ mono_wasm_jit_auto_init (void)
 #if defined(HOST_WASM) && defined(__wasm_atomics__)
 	/* mono_wasm_hw_fence lives in utils/atomic.c and exists only in the threaded wasm runtime, not in mono-aot-cross. */
 	WJ_T2_KNOB (mono_wasm_hw_fence, "MONO_WASM_HW_FENCE", 0, 1)
+	WJ_T2_KNOB (mono_wasm_weak_host, "MONO_WASM_WEAK_HOST", 0, 1)
 #endif
 #undef WJ_T2_KNOB
 	{ extern int mono_wasm_jit_inline_leaf; const char *il = g_getenv ("MONO_WASM_JIT_INLINE_LEAF"); if (il && *il) { int v = atoi (il); mono_wasm_jit_inline_leaf = (v >= 0 && v <= 256) ? v : 0; } }
@@ -2392,6 +2399,10 @@ int mono_wasm_jit_gcp_pure = 0;
  * 171 k -> 2; worldgen workers (262c) 1.44 M -> 1.00 M -- the rest is site thrash: the emitted PIC and the C cache are
  * VCALL_WAYS (1) wide and shared LambdaForm invoker sites alternate sources (findings note "levers3"). */
 int mono_wasm_jit_delegate_dyn_pic = 1;
+/* MONO_WASM_JIT_PIC_EARN: a thread's inline cache tables (wj_vcall_pic, wj_delegate_pic) are paged by call site, and most
+ * sites a thread misses at it runs only a few times. A site with no page takes the miss path until the thread has gone
+ * there often enough to earn one: this many bytes for each miss. 0 = make it at once. */
+int mono_wasm_jit_pic_earn = 64;
 /* MONO_WASM_JIT_ENTRY_POLL=0: the method-ENTRY safepoint emits only its tier-1 entry counter, not the action-word check.
  * Loop back-edge polls stay, and so do the interpreter's and AOT code's safepoints and the boundary drain, so a thread
  * still reaches a poll in bounded time (a loop-free call chain ends at the stack's depth). What it gives up: the
@@ -3847,12 +3858,10 @@ static __thread int wj_slot_installed_cap = 0;
 /* W1 C0: per slot, the PAYLOAD (wj_payload_new) of the module THIS pthread installed there; 0 = none. Written only
  * where the table is written (instantiate_local/_batch_local, the lazy alias); a new pthread starts with none, like
  * the bitmaps. Install tests compare it with the payload the registry publishes now (see WjRegEntry.payload). */
-static __thread guint32 *wj_slot_payload = NULL;
-static __thread int wj_slot_payload_cap = 0;   /* entries; entry i is slot wj_slot_payload_lo + i */
-/* R502: the window's first slot. Indexed from 0 the array paid for every slot below the first JIT slot -- the main
- * module's ~255 k static table entries -- in every pthread that installed anything: 45 MiB at 41 threads of the 26.2
- * world creation, 1-2 MiB each. Only the two accessors below touch the array, so the window is free to move. */
-static __thread int wj_slot_payload_lo = 0;
+static __thread guint32 **wj_slot_payload_pages;   /* by slot; NULL = nothing installed in any slot of the page */
+static __thread int wj_slot_payload_npages;
+#define WJ_SLOT_PAYLOAD_PAGE_BITS 7
+#define WJ_SLOT_PAYLOAD_PAGE (1 << WJ_SLOT_PAYLOAD_PAGE_BITS)
 static volatile gint32 wj_payload_seq;
 
 /* A fresh payload id for module bytes about to be published. Never 0, never reused. */
@@ -3864,21 +3873,6 @@ wj_payload_new (void)
 		p = (guint32) mono_atomic_inc_i32 (&wj_payload_seq);
 	while (p == 0);
 	return p;
-}
-
-#define WJ_SLOT_PAYLOAD_GRAIN 1024
-
-/* R507 bisection: MONO_WASM_JIT_PAYLOAD_WINDOW=0 pins the window at slot 0, i.e. the pre-R502 [0, cap) layout. */
-static int
-wj_payload_window (void)
-{
-	static int on = -1;
-	if (G_UNLIKELY (on < 0)) {
-		char *v = g_getenv ("MONO_WASM_JIT_PAYLOAD_WINDOW");
-		on = (v && *v == '0') ? 0 : 1;
-		g_free (v);
-	}
-	return on;
 }
 
 /* MODFREE: per pthread, how many table slots hold each module it installed (payload -> count). A module's last slot
@@ -4000,48 +3994,34 @@ wj_payload_ref (guint32 payload, int d)
 	}
 }
 
-static void
-wj_slot_payload_set (int slot, guint32 payload)
-{
-	int lo = wj_slot_payload_lo, cap = wj_slot_payload_cap;
-	if (slot <= 0)
-		return;
-	if (slot >= lo && slot < lo + cap && wj_slot_payload [slot - lo] != payload) {
-		wj_payload_ref (wj_slot_payload [slot - lo], -1);
-		wj_payload_ref (payload, 1);
-	} else if (!(slot >= lo && slot < lo + cap)) {
-		wj_payload_ref (payload, 1);   /* outside the window the slot holds nothing yet */
-	}
-	if (G_UNLIKELY (slot < lo || slot >= lo + cap)) {
-		int nlo, nhi, ncap, shift;
-		if (!payload)
-			return;   /* clearing a slot outside the window: it holds nothing */
-		nlo = cap ? MIN (lo, slot & ~(WJ_SLOT_PAYLOAD_GRAIN - 1)) : slot & ~(WJ_SLOT_PAYLOAD_GRAIN - 1);
-		if (!wj_payload_window ())
-			nlo = 0;
-		nhi = cap ? MAX (lo + cap, (slot | (WJ_SLOT_PAYLOAD_GRAIN - 1)) + 1) : (slot | (WJ_SLOT_PAYLOAD_GRAIN - 1)) + 1;
-		/* Slots are handed out upward, so leave the top 1.25x the span to amortize, in whole grains. */
-		ncap = nhi - nlo;
-		if (cap && slot >= lo + cap)
-			ncap = MAX (ncap, cap + cap / 4);
-		ncap = (ncap + WJ_SLOT_PAYLOAD_GRAIN - 1) & ~(WJ_SLOT_PAYLOAD_GRAIN - 1);
-		shift = cap ? lo - nlo : 0;
-		wj_slot_payload = (guint32 *) wj_realloc_noted (wj_slot_payload, (gsize) ncap * sizeof (guint32), "slot_payload");
-		if (shift)
-			memmove (wj_slot_payload + shift, wj_slot_payload, (gsize) cap * sizeof (guint32));
-		memset (wj_slot_payload, 0, (gsize) shift * sizeof (guint32));
-		memset (wj_slot_payload + shift + cap, 0, (gsize) (ncap - shift - cap) * sizeof (guint32));
-		wj_slot_payload_lo = lo = nlo;
-		wj_slot_payload_cap = ncap;
-	}
-	wj_slot_payload [slot - lo] = payload;
-}
-
 static inline guint32
 wj_slot_payload_at (int slot)
 {
-	int i = slot - wj_slot_payload_lo;
-	return (slot > 0 && i >= 0 && i < wj_slot_payload_cap) ? wj_slot_payload [i] : 0;
+	int i = slot >> WJ_SLOT_PAYLOAD_PAGE_BITS;
+	return (slot > 0 && i < wj_slot_payload_npages && wj_slot_payload_pages [i]) ?
+		wj_slot_payload_pages [i][slot & (WJ_SLOT_PAYLOAD_PAGE - 1)] : 0;
+}
+
+static void
+wj_slot_payload_set (int slot, guint32 payload)
+{
+	int i = slot >> WJ_SLOT_PAYLOAD_PAGE_BITS;
+	guint32 old = wj_slot_payload_at (slot);
+	if (slot <= 0 || old == payload)
+		return;
+	if (old)
+		wj_payload_ref (old, -1);
+	if (payload)
+		wj_payload_ref (payload, 1);
+	if (G_UNLIKELY (i >= wj_slot_payload_npages)) {
+		int n = MAX (i + 64, wj_slot_payload_npages + wj_slot_payload_npages / 4);
+		wj_slot_payload_pages = (guint32 **) wj_realloc_noted (wj_slot_payload_pages, (gsize) n * sizeof (guint32 *), "slot_payload");
+		memset (wj_slot_payload_pages + wj_slot_payload_npages, 0, (gsize) (n - wj_slot_payload_npages) * sizeof (guint32 *));
+		wj_slot_payload_npages = n;
+	}
+	if (!wj_slot_payload_pages [i])
+		wj_slot_payload_pages [i] = g_new0 (guint32, WJ_SLOT_PAYLOAD_PAGE);
+	wj_slot_payload_pages [i][slot & (WJ_SLOT_PAYLOAD_PAGE - 1)] = payload;
 }
 
 static int wj_slot_is_installed (int slot);   /* defined below; used by the guard in wj_mark_slot_live */
@@ -4200,6 +4180,8 @@ mono_wasm_jit_worker_reuse (int tramps, int adapters, int slots)
 static void wj_vslow_ensure_all (void);   /* mini-wasm-vslow.inc (typed-spindle C1) */
 static void wj_vslow_explain (const char *err);   /* mini-wasm-vslow.inc, R459 diagnostic */
 static gboolean wj_vslow_repair (const char *err);   /* mini-wasm-vslow.inc, R459 */
+#include "mini-wasm-cold.inc"
+
 static int wj_instantiate_local_once (int e_slot, int f_slot, const void *bytes, int len, char *errbuf, int errcap, double *out_ms, guint32 payload);
 static int wj_instantiate_batch_local_once (const int *e_slots, const int *f_slots, int n, const void *bytes, int len, char *errbuf, int errcap, double *out_ms, guint32 payload);
 
@@ -4430,7 +4412,7 @@ wj_bytes_check (const void *bytes, int len, const char *kind)
 	const guint8 *p = (const guint8 *) bytes;
 	guint32 h, k, nb, i;
 	WjBytesEnt *tab = wj_bytes_tab;
-	if (!p || len <= 0)
+	if (!p || len <= 0 || wj_bytes_are_cold (p))
 		return;
 	wj_thr_note ();   /* R471 */
 	if (!tab) {
@@ -4705,7 +4687,8 @@ wj_instantiate_local_once (int e_slot, int f_slot, const void *bytes, int len, c
 		var op = $6 < 0 ? $6 + 4294967296 : $6;
 		var t0 = performance.now ();
 		try {
-			var b = HEAPU8.slice (p, p + $3);
+			/* a WjCold (mini-wasm-cold.inc) stands for bytes that are in the cold store */
+			var b = HEAPU32 [p / 4] == 1145851715 ? new Uint8Array (globalThis.__monoJitCold, HEAPU32 [p / 4 + 1] * 64, $3).slice () : HEAPU8.slice (p, p + $3);
 			/* Resolver for the direct-call helper imports the emitter declares as ("h", "<table index>").
 			 * A C function pointer under wasm IS a table index, so wasmTable.get turns the index the emitter
 			 * baked into the callable the import needs — no linker --export and no fixed helper registry.
@@ -4874,7 +4857,8 @@ wj_instantiate_batch_local_once (const int *e_slots, const int *f_slots, int n, 
 		var op = $7 < 0 ? $7 + 4294967296 : $7;
 		var t0 = performance.now ();
 		try {
-			var b = HEAPU8.slice (p, p + $4);
+			/* a WjCold (mini-wasm-cold.inc) stands for bytes that are in the cold store */
+			var b = HEAPU32 [p / 4] == 1145851715 ? new Uint8Array (globalThis.__monoJitCold, HEAPU32 [p / 4 + 1] * 64, $4).slice () : HEAPU8.slice (p, p + $4);
 			/* A BATCHED module declares helper imports too -- every module goes through the same framer.
 			 * The resolver therefore has to exist HERE as well.
 			 *
@@ -5306,7 +5290,7 @@ wj_reclaim_retired (void)
 		case WJ_RETIRED_DEPSET: wj_depset_free ((WjDepSet *) p->ptr); break;
 		case WJ_RETIRED_BODY:   wj_body_free ((struct _WjBody *) p->ptr); break;
 		case WJ_RETIRED_BATCH:  wj_batchdesc_free ((WjBatchDesc *) p->ptr); break;
-		case WJ_RETIRED_BYTES:  mono_wasm_jit_bytes_forget (p->ptr); g_free (p->ptr); break;   /* R470: its address recycles */
+		case WJ_RETIRED_BYTES:  mono_wasm_jit_bytes_forget (p->ptr); mono_wasm_jit_bytes_free (p->ptr); break;   /* R470: its address recycles */
 		default:                g_free (p->ptr); break;
 		}
 		g_free (p);
@@ -6295,24 +6279,31 @@ wj_desc_for_fslot (int fslot)
 
 /* Per-worker admission state. Generated direct calls contain no liveness checks: a root may enter only
  * after this DFS has installed its complete immutable direct-call closure in the worker's table. */
-static __thread guint8 *wj_desc_state;
-/* WHICH GENERATION of each descriptor THIS worker admitted, compared against re->generation to detect a
- * re-framed module. NOT a counter -- the block that used to sit here described a deferral count for a
- * mechanism (imported dependencies mid-DFS, WJ_ADMIT_DEFER_MAX) that R163 deleted along with method
- * imports, and it had drifted onto the wrong variable entirely. */
-static __thread guint32 *wj_desc_generation;
-/* MONO_WASM_JIT_DRAIN_HOT: 1 = this pthread kept the body in this descriptor's slots for a non-prompt publication
+typedef struct {
+	/* WHICH GENERATION of the descriptor THIS worker admitted, compared against re->generation to detect a re-framed
+	 * module. NOT a counter. */
+	guint32 generation;
+	guint32 inst_stamp;   /* the closure walk (wj_inst_gen) that last entered it */
+	guint8 state;
+	guint8 dfr;        /* see below */
+	guint8 permfail;   /* see below */
+} WjDescTl;
+/* Paged by descriptor id: ids are global and a pthread touches few of them, so flat arrays cost every pthread the whole
+ * registry (11 bytes a descriptor). A page exists once something in it was written; an absent one reads as zeroes. */
+#define WJ_DESC_PAGE_BITS 7
+#define WJ_DESC_PAGE (1 << WJ_DESC_PAGE_BITS)
+static __thread WjDescTl **wj_desc_pages;
+static const WjDescTl wj_desc_none;
+/* dfr (MONO_WASM_JIT_DRAIN_HOT): 1 = this pthread kept the body in this descriptor's slots for a non-prompt publication
  * (mini-wasm-publish.inc wj_drain_defer); cleared when it installs the descriptor's module. The admission walk lets such
  * a DEPENDENCY stay on that body (wj_walk_keep_deferred) instead of installing the group it now belongs to. */
-static __thread guint8 *wj_desc_dfr;
-/* How many times THIS worker has seen a descriptor fail permanently (bad bytes at instantiate). A
+/* permfail: how many times THIS worker has seen a descriptor fail permanently (bad bytes at instantiate). A
  * generation bump resets wj_desc_state to 0 so a RE-FRAMED module gets a fresh chance, which is right --
  * but if the re-framing keeps producing the same broken module, "permanent" degrades into an unbounded
  * retry loop. R167 measured that directly: one descriptor produced 959,405 WASM_JIT_ADMIT_FAIL
  * (Table.set of a non-function) with admitFailPerm at 338,164, and the game ran at 0.02 fps -- a hung
  * frame loop rather than one lost method. Past WJ_PERMFAIL_MAX attempts the verdict stops being
  * revisited on this worker. */
-static __thread guint8 *wj_desc_permfail;
 #define WJ_PERMFAIL_MAX 3
 static __thread int wj_desc_state_cap;
 
@@ -6322,18 +6313,29 @@ wj_desc_state_ensure (int id)
 	if (id < wj_desc_state_cap)
 		return;
 	{
-		int old = wj_desc_state_cap, cap = old ? old : 1024;
-		while (id >= cap) cap *= 2;
-		wj_desc_state = (guint8 *) wj_realloc_noted (wj_desc_state, cap, "desc_state");
-		wj_desc_generation = (guint32 *) wj_realloc_noted (wj_desc_generation, sizeof (guint32) * cap, "desc_generation");
-		wj_desc_permfail = (guint8 *) wj_realloc_noted (wj_desc_permfail, cap, "desc_permfail");
-		wj_desc_dfr = (guint8 *) wj_realloc_noted (wj_desc_dfr, cap, "desc_dfr");
-		memset (wj_desc_dfr + old, 0, cap - old);
-		memset (wj_desc_state + old, 0, cap - old);
-		memset (wj_desc_generation + old, 0, sizeof (guint32) * (cap - old));
-		memset (wj_desc_permfail + old, 0, cap - old);
-		wj_desc_state_cap = cap;
+		int old = wj_desc_state_cap >> WJ_DESC_PAGE_BITS, n = old ? old : 8;
+		while ((id >> WJ_DESC_PAGE_BITS) >= n) n *= 2;
+		wj_desc_pages = (WjDescTl **) wj_realloc_noted (wj_desc_pages, sizeof (WjDescTl *) * (gsize) n, "desc_pages");
+		memset (wj_desc_pages + old, 0, sizeof (WjDescTl *) * (gsize) (n - old));
+		wj_desc_state_cap = n << WJ_DESC_PAGE_BITS;
 	}
+}
+
+/* Both take an id below wj_desc_state_cap, as indexing the flat arrays did. */
+static inline const WjDescTl *
+wj_desc_r (int id)
+{
+	const WjDescTl *p = wj_desc_pages [id >> WJ_DESC_PAGE_BITS];
+	return p ? p + (id & (WJ_DESC_PAGE - 1)) : &wj_desc_none;
+}
+
+static inline WjDescTl *
+wj_desc_w (int id)
+{
+	WjDescTl **p = &wj_desc_pages [id >> WJ_DESC_PAGE_BITS];
+	if (G_UNLIKELY (!*p))
+		*p = g_new0 (WjDescTl, WJ_DESC_PAGE);
+	return *p + (id & (WJ_DESC_PAGE - 1));
 }
 
 /* R151's boot-crash guard (`wj_method_ptr_ok` + `wj_note_bad_method`, WASM_JIT_BAD_LOGICAL_METHOD)
@@ -6472,8 +6474,8 @@ mono_wasm_jit_desc_admitted (int desc_id)
 	re = wj_reg_at (desc_id - 1);
 	if (!re)
 		return 0;
-	return wj_desc_state [desc_id] == 2 &&
-		wj_desc_generation [desc_id] == re->generation &&
+	return wj_desc_r (desc_id)->state == 2 &&
+		wj_desc_r (desc_id)->generation == re->generation &&
 		mono_wasm_jit_slot_live (re->e) &&
 		mono_wasm_jit_slot_live (re->f);
 }
@@ -6521,9 +6523,9 @@ mono_wasm_jit_admit_live (int desc_id)
 	 * a mismatch falls through to the general path). The conditions mirror mono_wasm_jit_desc_admitted
 	 * in its own order -- keep them in step with it and with the WJC_AL_* attribution below. */
 	if (G_LIKELY (desc_id > 0 && desc_id <= wj_reg_n && desc_id < wj_desc_state_cap &&
-	              wj_desc_state [desc_id] == 2)) {
+	              wj_desc_r (desc_id)->state == 2)) {
 		WjRegEntry *fre = wj_reg_at (desc_id - 1);
-		if (fre && wj_desc_generation [desc_id] == fre->generation &&
+		if (fre && wj_desc_r (desc_id)->generation == fre->generation &&
 		    mono_wasm_jit_slot_live (fre->e) && mono_wasm_jit_slot_live (fre->f))
 			return 1;
 	}
@@ -6539,9 +6541,9 @@ mono_wasm_jit_admit_live (int desc_id)
 	 * Mirrors mono_wasm_jit_desc_admitted's conditions in its own order; keep them in step. */
 	if (G_UNLIKELY (mono_wasm_jit_stats)) {
 		WjRegEntry *re = (desc_id > 0 && desc_id <= wj_reg_n) ? wj_reg_at (desc_id - 1) : NULL;
-		if (!re || desc_id >= wj_desc_state_cap || wj_desc_state [desc_id] != 2)
+		if (!re || desc_id >= wj_desc_state_cap || wj_desc_r (desc_id)->state != 2)
 			mono_wasm_jit_count (WJC_AL_STATE);
-		else if (wj_desc_generation [desc_id] != re->generation)
+		else if (wj_desc_r (desc_id)->generation != re->generation)
 			mono_wasm_jit_count (WJC_AL_GEN);
 		else if (!mono_wasm_jit_slot_live (re->e))
 			mono_wasm_jit_count (WJC_AL_ELIVE);
@@ -6605,7 +6607,7 @@ wj_admit_dependencies (WjRegEntry *re, WjDepSet *ds, int desc_id, gboolean watch
 		if (watch)
 			printf ("WASM_JIT_ADMIT_DEP parent=%d i=%d f=%d dep=%d state=%d e_live=%d f_live=%d\n",
 				desc_id, i, ds->slot [i], dep_id,
-				dep_id > 0 && dep_id < wj_desc_state_cap ? wj_desc_state [dep_id] : -1,
+				dep_id > 0 && dep_id < wj_desc_state_cap ? wj_desc_r (dep_id)->state : -1,
 				dep ? mono_wasm_jit_slot_live (dep->e) : 0, dep ? mono_wasm_jit_slot_live (dep->f) : 0);
 		/* IDENTITY, NOT JUST THE HASH.
 		 *
@@ -6741,7 +6743,7 @@ wj_admit_dependencies (WjRegEntry *re, WjDepSet *ds, int desc_id, gboolean watch
 			 * WJC_AL_* arms were gated, so with stats off the two sets diverged and no ratio between them
 			 * was valid -- which is the form the R244 diagnosis had to work around. */
 			if (G_UNLIKELY (mono_wasm_jit_stats)) {
-				gboolean cycle = dep_id > 0 && dep_id < wj_desc_state_cap && wj_desc_state [dep_id] == 1;
+				gboolean cycle = dep_id > 0 && dep_id < wj_desc_state_cap && wj_desc_r (dep_id)->state == 1;
 				mono_wasm_jit_count (WJC_ADMIT_DEP_NOT_LIVE);
 				mono_wasm_jit_count (cycle ? WJC_ADMIT_DEP_NOT_LIVE_CYCLE : WJC_ADMIT_DEP_NOT_LIVE_PENDING);
 			}
@@ -6796,7 +6798,7 @@ wj_admit_install_only (int desc_id, WjRegEntry *re, WjBatchDesc *snap_batch, voi
 			mono_wasm_jit_counters [WJC_HOOK_ROUTE_FAIL]++;
 			return FALSE;
 		}
-		wj_desc_generation [desc_id] = re->generation;
+		wj_desc_w (desc_id)->generation = re->generation;
 		return TRUE;
 	}
 	/* ONE READ OF THE GENERATION, used for both the decision and the record.
@@ -6813,8 +6815,8 @@ wj_admit_install_only (int desc_id, WjRegEntry *re, WjBatchDesc *snap_batch, voi
 	gen = re->generation;
 	/* W1 C0: the module in this pthread's slots, not the generation it last admitted, decides the install. */
 	if (snap_payload && wj_slot_payload_at (re->e) == snap_payload && wj_slot_payload_at (re->f) == snap_payload) {
-		wj_desc_generation [desc_id] = gen;
-		wj_desc_dfr [desc_id] = 0;
+		wj_desc_w (desc_id)->generation = gen;
+		wj_desc_w (desc_id)->dfr = 0;
 		return TRUE;
 	}
 	eb [0] = 0;
@@ -6846,17 +6848,17 @@ wj_admit_install_only (int desc_id, WjRegEntry *re, WjBatchDesc *snap_batch, voi
 		return FALSE;
 	}
 	/* The snapshot, not a fresh read -- see the note at the top of this function. */
-	wj_desc_generation [desc_id] = gen;
+	wj_desc_w (desc_id)->generation = gen;
 	/* every member's slots now hold this module: none of them is on a kept body any more */
 	if (snap_batch) {
 		int k;
 		for (k = 0; k < snap_batch->n; ++k) {
 			int m = snap_batch->desc [k];
 			if (m > 0 && m < wj_desc_state_cap)
-				wj_desc_dfr [m] = 0;
+				wj_desc_w (m)->dfr = 0;
 		}
 	}
-	wj_desc_dfr [desc_id] = 0;
+	wj_desc_w (desc_id)->dfr = 0;
 	return TRUE;
 }
 
@@ -6913,25 +6915,8 @@ wj_clo_ensure (int need)
 	wj_clo_list = (int *) g_realloc (wj_clo_list, sizeof (int) * (gsize) wj_clo_cap);
 	wj_thread_state_note ();
 }
-static __thread guint32 *wj_inst_stamp;
-static __thread int      wj_inst_cap;
 static __thread guint32  wj_inst_gen;
 static __thread int      wj_inst_budget;
-
-static void
-wj_inst_stamp_ensure (int id)
-{
-	if (id < wj_inst_cap)
-		return;
-	{
-		int ncap = wj_inst_cap ? wj_inst_cap : 1024;
-		while (id >= ncap) ncap *= 2;
-		wj_inst_stamp = (guint32 *) g_realloc (wj_inst_stamp, sizeof (guint32) * (gsize) ncap);
-		memset (wj_inst_stamp + wj_inst_cap, 0, sizeof (guint32) * (gsize) (ncap - wj_inst_cap));
-		wj_inst_cap = ncap;
-		wj_thread_state_note ();
-	}
-}
 
 /*
  * Install a descriptor AND EVERYTHING IT CAN REACH, on this worker, without admitting anything.
@@ -6962,8 +6947,8 @@ wj_install_closure_rec (int desc_id)
 
 	if (desc_id <= 0)
 		return FALSE;
-	wj_inst_stamp_ensure (desc_id + 1);
-	if (wj_inst_stamp [desc_id] == wj_inst_gen)
+	wj_desc_state_ensure (desc_id);
+	if (wj_desc_r (desc_id)->inst_stamp == wj_inst_gen)
 		return TRUE;                     /* already handled in this pass (or on the stack: a cycle) */
 	/* CHARGE THE BUDGET FOR DISTINCT NODES ONLY. The decrement used to sit above the stamp test, so every
 	 * REVISIT burned budget too -- and a diamond-shaped dependency graph revisits constantly, so the walk
@@ -6973,7 +6958,7 @@ wj_install_closure_rec (int desc_id)
 		mono_wasm_jit_counters [WJC_INSTALL_BUDGET_OUT]++;
 		return FALSE;
 	}
-	wj_inst_stamp [desc_id] = wj_inst_gen;
+	wj_desc_w (desc_id)->inst_stamp = wj_inst_gen;
 	mono_wasm_jit_counters [WJC_WALK_NODES]++;
 	/* Collect the closure as it is stamped, so the publish pass can enumerate exactly what was
 	 * installed. Bounded by the same budget that bounds the walk. */
@@ -7080,7 +7065,10 @@ static void
 wj_inst_gen_next (void)
 {
 	if (++wj_inst_gen == 0) {
-		memset (wj_inst_stamp, 0, sizeof (guint32) * (gsize) wj_inst_cap);
+		int i, k, npages = wj_desc_state_cap >> WJ_DESC_PAGE_BITS;
+		for (i = 0; i < npages; i++)
+			for (k = 0; wj_desc_pages [i] && k < WJ_DESC_PAGE; k++)
+				wj_desc_pages [i][k].inst_stamp = 0;
 		if (wj_walk_marks)
 			memset (wj_walk_marks, 0, sizeof (WjWalkMark) * (gsize) wj_walk_marks_cap);
 		wj_walk_marks_n = 0;
@@ -7163,8 +7151,8 @@ wj_walk_enter (int desc_id, gboolean *res)
 		*res = FALSE;
 		return 0;
 	}
-	wj_inst_stamp_ensure (desc_id + 1);
-	if (wj_inst_stamp [desc_id] == wj_inst_gen) {
+	wj_desc_state_ensure (desc_id);
+	if (wj_desc_r (desc_id)->inst_stamp == wj_inst_gen) {
 		*res = TRUE;                     /* already handled in this generation (or on the stack: a cycle) */
 		return 0;
 	}
@@ -7173,7 +7161,7 @@ wj_walk_enter (int desc_id, gboolean *res)
 		*res = FALSE;
 		return 0;
 	}
-	wj_inst_stamp [desc_id] = wj_inst_gen;
+	wj_desc_w (desc_id)->inst_stamp = wj_inst_gen;
 	mono_wasm_jit_counters [WJC_WALK_NODES]++;
 	wj_clo_ensure (wj_clo_n + 1);
 	wj_clo_list [wj_clo_n++] = desc_id;
@@ -7245,10 +7233,10 @@ wj_walk_keep_deferred (int d)
 {
 	extern gint64 mono_wasm_jit_drain_n [10];
 	WjRegEntry *re;
-	if (d <= 0 || d >= wj_desc_state_cap || !wj_desc_dfr [d])
+	if (d <= 0 || d >= wj_desc_state_cap || !wj_desc_r (d)->dfr)
 		return FALSE;
-	wj_inst_stamp_ensure (d + 1);
-	if (wj_inst_stamp [d] == wj_inst_gen)
+	wj_desc_state_ensure (d);
+	if (wj_desc_r (d)->inst_stamp == wj_inst_gen)
 		return FALSE;                    /* entered already: wj_walk_enter answers from the stamp */
 	re = wj_reg_at (d - 1);
 	if (!re || re->orphaned || re->hooked || !wj_slot_is_installed (re->e) || !wj_slot_is_installed (re->f))
@@ -7398,7 +7386,7 @@ wj_install_closure_root (int desc_id, WjRegEntry *re)
 {
 	(void) re;
 	mono_wasm_jit_counters [WJC_WALK_PASSES]++;
-	wj_inst_stamp_ensure (desc_id + 1);
+	wj_desc_state_ensure (desc_id);
 	if (wj_walk_epoch_open) {
 		mono_wasm_jit_counters [WJC_WALK_EPOCH_REUSE]++;
 	} else {
@@ -7435,7 +7423,7 @@ wj_install_closure_group (int desc_id, WjRegEntry *re)
 		return wj_install_closure_root (desc_id, re);
 
 	mono_wasm_jit_counters [WJC_WALK_PASSES]++;
-	wj_inst_stamp_ensure (desc_id + 1);
+	wj_desc_state_ensure (desc_id);
 	wj_inst_gen_next ();
 	wj_inst_budget = wj_reg_n + WJ_INSTALL_SLACK;
 	wj_clo_n = 0;
@@ -7574,14 +7562,14 @@ wj_sweep_published (void)
 	cap = wj_desc_state_cap < wj_reg_n + 1 ? wj_desc_state_cap : wj_reg_n + 1;
 	for (d = 1; d < cap; ++d) {
 		WjRegEntry *re;
-		if (wj_desc_state [d] != 2)
+		if (wj_desc_r (d)->state != 2)
 			continue;
 		re = wj_reg_at (d - 1);
 		if (!re)
 			continue;
 		/* A stale generation is not a fault: the cache is simply out of date and the next dispatch
 		 * re-admits. Only descriptors this thread believes are CURRENT and CALLABLE are interesting. */
-		if (wj_desc_generation [d] != re->generation)
+		if (wj_desc_r (d)->generation != re->generation)
 			continue;
 		if (!mono_wasm_jit_slot_live (re->e) || !mono_wasm_jit_slot_live (re->f)) {
 			static int _n1 = 0;
@@ -7626,7 +7614,7 @@ wj_sweep_published (void)
 							i, ds->slot [i], dep_id, mono_wasm_jit_slot_live (ds->slot [i]),
 							wj_slot_is_installed (ds->slot [i]), probe_ok, probe_len, want_ar,
 							ds->sig [i], dep ? dep->f_sig_id : 0, dep ? dep->generation : 0,
-							(dep_id > 0 && dep_id < wj_desc_state_cap) ? wj_desc_state [dep_id] : -1,
+							(dep_id > 0 && dep_id < wj_desc_state_cap) ? wj_desc_r (dep_id)->state : -1,
 							(probe_len == 4 && want_ar != 4) ? "  <-- JITERPRETER PLACEHOLDER"
 							: (probe_ok && want_ar >= 0 && probe_len != want_ar) ? "  <-- WRONG ARITY IN SLOT" : "");
 						}
@@ -7665,14 +7653,14 @@ wj_make_callable (int desc_id)
 	/* The permfail bound is the one piece of the old state machine that must survive verbatim: without it
 	 * a descriptor whose bytes will never instantiate is retried on every dispatch forever (R167:
 	 * 959,405 refusals at 0.02 fps). */
-	if (desc_id < wj_desc_state_cap && wj_desc_state [desc_id] == 3 &&
-	    wj_desc_permfail [desc_id] >= WJ_PERMFAIL_MAX) {
+	if (desc_id < wj_desc_state_cap && wj_desc_r (desc_id)->state == 3 &&
+	    wj_desc_r (desc_id)->permfail >= WJ_PERMFAIL_MAX) {
 		if (G_UNLIKELY (mono_wasm_jit_stats)) mono_wasm_jit_count (WJC_ADMIT_PERMFAIL);
 		return 0;
 	}
 #ifdef HOST_BROWSER
 	/* Restore the guarded trampoline before the table underneath it changes; repatched per member below. */
-	if (desc_id < wj_desc_state_cap && wj_desc_generation [desc_id] != re->generation && re->logical_imethod)
+	if (desc_id < wj_desc_state_cap && wj_desc_r (desc_id)->generation != re->generation && re->logical_imethod)
 		mono_jiterp_wasm_jit_unpatch_interp_entry (re->logical_imethod, re->logical_method);
 #endif
 
@@ -7689,9 +7677,9 @@ wj_make_callable (int desc_id)
 		 * failed, so count consecutive failures per descriptor and promote at the same bound -- same
 		 * terminal state, same cap, without plumbing the cause through the walk. */
 		if (desc_id < wj_desc_state_cap) {
-			if (wj_desc_permfail [desc_id] < 255)
-				wj_desc_permfail [desc_id]++;
-			wj_desc_state [desc_id] = (wj_desc_permfail [desc_id] >= WJ_PERMFAIL_MAX) ? 3 : 0;
+			if (wj_desc_r (desc_id)->permfail < 255)
+				wj_desc_w (desc_id)->permfail++;
+			wj_desc_w (desc_id)->state = (wj_desc_r (desc_id)->permfail >= WJ_PERMFAIL_MAX) ? 3 : 0;
 		}
 		mono_wasm_jit_counters [WJC_SW_INSTALL_FAIL]++;
 		return 0;
@@ -7745,7 +7733,7 @@ wj_make_callable (int desc_id)
 			/* Transient, and scoped to the ROOT exactly as the recursive refusal was: the next dispatch
 			 * re-walks the closure, which R166 notes is cheap because the instantiate is guarded. */
 			if (desc_id < wj_desc_state_cap)
-				wj_desc_state [desc_id] = 0;
+				wj_desc_w (desc_id)->state = 0;
 			mono_wasm_jit_counters [WJC_SW_VERIFY_FAIL]++;
 			return 0;
 		}
@@ -7781,20 +7769,20 @@ wj_make_callable (int desc_id)
 		/* wj_mark_slot_live refuses an uninstalled slot SILENTLY (R151), so believe the bitmap, never the
 		 * fact that we asked. */
 		if (!mono_wasm_jit_slot_live (dre->e) || !mono_wasm_jit_slot_live (dre->f)) {
-			wj_desc_state [d] = 0;
+			wj_desc_w (d)->state = 0;
 			continue;
 		}
 		if (!wj_verify_deps_installed (dre) || wj_deps_arity_bad (dre)) {
-			wj_desc_state [d] = 0;
+			wj_desc_w (d)->state = 0;
 			continue;
 		}
-		wj_desc_state [d] = 2;
+		wj_desc_w (d)->state = 2;
 		/* DO NOT RE-READ THE GENERATION HERE. wj_admit_install_only already recorded the generation it
 		 * actually installed, and re-reading would certify this worker against a generation whose depset
 		 * it never walked -- a method re-emitted mid-walk replaces `depset` and `generation` together.
 		 * Leaving the recorded value in place is self-healing: if it is behind, the next dispatch
 		 * re-admits against the new depset. */
-		if (wj_desc_generation [d] != dre->generation)
+		if (wj_desc_r (d)->generation != dre->generation)
 			mono_wasm_jit_counters [WJC_ADMIT_GEN_MOVED_MIDWALK]++;
 		/* wj_admit_install_only already recorded the generation it installed; leave it. Skipping the write
 		 * is correct HERE (unlike the old path above) precisely because the installer sets it. */
@@ -7805,7 +7793,7 @@ wj_make_callable (int desc_id)
 #endif
 	}
 	}
-	return (desc_id < wj_desc_state_cap && wj_desc_state [desc_id] == 2) ? 1 : 0;
+	return (desc_id < wj_desc_state_cap && wj_desc_r (desc_id)->state == 2) ? 1 : 0;
 }
 
 /* H5: admission of a hooked descriptor -- the stub, never `bytes`. See WjRegEntry.hooked. */
@@ -7818,8 +7806,8 @@ wj_hook_admit (int desc_id, WjRegEntry *re)
 		mono_wasm_jit_counters [WJC_HOOK_ROUTE_FAIL]++;
 		return 0;
 	}
-	wj_desc_state [desc_id] = 2;
-	wj_desc_generation [desc_id] = gen;
+	wj_desc_w (desc_id)->state = 2;
+	wj_desc_w (desc_id)->generation = gen;
 	return 1;
 }
 
@@ -7884,9 +7872,9 @@ wj_admit_impl (int desc_id)
 	 * already the documented contract below: a generation mismatch invalidates only the local admission
 	 * cache, and the previous instance stays valid for invocations already in flight. Being late to notice
 	 * a rebind therefore costs nothing but a delayed re-admit on a later call. */
-	if (desc_id < wj_desc_state_cap && wj_desc_state [desc_id] == 2) {
+	if (desc_id < wj_desc_state_cap && wj_desc_r (desc_id)->state == 2) {
 		WjRegEntry *fre = wj_reg_at (desc_id - 1);
-		if (fre && wj_desc_generation [desc_id] == fre->generation)
+		if (fre && wj_desc_r (desc_id)->generation == fre->generation)
 			return 1;
 	}
 
@@ -7930,16 +7918,16 @@ wj_admit_impl (int desc_id)
 		strstr (re->logical_method->name, mono_wasm_jit_watch);
 	if (watch)
 		printf ("WASM_JIT_ADMIT_BEGIN desc=%d method=%s state=%d e=%d/live%d f=%d/live%d deps=%d\n",
-			desc_id, re->logical_method->name, wj_desc_state [desc_id], re->e,
+			desc_id, re->logical_method->name, wj_desc_r (desc_id)->state, re->e,
 			mono_wasm_jit_slot_live (re->e), re->f, mono_wasm_jit_slot_live (re->f), re->depset ? re->depset->n : 0);
 	/* A standalone descriptor may be rebound into an automatic batch after this worker admitted it.
 	 * Generation mismatch invalidates only the local admission cache; the old instance remains valid
 	 * for any invocation already in flight while this boundary overwrites the same e/f table slots. */
-	if (wj_desc_state [desc_id] == 2 && wj_desc_generation [desc_id] == re->generation) {
+	if (wj_desc_r (desc_id)->state == 2 && wj_desc_r (desc_id)->generation == re->generation) {
 		if (watch) printf ("WASM_JIT_ADMIT_CACHED desc=%d\n", desc_id);
 		return 1;
 	}
-	if (wj_desc_generation [desc_id] != re->generation) {
+	if (wj_desc_r (desc_id)->generation != re->generation) {
 #ifdef HOST_BROWSER
 		/* A generated AOT adapter is guard-free after admission. Restore its guarded wrapper before
 		 * replacing this worker's table slots with a newer batch generation, then repatch it below
@@ -7961,10 +7949,10 @@ wj_admit_impl (int desc_id)
 		 * on a workload whose measured admission depth with re-emission OFF is 22. Re-emission is the
 		 * only thing that bumps a LIVE descriptor's generation while walks are in flight, which is why
 		 * nothing else ever reached it. */
-		if (wj_desc_state [desc_id] == 1 && wj_admit_depth > 0)
+		if (wj_desc_r (desc_id)->state == 1 && wj_admit_depth > 0)
 			mono_wasm_jit_counters [WJC_ADMIT_GEN_RESET_VISITING]++;
-		else if (wj_desc_state [desc_id] != 3 || wj_desc_permfail [desc_id] < WJ_PERMFAIL_MAX)
-			wj_desc_state [desc_id] = 0;
+		else if (wj_desc_r (desc_id)->state != 3 || wj_desc_r (desc_id)->permfail < WJ_PERMFAIL_MAX)
+			wj_desc_w (desc_id)->state = 0;
 	}
 	/* STATE 1 AT DEPTH 0 IS A LEAK, NOT A CYCLE. (This was built believing it was R264 wall 3's cause;
 	 * WJC_ADMIT_STALE_VISITING then measured 0 while the trap still fired, so it is NOT that cause. It
@@ -7974,11 +7962,11 @@ wj_admit_impl (int desc_id)
 	 * marker (nothing will). A dependency then stays at mono_jiterp_placeholder_jit_call while its caller
 	 * is live, and the emitted call_indirect traps with `function signature mismatch`. This thread is not
 	 * in a DFS at depth 0, so no cycle through this descriptor is possible; the marker was leaked. */
-	if (wj_desc_state [desc_id] == 1 && wj_admit_depth == 0) {
+	if (wj_desc_r (desc_id)->state == 1 && wj_admit_depth == 0) {
 		mono_wasm_jit_counters [WJC_ADMIT_STALE_VISITING]++;
-		wj_desc_state [desc_id] = 0;
+		wj_desc_w (desc_id)->state = 0;
 	}
-	if (wj_desc_state [desc_id] == 1) {
+	if (wj_desc_r (desc_id)->state == 1) {
 		/* Dependency cycle within this admission DFS. Break it -- but INSTALL first, because the caller
 		 * about to go live will call_indirect this f-slot and generated indirect calls carry no liveness
 		 * check. See wj_admit_install_only. */
@@ -8002,18 +7990,18 @@ wj_admit_impl (int desc_id)
 		}
 		return 1;
 	}
-	if (wj_desc_state [desc_id] == 3) {
+	if (wj_desc_r (desc_id)->state == 3) {
 		/* Split so the R167 bound is distinguishable from an ordinary permanent refusal. PERMFAIL means
 		 * the generation reset above declined to clear state 3 because this worker has already burned
 		 * WJ_PERMFAIL_MAX attempts on bytes that would not instantiate -- NON-ZERO HERE IS HEALTHY, it
 		 * is the bound doing its job, and its absence is what R167 measured as 959,405 refusals at
 		 * 0.02 fps. STATE3 is permanent refusal below the bound. */
 		if (G_UNLIKELY (mono_wasm_jit_stats))
-			mono_wasm_jit_count (wj_desc_permfail [desc_id] >= WJ_PERMFAIL_MAX
+			mono_wasm_jit_count (wj_desc_r (desc_id)->permfail >= WJ_PERMFAIL_MAX
 			                     ? WJC_ADMIT_PERMFAIL : WJC_ADMIT_STATE3);
 		return 0;
 	}
-	wj_desc_state [desc_id] = 1;
+	wj_desc_w (desc_id)->state = 1;
 	/* R320: the bytes and depset this admission uses, read in ONE consistent window. */
 	void *snap_bytes = NULL;
 	int snap_len = 0;
@@ -8025,7 +8013,7 @@ wj_admit_impl (int desc_id)
 		goto fail;
 	}
 	/* W1 C0 diagnostics only: what the generation-keyed install test would have decided (see the install test). */
-	guint32 gen_before_premark = wj_desc_generation [desc_id];
+	guint32 gen_before_premark = wj_desc_r (desc_id)->generation;
 	if (batch) {
 		/* Instantiating any member installs every export, but that does NOT make every sibling
 		 * dispatchable: each sibling can have different unchecked external call_indirect targets.
@@ -8045,16 +8033,16 @@ wj_admit_impl (int desc_id)
 			wj_desc_state_ensure (sibling + 1);
 			/* Same rule as the standalone reset above: a sibling that is VISITING is an ancestor of
 			 * the current walk, and clearing its marker defeats the cycle break identically. */
-			if (wj_desc_generation [sibling] != batch->generation) {
-				if (wj_desc_state [sibling] == 1 && wj_admit_depth > 0)
+			if (wj_desc_r (sibling)->generation != batch->generation) {
+				if (wj_desc_r (sibling)->state == 1 && wj_admit_depth > 0)
 					mono_wasm_jit_counters [WJC_ADMIT_GEN_RESET_VISITING]++;
 				else
-					wj_desc_state [sibling] = 0;
+					wj_desc_w (sibling)->state = 0;
 			}
-			if (wj_desc_state [sibling] == 3)
+			if (wj_desc_r (sibling)->state == 3)
 				goto fail;
-			wj_desc_state [sibling] = 1;
-			wj_desc_generation [sibling] = batch->generation;
+			wj_desc_w (sibling)->state = 1;
+			wj_desc_w (sibling)->generation = batch->generation;
 		}
 		for (i = 0; i < batch->n; ++i) {
 			int sibling = batch->desc [i];
@@ -8090,9 +8078,9 @@ wj_admit_impl (int desc_id)
 	    wj_slot_payload_at (re->f) != snap_payload;
 	{
 		gboolean old_test = !wj_slot_is_installed (re->e) || !wj_slot_is_installed (re->f) ||
-		    wj_desc_generation [desc_id] != re->generation || (batch && gen_before_premark != batch->generation);
+		    wj_desc_r (desc_id)->generation != re->generation || (batch && gen_before_premark != batch->generation);
 		gboolean old_r399 = !wj_slot_is_installed (re->e) || !wj_slot_is_installed (re->f) ||
-		    wj_desc_generation [desc_id] != re->generation;
+		    wj_desc_r (desc_id)->generation != re->generation;
 		if (need_inst && !old_r399)
 			mono_wasm_jit_counters [WJC_ADOPT_SKIP]++;
 		if (!need_inst && old_test)
@@ -8142,7 +8130,7 @@ wj_admit_impl (int desc_id)
 					printf ("%s%d/state%d/live%d", k ? " " : "", fds->slot [k],
 						wj_desc_for_fslot (fds->slot [k]) > 0 &&
 						wj_desc_for_fslot (fds->slot [k]) < wj_desc_state_cap
-							? wj_desc_state [wj_desc_for_fslot (fds->slot [k])] : -1,
+							? wj_desc_r (wj_desc_for_fslot (fds->slot [k]))->state : -1,
 						mono_wasm_jit_slot_live (fds->slot [k]));
 				printf ("] imports[");
 				printf ("]\n");
@@ -8165,9 +8153,9 @@ wj_admit_impl (int desc_id)
 		gboolean ok = wj_hook_restub_local (re);
 		if (!ok)
 			mono_wasm_jit_counters [WJC_HOOK_ROUTE_FAIL]++;
-		wj_desc_state [desc_id] = ok ? 2 : 0;
+		wj_desc_w (desc_id)->state = ok ? 2 : 0;
 		if (ok)
-			wj_desc_generation [desc_id] = gen_snapshot;
+			wj_desc_w (desc_id)->generation = gen_snapshot;
 		return ok ? 1 : 0;
 	}
 	/* Publish dispatchability only after every unchecked direct dependency is admitted. */
@@ -8213,7 +8201,7 @@ wj_admit_impl (int desc_id)
 							re->batch ? re->batch->n : 0,
 							(dre && re->batch && dre->batch == re->batch) ? 1 : 0,
 							re->generation, dre ? dre->generation : 0,
-							(dd > 0 && dd < wj_desc_state_cap) ? wj_desc_state [dd] : -1,
+							(dd > 0 && dd < wj_desc_state_cap) ? wj_desc_r (dd)->state : -1,
 							dre ? wj_slot_is_installed (dre->e) : -1,
 							dre ? wj_slot_is_installed (dre->f) : -1,
 							dre ? dre->e : -1, dre ? dre->f : -1,
@@ -8257,7 +8245,7 @@ wj_admit_impl (int desc_id)
 		 * with no counter. `fail:` clears the whole generation. */
 		goto fail;
 	}
-	wj_desc_state [desc_id] = 2;
+	wj_desc_w (desc_id)->state = 2;
 	/* W1 C0 TRIPWIRE, must read 0: this descriptor is being certified while its slots hold another module. */
 	if (G_UNLIKELY (wj_slot_payload_at (re->e) != snap_payload || wj_slot_payload_at (re->f) != snap_payload))
 		mono_wasm_jit_counters [WJC_STALE_CERTIFIED]++;
@@ -8272,7 +8260,7 @@ wj_admit_impl (int desc_id)
 	 * dispatch re-admits. Counted, not skipped. */
 	if (gen_snapshot != re->generation)
 		mono_wasm_jit_counters [WJC_ADMIT_GEN_MOVED_MIDWALK]++;
-	wj_desc_generation [desc_id] = gen_snapshot;
+	wj_desc_w (desc_id)->generation = gen_snapshot;
 	/* MUST be the snapshot, not re->batch: the premark loop above validated membership against `batch`,
 	 * so publishing from a different descriptor would mark liveness for a set this call never premarked
 	 * and never instantiated. Counted, because a swap here is the race itself. */
@@ -8319,11 +8307,11 @@ wj_admit_impl (int desc_id)
 			if (!mono_wasm_jit_slot_live (batch->e [i]) || !mono_wasm_jit_slot_live (batch->f [i])) {
 				/* Third leak of the same invariant: `continue` used to leave this sibling on the state 1
 				 * set by the visiting loop. Put it back to 0 so the next dispatch retries it. */
-				wj_desc_state [sibling] = 0;
+				wj_desc_w (sibling)->state = 0;
 				continue;
 			}
-			wj_desc_state [sibling] = 2;
-			wj_desc_generation [sibling] = batch->generation;
+			wj_desc_w (sibling)->state = 2;
+			wj_desc_w (sibling)->generation = batch->generation;
 #ifdef HOST_BROWSER
 			/* Patch EVERY sibling, not just the descriptor that triggered this admission.
 			 * mono_wasm_jit_batch_bind unpatches all n members before rebinding them (their e/f slots are
@@ -8374,8 +8362,8 @@ fail:
 	 * cheap, and the instantiate is guarded by wj_slot_is_installed. */
 	if (G_UNLIKELY (mono_wasm_jit_stats))
 		mono_wasm_jit_count (fail_perm ? WJC_ADMIT_FAIL_PERM : WJC_ADMIT_FAIL_RETRY);
-	if (fail_perm && desc_id > 0 && desc_id < wj_desc_state_cap && wj_desc_permfail [desc_id] < 255)
-		wj_desc_permfail [desc_id]++;
+	if (fail_perm && desc_id > 0 && desc_id < wj_desc_state_cap && wj_desc_r (desc_id)->permfail < 255)
+		wj_desc_w (desc_id)->permfail++;
 	if (batch) {
 		for (i = 0; i < batch->n; ++i) {
 			int sibling = batch->desc [i];
@@ -8393,13 +8381,13 @@ fail:
 			 * because the leak itself is real: always un-mark a VISITING sibling.
 			 * Only the PERMANENT verdict stays generation-scoped, because condemning a descriptor whose
 			 * bytes someone else has since replaced is not this walk's call to make. */
-			if (wj_desc_generation [sibling] == batch->generation)
-				wj_desc_state [sibling] = fail_perm ? 3 : 0;
-			else if (wj_desc_state [sibling] == 1)
-				wj_desc_state [sibling] = 0;
+			if (wj_desc_r (sibling)->generation == batch->generation)
+				wj_desc_w (sibling)->state = fail_perm ? 3 : 0;
+			else if (wj_desc_r (sibling)->state == 1)
+				wj_desc_w (sibling)->state = 0;
 		}
 	} else {
-		wj_desc_state [desc_id] = fail_perm ? 3 : 0;
+		wj_desc_w (desc_id)->state = fail_perm ? 3 : 0;
 	}
 	return 0;
 }
@@ -9430,23 +9418,29 @@ wj_thread_state_free (void *unused)
 		wj_mod_thread_locked ()->exited = 1;
 		mono_os_mutex_unlock (&wj_mod_lock);
 	}
-	wj_slot_live_cap = 0; wj_slot_installed_cap = 0; wj_slot_payload_cap = 0; wj_slot_payload_lo = 0; wj_desc_state_cap = 0;
-	wj_clo_cap = 0; wj_clo_n = 0; wj_inst_cap = 0; wj_reach_cap = 0;
+	int desc_npages = wj_desc_state_cap >> WJ_DESC_PAGE_BITS, payload_npages = wj_slot_payload_npages;
+	wj_slot_live_cap = 0; wj_slot_installed_cap = 0; wj_slot_payload_npages = 0; wj_desc_state_cap = 0;
+	wj_clo_cap = 0; wj_clo_n = 0; wj_reach_cap = 0; wj_pf_cap = 0; wj_pf_marks_cap = 0;
 	wj_walk_cap = 0; wj_walk_sp = 0; wj_walk_marks_cap = 0; wj_walk_marks_n = 0; wj_batch_deps_cap = 0; wj_asm_mi_cap = 0; wj_asm_mi_mem = NULL;
 	mono_memory_barrier ();
 	WJ_TFREE (wj_slot_live);
 	WJ_TFREE (wj_slot_installed);
-	WJ_TFREE (wj_slot_payload);
-	WJ_TFREE (wj_desc_state);
-	WJ_TFREE (wj_desc_generation);
-	WJ_TFREE (wj_desc_permfail);
+	for (int i = 0; i < payload_npages; i++)
+		WJ_TFREE (wj_slot_payload_pages [i]);
+	WJ_TFREE (wj_slot_payload_pages);
+	if (wj_desc_pages) {
+		for (int i = 0; i < desc_npages; i++)
+			WJ_TFREE (wj_desc_pages [i]);
+	}
+	WJ_TFREE (wj_desc_pages);
 	WJ_TFREE (wj_clo_list);
-	WJ_TFREE (wj_inst_stamp);
 	WJ_TFREE (wj_walk_stack);
 	WJ_TFREE (wj_walk_marks);
 	WJ_TFREE (wj_batch_deps);
 	WJ_TFREE (wj_asm_mi);
 	WJ_TFREE (wj_census_seen);
+	WJ_TFREE (wj_pf_stack);
+	WJ_TFREE (wj_pf_marks);
 	WJ_TFREE (wj_reach_stamp);
 	WJ_TFREE (wj_reach_stack);
 #undef WJ_TFREE

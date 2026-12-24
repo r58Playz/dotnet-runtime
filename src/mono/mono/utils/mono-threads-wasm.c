@@ -224,50 +224,20 @@ mono_thread_platform_create_thread (MonoThreadStart thread_fn, gpointer thread_d
 	if (res != 0)
 		g_error ("%s: pthread_attr_init failed, error: \"%s\" (%d)", __func__, g_strerror (res), res);
 
-	/* R507 bisection: MONO_WASM_PTHREAD_STACK_KB=N gives the threads mono creates an N KiB stack instead of the link's
-	 * DEFAULT_PTHREAD_STACK_SIZE (the app now links 1 MB; it was 8 MB before R502). Native-only threads keep the default. */
-	{
-		static int kb = -1;
-		if (G_UNLIKELY (kb < 0)) {
-			char *v = g_getenv ("MONO_WASM_PTHREAD_STACK_KB");
-			kb = v ? atoi (v) : 0;
-			g_free (v);
-		}
-		if (kb > 0) {
-			res = pthread_attr_setstacksize (&attr, (size_t) kb * 1024);
-			if (res != 0)
-				g_error ("%s: pthread_attr_setstacksize failed, error: \"%s\" (%d)", __func__, g_strerror (res), res);
-		}
+	/* The size that was asked for (a Thread's maxStackSize, else DOTNET_Thread_DefaultStackSize), within bounds: a stack is
+	 * committed memory here, and recursion first runs out of the interpreter's stack and the engine's own, so more of this
+	 * one than the link gives (DEFAULT_PTHREAD_STACK_SIZE, which a thread without a size gets) buys no depth. The lower
+	 * bound is what the runtime itself needs: the JIT and the class loader run on it. */
+	if (stack_size && *stack_size) {
+		size_t size, max;
+		res = pthread_attr_getstacksize (&attr, &max);
+		if (res != 0)
+			g_error ("%s: pthread_attr_getstacksize failed, error: \"%s\" (%d)", __func__, g_strerror (res), res);
+		size = MIN (MAX (*stack_size, (gsize)384 * 1024), max);
+		res = pthread_attr_setstacksize (&attr, size);
+		if (res != 0)
+			g_error ("%s: pthread_attr_setstacksize failed, error: \"%s\" (%d)", __func__, g_strerror (res), res);
 	}
-
-#if 0
-	if (stack_size)
-		set_stack_size = *stack_size;
-	else
-		set_stack_size = 0;
-
-#ifdef HAVE_PTHREAD_ATTR_SETSTACKSIZE
-	if (set_stack_size == 0) {
-#if HAVE_VALGRIND_MEMCHECK_H
-		if (RUNNING_ON_VALGRIND)
-			set_stack_size = 1 << 20;
-		else
-#endif
-		{
-			set_stack_size = MONO_DEFAULT_STACKSIZE;
-		}
-	}
-
-#ifdef PTHREAD_STACK_MIN
-	if (set_stack_size < PTHREAD_STACK_MIN)
-		set_stack_size = PTHREAD_STACK_MIN;
-#endif
-
-	res = pthread_attr_setstacksize (&attr, set_stack_size);
-	if (res != 0)
-		g_error ("%s: pthread_attr_setstacksize failed, error: \"%s\" (%d)", __func__, g_strerror (res), res);
-#endif /* HAVE_PTHREAD_ATTR_SETSTACKSIZE */
-#endif
 
 	/* Actually start the thread */
 	res = pthread_create (&thread, &attr, (gpointer (*)(gpointer)) thread_fn, thread_data);
@@ -281,14 +251,6 @@ mono_thread_platform_create_thread (MonoThreadStart thread_fn, gpointer thread_d
 
 	if (tid)
 		*tid = thread;
-
-#if 0
-	if (stack_size) {
-		res = pthread_attr_getstacksize (&attr, stack_size);
-		if (res != 0)
-			g_error ("%s: pthread_attr_getstacksize failed, error: \"%s\" (%d)", __func__, g_strerror (res), res);
-	}
-#endif
 
 	res = pthread_attr_destroy (&attr);
 	if (res != 0)

@@ -2490,7 +2490,11 @@ handle_exception_first_pass (MonoContext *ctx, MonoObject *obj, gint32 *out_filt
 
 	mono_ex = (MonoException*)obj;
 	MonoArray *initial_trace_ips = mono_ex->trace_ips;
-	if (initial_trace_ips) {
+	/* The exception goes on after a finally block that the first pass of its throw already went past, up to the frame that
+	 * catches it: these frames are in the trace, recording them again would double it at every such block. */
+	const gboolean keep_trace = jit_tls->exc_after_finally && initial_trace_ips;
+	jit_tls->exc_after_finally = FALSE;
+	if (initial_trace_ips && !keep_trace) {
 		int len = mono_array_length_internal (initial_trace_ips) / TRACE_IP_ENTRY_SIZE;
 
 		// If we catch in managed/non-wrapper, we don't save the catching frame
@@ -2557,7 +2561,8 @@ handle_exception_first_pass (MonoContext *ctx, MonoObject *obj, gint32 *out_filt
 				trace_ips = wasm_sw_exc_record (&swx, swx.n, FALSE, trace_ips, &dynamic_methods, &frame_count);
 			wasm_sw_exc_end (&swx);
 #endif
-			setup_stack_trace (mono_ex, &dynamic_methods, trace_ips, FALSE);
+			if (!keep_trace)
+				setup_stack_trace (mono_ex, &dynamic_methods, trace_ips, FALSE);
 			g_list_free (trace_ips);
 			return result;
 		}
@@ -2617,7 +2622,7 @@ handle_exception_first_pass (MonoContext *ctx, MonoObject *obj, gint32 *out_filt
 			}
 		}
 #endif
-		if (!sw_recorded && method->wrapper_type != MONO_WRAPPER_RUNTIME_INVOKE && mono_ex) {
+		if (!sw_recorded && method->wrapper_type != MONO_WRAPPER_RUNTIME_INVOKE && mono_ex && !keep_trace) {
 			// avoid giant stack traces during a stack overflow
 			if (frame_count < 1000) {
 				trace_ips = g_list_prepend (trace_ips, ip);
@@ -2626,7 +2631,7 @@ handle_exception_first_pass (MonoContext *ctx, MonoObject *obj, gint32 *out_filt
 			}
 		}
 
-		if (method->dynamic)
+		if (method->dynamic && !keep_trace)
 			dynamic_methods = g_slist_prepend (dynamic_methods, method);
 
 		if (method->wrapper_type == MONO_WRAPPER_NATIVE_TO_MANAGED && ftnptr_eh_callback) {
@@ -2659,7 +2664,8 @@ handle_exception_first_pass (MonoContext *ctx, MonoObject *obj, gint32 *out_filt
 					ex_obj = obj;
 
 				if (ei->flags == MONO_EXCEPTION_CLAUSE_FILTER) {
-					setup_stack_trace (mono_ex, &dynamic_methods, trace_ips, FALSE);
+					if (!keep_trace)
+						setup_stack_trace (mono_ex, &dynamic_methods, trace_ips, FALSE);
 
 
 					if (!ji->is_interp) {
@@ -2744,7 +2750,8 @@ handle_exception_first_pass (MonoContext *ctx, MonoObject *obj, gint32 *out_filt
 				ERROR_DECL (isinst_error); // FIXME not used https://github.com/mono/mono/pull/3055/files#r240548187
 				if (ei->flags == MONO_EXCEPTION_CLAUSE_NONE && !MONO_CLASS_IS_INTERFACE_INTERNAL (catch_class) && mono_object_isinst_checked (ex_obj, catch_class, error)) {
 					/* runtime invokes catch even unhandled exceptions */
-					setup_stack_trace (mono_ex, &dynamic_methods, trace_ips, method->wrapper_type != MONO_WRAPPER_RUNTIME_INVOKE);
+					if (!keep_trace)
+						setup_stack_trace (mono_ex, &dynamic_methods, trace_ips, method->wrapper_type != MONO_WRAPPER_RUNTIME_INVOKE);
 					g_list_free (trace_ips);
 
 					if (out_ji)
@@ -4392,30 +4399,30 @@ mini_llvmonly_load_exception (void)
 	MonoArray *ta = mono_ex->trace_ips;
 
 	if (ta) {
-		GList *trace_ips = NULL;
 		gpointer ip = MONO_RETURN_ADDRESS ();
+		gsize upper = mono_array_length_internal (ta), keep = upper;
 
-		size_t upper = mono_array_length_internal (ta);
-
-		for (guint i = 0; i < upper; i += TRACE_IP_ENTRY_SIZE) {
-			gpointer curr_ip = mono_array_get_internal (ta, gpointer, i);
-			for (int j = 0; j < TRACE_IP_ENTRY_SIZE; ++j) {
-				gpointer p = mono_array_get_internal (ta, gpointer, i + j);
-				trace_ips = g_list_append (trace_ips, p);
-			}
-			/* MONO_RETURN_ADDRESS () is NULL on wasm: comparing it would cut the trace at the first entry whose ip
-			 * word is 0, a position that means nothing here (R516) */
-			if (ip && ip == curr_ip)
+		/* MONO_RETURN_ADDRESS () is NULL on wasm: comparing it would cut the trace at the first entry whose ip
+		 * word is 0, a position that means nothing here (R516) */
+		for (gsize i = 0; ip && i < upper; i += TRACE_IP_ENTRY_SIZE) {
+			if (ip == mono_array_get_internal (ta, gpointer, i)) {
+				keep = i + TRACE_IP_ENTRY_SIZE;
 				break;
+			}
 		}
 
 		// FIXME: Does this work correctly for rethrows?
 		// We may be discarding useful information
 		// when this gets GC'ed
-		MonoArray *ips_arr = mono_glist_to_array (trace_ips, mono_defaults.int_class, error);
-		mono_error_assert_ok (error);
-		MONO_OBJECT_SETREF_INTERNAL (mono_ex, trace_ips, ips_arr);
-		g_list_free (trace_ips);
+		/* This runs in every frame with a handler that the exception passes: copy only what is cut short */
+		if (keep < upper) {
+			MonoArray *ips_arr = mono_array_new_checked (mono_defaults.int_class, keep, error);
+			mono_error_assert_ok (error);
+			ta = mono_ex->trace_ips;   /* the allocation can have moved it */
+			for (gsize i = 0; i < keep; ++i)
+				mono_array_set_internal (ips_arr, gpointer, i, mono_array_get_internal (ta, gpointer, i));
+			MONO_OBJECT_SETREF_INTERNAL (mono_ex, trace_ips, ips_arr);
+		}
 
 		// FIXME:
 		//MONO_OBJECT_SETREF_INTERNAL (mono_ex, stack_trace, ves_icall_System_Exception_get_trace (mono_ex));

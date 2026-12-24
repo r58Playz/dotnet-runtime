@@ -386,10 +386,10 @@ wj_drain_defer (int desc_id, WjRegEntry *re)
 		mono_atomic_inc_i64 (&mono_wasm_jit_drain_n [4]);
 		return FALSE;
 	}
-	if (re->orphaned || re->hooked || desc_id >= wj_desc_state_cap || wj_desc_state [desc_id] == 1 ||
-	    wj_desc_state [desc_id] == 3 || !wj_slot_is_installed (re->e) || !wj_slot_is_installed (re->f))
+	if (re->orphaned || re->hooked || desc_id >= wj_desc_state_cap || wj_desc_r (desc_id)->state == 1 ||
+	    wj_desc_r (desc_id)->state == 3 || !wj_slot_is_installed (re->e) || !wj_slot_is_installed (re->f))
 		return FALSE;
-	if (wj_desc_state [desc_id] != 2) {
+	if (wj_desc_r (desc_id)->state != 2) {
 		/* Installed (an install walk's, or a downgraded admission) but not admitted here: its slots keep the body they
 		 * hold, as for any listed member, and nothing is recorded as seen -- admission's fast path must not take it for
 		 * admitted. Adopting it at once admitted its whole closure in one go (1,010-1,153 modules on the N6000, gP1). */
@@ -409,15 +409,15 @@ wj_drain_defer (int desc_id, WjRegEntry *re)
 		for (k = 0; k < batch->n; ++k) {
 			int m = batch->desc [k];
 			WjRegEntry *mre = (m > 0 && m <= wj_reg_n) ? wj_reg_at (m - 1) : NULL;
-			if (mre && m < wj_desc_state_cap && wj_desc_state [m] == 2 &&
+			if (mre && m < wj_desc_state_cap && wj_desc_r (m)->state == 2 &&
 			    wj_slot_is_installed (mre->e) && wj_slot_is_installed (mre->f)) {
-				wj_desc_generation [m] = mre->generation;
-				wj_desc_dfr [m] = 1;
+				wj_desc_w (m)->generation = mre->generation;
+				wj_desc_w (m)->dfr = 1;
 			}
 		}
 	} else {
-		wj_desc_generation [desc_id] = re->generation;
-		wj_desc_dfr [desc_id] = 1;
+		wj_desc_w (desc_id)->generation = re->generation;
+		wj_desc_w (desc_id)->dfr = 1;
 	}
 	wj_reg_read_leave ();
 	for (k = 0; k < wj_dfr_n; ++k)
@@ -454,7 +454,7 @@ wj_pf_admitted_here (int d)
 	WjRegEntry *re = (d > 0 && d <= wj_reg_n) ? wj_reg_at (d - 1) : NULL;
 	if (!re)
 		return TRUE;   /* nothing to order */
-	return d < wj_desc_state_cap && wj_desc_state [d] == 2 && wj_desc_generation [d] == re->generation;
+	return d < wj_desc_state_cap && wj_desc_r (d)->state == 2 && wj_desc_r (d)->generation == re->generation;
 }
 
 /* d's mark in this walk generation, inserted (state 0) if absent. Open addressing; an entry of an older generation reads
@@ -471,6 +471,7 @@ wj_pf_mark (int d, int *nmarked)
 			return NULL;
 		wj_pf_marks_cap = ocap ? ocap * 2 : 1024;
 		wj_pf_marks = g_new0 (WjPfMark, wj_pf_marks_cap);
+		wj_thread_state_note ();
 		mask = wj_pf_marks_cap - 1;
 		for (k = 0; k < ocap; ++k)
 			if (old [k].d && old [k].gen == wj_pf_gen) {
@@ -501,6 +502,7 @@ wj_pf_push (int d, int *sp)
 	if (*sp >= wj_pf_cap) {
 		wj_pf_cap = wj_pf_cap ? wj_pf_cap * 2 : 256;
 		wj_pf_stack = (gint32 *) g_realloc (wj_pf_stack, sizeof (gint32) * (gsize) wj_pf_cap);
+		wj_thread_state_note ();
 	}
 	wj_pf_stack [(*sp)++] = d;
 }
@@ -631,8 +633,8 @@ wj_drain_slice (void)
 			break;                            /* its dependencies took this slice; the group itself is the next one's */
 		--wj_dfr_n;
 		/* as the walk does before its admit: state 2 at a matching generation would short-circuit the install */
-		if (d < wj_desc_state_cap && wj_desc_state [d] == 2)
-			wj_desc_state [d] = 0;
+		if (d < wj_desc_state_cap && wj_desc_r (d)->state == 2)
+			wj_desc_w (d)->state = 0;
 		wj_dr [4]++;
 		admits++;
 		gint64 gn0 = wj_inst_acc [0];
@@ -885,11 +887,11 @@ again:
 					 * failure reachable through the drain. Downgrade 2 -> 0 = "untried at this
 					 * generation", which is what the skip arm actually means. Leave 3 alone: clearing a
 					 * permanent refusal would route it back into the retry path (R244). */
-					if (wj_desc_state [desc_id] == 2) {
-						wj_desc_state [desc_id] = 0;
+					if (wj_desc_r (desc_id)->state == 2) {
+						wj_desc_w (desc_id)->state = 0;
 						mono_wasm_jit_counters [WJC_RV_DRAIN_STALE2]++;
 					}
-					wj_desc_generation [desc_id] = re->generation;
+					wj_desc_w (desc_id)->generation = re->generation;
 				}
 				mono_wasm_jit_counters [WJC_RV_DRAIN_SKIPPED]++;
 				wj_dr [3]++;
@@ -929,8 +931,8 @@ again:
 			 * reaching this drain, the call below short-circuits and the slots we just cleared are never
 			 * reinstalled -- leaving the jiterpreter prefill under a live caller. See
 			 * WJC_RV_DRAIN_REFRESH_FORCED. State 3 is left alone so the permfail bound survives. */
-			if (desc_id < wj_desc_state_cap && wj_desc_state [desc_id] == 2) {
-				wj_desc_state [desc_id] = 0;
+			if (desc_id < wj_desc_state_cap && wj_desc_r (desc_id)->state == 2) {
+				wj_desc_w (desc_id)->state = 0;
 				mono_wasm_jit_counters [WJC_RV_DRAIN_REFRESH_FORCED]++;
 			}
 			wj_dr [rv->prompt ? 0 : 1]++;

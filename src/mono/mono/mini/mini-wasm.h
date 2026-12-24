@@ -12,6 +12,12 @@
 
 #define WASM_REG_0 0
 
+/* The wasm JIT's per-thread inline cache tables (interp.c wj_vcall_pic, wj_delegate_pic) are paged by call site: sites a
+ * page, and where a site's page is in the directory, in bytes. */
+#define WJ_PIC_PAGE_BITS 5
+#define WJ_PIC_PAGE (1 << WJ_PIC_PAGE_BITS)
+#define WJ_PIC_DIR_OFF(site) (((guint32) (site) >> WJ_PIC_PAGE_BITS) * (guint32) sizeof (gpointer))
+
 // Does the ABI have a volatile non-parameter register, so tailcall
 // can pass context to generics or interfaces?
 #define MONO_ARCH_HAVE_VOLATILE_NON_PARAM_REGISTER 0
@@ -1728,7 +1734,7 @@ int mono_wasm_jit_role_match (const char *mname);
 
 /* Byte offsets of interp.c's WjEhRec (R353), for the emitter, which cannot see MonoLMFExt from here. */
 typedef struct {
-	int size, previous_lmf, lmf_addr, lmf_method, kind, il_state, magic, prev, finally_sp, il, il_method, il_offset, desc;
+	int size, previous_lmf, lmf_addr, lmf_method, kind, il_state, magic, prev, finally_sp, il, il_method, il_offset, desc, pad;
 	guint32 magic_key;
 	int kind_il_state;
 } WjEhRecLayout;

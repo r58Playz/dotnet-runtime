@@ -712,6 +712,32 @@ mono_thread_info_current_unchecked (void)
 }
 
 
+static gint32 park_clock = 1;
+
+gint32
+mono_thread_info_park_clock_tick (void)
+{
+	return mono_atomic_inc_i32 (&park_clock);
+}
+
+void
+mono_thread_info_begin_park (void)
+{
+	MonoThreadInfo *info = mono_thread_info_current_unchecked ();
+	/* The thread got every reference it has before its state changed, and this read comes after that: an object it could
+	 * know of has ticked the clock already. */
+	if (info)
+		mono_atomic_store_i32 (&info->parked_since, mono_atomic_load_i32 (&park_clock));
+}
+
+void
+mono_thread_info_end_park (void)
+{
+	MonoThreadInfo *info = mono_thread_info_current_unchecked ();
+	if (info)
+		mono_atomic_store_i32 (&info->parked_since, 0);
+}
+
 MonoThreadInfo*
 mono_thread_info_current (void)
 {

@@ -68,8 +68,10 @@ print_implemented_interfaces (MonoClass *klass)
 			i -= 8;
 		}
 	} else {
+#ifndef MONO_PAGED_INTERFACE_BITMAP
 		for (guint32 i = 0; i < ((((klass->max_interface_id + 1) >> 3)) + (((klass->max_interface_id + 1) & 7) ? 1 : 0)); i++)
 			printf (" %02X", klass->interface_bitmap [i]);
+#endif
 	}
 	printf ("\n");
 	while (klass != NULL) {
@@ -114,6 +116,78 @@ set_interface_and_offset (int num_ifaces, MonoClass **interfaces_full, int *inte
 		break;
 	}
 	return FALSE;
+}
+
+/*
+ * The one copy of an array that never changes once it is published. A class's interface bitmap has a bit for every
+ * interface up to the last it implements, 2 KB and more in a program of 20,000 interfaces, and most classes implement
+ * exactly what their superclass does: a Forge pack's 47,000 classes had 85 MB of these arrays. What the table holds lives
+ * as long as the runtime, whichever memory manager the class is from; an array of classes that are gone can only be found
+ * again by one whose classes have their addresses, and is right for it. Under the loader lock.
+ */
+static gpointer
+class_intern_array (gconstpointer data, gsize size)
+{
+	typedef struct { guint32 hash, size; guint8 *data; } Entry;
+	static Entry *entries;
+	static guint32 capacity, count;
+	static guint8 *chunk;
+	static gsize chunk_left;
+	static gpointer empty;
+	const gsize chunk_size = 64 * 1024;
+
+	if (!size)
+		return &empty;
+
+	guint32 hash = (guint32)size * 2654435761u;
+	for (gsize i = 0; i < size; i += 4) {
+		guint32 word = 0;
+		memcpy (&word, (const guint8 *)data + i, MIN (size - i, 4));
+		hash = (hash ^ word) * 0x5bd1e995u;
+		hash ^= hash >> 15;
+	}
+
+	if ((count + 1) * 4 > capacity * 3) {
+		guint32 old_capacity = capacity;
+		Entry *old = entries;
+		capacity = capacity ? capacity * 2 : 1024;
+		entries = g_new0 (Entry, capacity);
+		for (guint32 i = 0; i < old_capacity; i++) {
+			if (!old [i].data)
+				continue;
+			guint32 at = old [i].hash & (capacity - 1);
+			while (entries [at].data)
+				at = (at + 1) & (capacity - 1);
+			entries [at] = old [i];
+		}
+		g_free (old);
+	}
+
+	guint32 at = hash & (capacity - 1);
+	for (; entries [at].data; at = (at + 1) & (capacity - 1)) {
+		if (entries [at].hash == hash && entries [at].size == size && !memcmp (entries [at].data, data, size))
+			return entries [at].data;
+	}
+
+	guint8 *copy;
+	gsize aligned = ALIGN_TO (size, sizeof (gpointer));
+	if (aligned > chunk_size / 8) {
+		copy = (guint8 *)g_malloc (aligned);
+	} else {
+		if (aligned > chunk_left) {
+			chunk = (guint8 *)g_malloc (chunk_size);
+			chunk_left = chunk_size;
+		}
+		copy = chunk;
+		chunk += aligned;
+		chunk_left -= aligned;
+	}
+	memcpy (copy, data, size);
+	entries [at].hash = hash;
+	entries [at].size = (guint32)size;
+	entries [at].data = copy;
+	count++;
+	return copy;
 }
 
 /**
@@ -327,24 +401,25 @@ publish:
 		uint8_t *bitmap;
 		int bsize;
 		klass->interface_offsets_count = GINT_TO_UINT16 (interface_offsets_count);
-		klass->interfaces_packed = (MonoClass **)mono_class_alloc (klass, sizeof (MonoClass*) * interface_offsets_count);
+		/* interfaces_full's holes are all behind interface_offsets_count entries: set_interface_and_offset fills it in order */
+		klass->interfaces_packed = (MonoClass **)class_intern_array (interfaces_full, sizeof (MonoClass*) * interface_offsets_count);
 		if (!bitmap_only) {
-			klass->interface_offsets_packed = (guint16 *)mono_class_alloc (klass, sizeof (guint16) * interface_offsets_count);
+			guint16 *offsets = g_new (guint16, interface_offsets_count + 1);
+			for (int i = 0; i < interface_offsets_count; i++)
+				offsets [i] = GINT_TO_UINT16 (interface_offsets_full [i]);
+			klass->interface_offsets_packed = (guint16 *)class_intern_array (offsets, sizeof (guint16) * interface_offsets_count);
+			g_free (offsets);
 		}
 		bsize = (sizeof (guint8) * ((max_iid + 1) >> 3)) + (((max_iid + 1) & 7)? 1 :0);
+#ifdef MONO_PAGED_INTERFACE_BITMAP
+		bsize = ALIGN_TO (bsize, MONO_IBITMAP_PAGE_BYTES);
+#endif
 
-		if (mono_opt_compressed_interface_bitmap)
-			bitmap = g_malloc0 (bsize);
-		else
-			bitmap = (uint8_t *)mono_class_alloc0 (klass, bsize);
+		bitmap = g_malloc0 (bsize);
 
 		for (int i = 0; i < interface_offsets_count; i++) {
 			guint32 id = interfaces_full [i]->interface_id;
 			bitmap [id >> 3] |= (1 << (id & 7));
-			klass->interfaces_packed [i] = interfaces_full [i];
-			if (!bitmap_only) {
-				klass->interface_offsets_packed [i] = GINT_TO_UINT16 (interface_offsets_full [i]);
-			}
 		}
 		if (!klass->interface_bitmap) {
 			if (mono_opt_compressed_interface_bitmap) {
@@ -355,8 +430,23 @@ publish:
 
 				klass->interface_bitmap = compressed_bitmap;
 			} else {
-				klass->interface_bitmap = bitmap;
+#ifdef MONO_PAGED_INTERFACE_BITMAP
+				int npages = bsize / MONO_IBITMAP_PAGE_BYTES;
+				gpointer *pages = g_new (gpointer, npages);
+				for (int i = 0; i < npages; i++)
+					pages [i] = class_intern_array (bitmap + i * MONO_IBITMAP_PAGE_BYTES, MONO_IBITMAP_PAGE_BYTES);
+				gpointer directory = class_intern_array (pages, sizeof (gpointer) * npages);
+				g_free (pages);
+				/* some look at it without the loader lock (class.c), so what it leads to is written first */
+				mono_memory_barrier ();
+				klass->interface_bitmap = (guint8 *)directory;
+#else
+				klass->interface_bitmap = (guint8 *)class_intern_array (bitmap, bsize);
+#endif
+				g_free (bitmap);
 			}
+		} else {
+			g_free (bitmap);
 		}
 	}
 end:

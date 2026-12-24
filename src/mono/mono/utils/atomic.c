@@ -21,6 +21,22 @@
  * atomic.fence, which wasm-opt deletes. */
 __thread int mono_wasm_fence_word;
 int mono_wasm_hw_fence = 1;
+
+/*
+ * Whether the CPU under the wasm engine may reorder ordinary loads with loads and stores with stores (ARM may, x86 does not).
+ * Nothing tells a wasm program its host, but the two make different NaNs: x86's has the sign bit set, ARM's (and RISC-V's)
+ * has not, and an engine passes on what the CPU makes. A host taken for a weak one by mistake only pays for barriers it does
+ * not need. MONO_WASM_WEAK_HOST (read with the wasm JIT knobs) overrides it.
+ */
+int mono_wasm_weak_host = 1;
+static void __attribute__ ((constructor))
+mono_wasm_detect_weak_host (void)
+{
+	volatile float inf = __builtin_inff ();
+	union { float f; guint32 u; } nan;
+	nan.f = inf - inf;
+	mono_wasm_weak_host = !(nan.u >> 31);
+}
 #endif
 
 #if defined (WAPI_NO_ATOMIC_ASM) || defined (BROKEN_64BIT_ATOMICS_INTRINSIC)

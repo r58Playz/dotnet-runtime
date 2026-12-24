@@ -130,6 +130,7 @@ struct _MSBlockInfo {
 	unsigned int has_references : 1;
 	unsigned int has_pinned : 1;	/* means cannot evacuate */
 	unsigned int is_to_space : 1;
+	unsigned int evacuate : 1;	/* wasm: this block's arena is being emptied (ms_choose_sparse_arenas) */
 	void ** volatile free_list;
 	MSBlockInfo * volatile next_free;
 	guint8 * volatile cardtable_mod_union;
@@ -305,6 +306,26 @@ ms_arena_register (char *base, int nblocks)
 	stat_major_arenas_alloced++;
 	ms_arenas_release ();
 }
+
+/* The index of the arena BLOCK is in. The caller holds the lock or has stopped the world. */
+static size_t
+ms_arena_of (const char *block)
+{
+	size_t lo = 0, hi = ms_arenas_n;
+	while (hi - lo > 1) {
+		size_t mid = (lo + hi) / 2;
+		if (ms_arenas [mid].base <= block)
+			lo = mid;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+/* MONO_GC_WASM_ARENA_EVAC=0: no arena is emptied for its own sake (ms_choose_sparse_arenas). Read once at init. */
+static gboolean ms_wasm_arena_evac = TRUE;
+/* Whether the major collection under way empties arenas. */
+static gboolean ms_evacuating_arenas;
 #endif
 
 /*
@@ -1270,7 +1291,7 @@ mark_mod_union_card (GCObject *obj, void **ptr, GCObject *value_obj)
 static gboolean
 major_block_is_evacuating (MSBlockInfo *block)
 {
-	if (evacuate_block_obj_sizes [block->obj_size_index] &&
+	if ((evacuate_block_obj_sizes [block->obj_size_index] || block->evacuate) &&
 			!block->has_pinned &&
 			!block->is_to_space)
 		return TRUE;
@@ -1426,6 +1447,10 @@ static gboolean
 major_is_evacuating (void)
 {
 	int i;
+#ifdef TARGET_WASM
+	if (ms_evacuating_arenas)
+		return TRUE;
+#endif
 	for (i = 0; i < num_block_obj_sizes; ++i) {
 		if (evacuate_block_obj_sizes [i]) {
 			return TRUE;
@@ -1814,6 +1839,7 @@ ensure_block_is_checked_for_sweeping (guint32 block_index, gboolean wait, gboole
 	block->has_pinned = block->pinned;
 
 	block->is_to_space = FALSE;
+	block->evacuate = FALSE;
 
 	count = MS_BLOCK_FREE / block->obj_size;
 
@@ -1969,10 +1995,14 @@ sweep_finish (void)
 {
 	mword used_slots_size = 0;
 	int i;
+	float threshold = evacuation_threshold;
+#ifdef HOST_BROWSER
+	threshold = sgen_memgov_evacuation_threshold (threshold);
+#endif
 
 	for (i = 0; i < num_block_obj_sizes; ++i) {
 		float usage = (float)sweep_slots_used [i] / (float)sweep_slots_available [i];
-		if (sweep_num_blocks [i] > 5 && usage < evacuation_threshold) {
+		if (sweep_num_blocks [i] > 5 && usage < threshold) {
 			evacuate_block_obj_sizes [i] = TRUE;
 			/*
 			g_print ("slot size %d - %d of %d used\n",
@@ -2198,6 +2228,187 @@ sgen_evacuation_freelist_blocks (MSBlockInfo * volatile *block_list, int size_in
 	sgen_free_internal_dynamic (evacuated_blocks, sizeof (MSBlockInfo*) * num_blocks, INTERNAL_MEM_TEMPORARY);
 }
 
+#ifdef TARGET_WASM
+typedef struct {
+	guint32 live;		/* bytes in objects, at most */
+	guint16 nempty;
+	guint8 fixed;		/* has a block of pinned objects */
+	guint8 evacuate;
+	guint32 index;		/* in ms_arenas */
+} MSArenaUse;
+
+static int
+ms_arena_use_by_live (const void *va, const void *vb)
+{
+	const MSArenaUse *a = *(MSArenaUse **)va, *b = *(MSArenaUse **)vb;
+	return a->live < b->live ? -1 : a->live > b->live;
+}
+
+static int
+ms_arena_use_by_empty (const void *va, const void *vb)
+{
+	const MSArenaUse *a = *(MSArenaUse **)va, *b = *(MSArenaUse **)vb;
+	if (a->evacuate != b->evacuate)
+		return a->evacuate ? 1 : -1;
+	return a->nempty < b->nempty ? -1 : a->nempty > b->nempty;
+}
+
+/*
+ * Put the empty blocks in the order they are to be used in: those of the fullest arenas first, so that the emptiest are left to
+ * become empty, and those of arenas being emptied last. USE has an entry for each arena, ORDER room for as many pointers.
+ * The world is stopped or the GC lock held, and no sweep under way.
+ */
+static void
+ms_order_empty_blocks (MSArenaUse *use, MSArenaUse **order)
+{
+	size_t i, n = 0;
+	void *block, *next, **heads, **last = (void **)&empty_blocks;
+
+	heads = (void **)sgen_alloc_internal_dynamic (sizeof (void *) * ms_arenas_n, INTERNAL_MEM_TEMPORARY, FALSE);
+	if (!heads)
+		return;
+	memset (heads, 0, sizeof (void *) * ms_arenas_n);
+	for (block = empty_blocks; block; block = next) {
+		size_t a = ms_arena_of ((char *)block);
+		next = *(void **)block;
+		*(void **)block = heads [a];
+		heads [a] = block;
+	}
+	for (i = 0; i < ms_arenas_n; ++i)
+		if (heads [i])
+			order [n++] = &use [i];
+	sgen_qsort (order, n, sizeof (MSArenaUse *), ms_arena_use_by_empty);
+	for (i = 0; i < n; ++i) {
+		*last = heads [order [i]->index];
+		while (*last)
+			last = (void **)*last;
+	}
+	*last = NULL;
+	sgen_free_internal_dynamic (heads, sizeof (void *) * ms_arenas_n, INTERNAL_MEM_TEMPORARY);
+}
+
+static MSArenaUse *
+ms_count_empty_blocks (void)
+{
+	size_t i;
+	void *block;
+	MSArenaUse *use = (MSArenaUse *)sgen_alloc_internal_dynamic (sizeof (MSArenaUse) * ms_arenas_n, INTERNAL_MEM_TEMPORARY, FALSE);
+	if (!use)
+		return NULL;
+	memset (use, 0, sizeof (MSArenaUse) * ms_arenas_n);
+	for (i = 0; i < ms_arenas_n; ++i)
+		use [i].index = (guint32)i;
+	for (block = empty_blocks; block; block = *(void **)block)
+		use [ms_arena_of ((char *)block)].nempty++;
+	return use;
+}
+
+static void
+ms_drop_evacuated_blocks (MSBlockInfo * volatile *list)
+{
+	MSBlockInfo *block;
+	MSBlockInfo * volatile *prev = list;
+	for (block = *list; block; block = block->next_free) {
+		if (block->evacuate)
+			continue;
+		*prev = block;
+		prev = &block->next_free;
+	}
+	*prev = NULL;
+}
+
+static void
+sgen_worker_drop_evacuated_blocks (WorkerData *worker)
+{
+	int i, j;
+	if (!worker->free_block_lists)
+		return;
+	for (i = 0; i < MS_BLOCK_TYPE_MAX; i++)
+		for (j = 0; j < num_block_obj_sizes; j++)
+			ms_drop_evacuated_blocks (&((MSBlockInfo***) worker->free_block_lists) [i][j]);
+}
+
+/*
+ * An arena can be given back only when all of its blocks are empty, and one live block among 32 keeps 2 MiB from everything
+ * else in a memory of 4 GiB: 225 MiB of empty blocks were held like that by a heap of 2.3 GiB when a malloc failed. So when
+ * room is short, a serial major collection moves what is left in the arenas that have the least live, whatever the size of
+ * their objects, to the empty blocks of the others: as many arenas as those have room for, by what the last sweep counted. A
+ * concurrent collection does not, since what the program allocates until it finishes takes from the same blocks.
+ */
+#define MS_ARENA_EVAC_MARGIN ((size_t)16 << 20)	/* a block begun for each size, and what the count misses */
+#define MS_ARENA_EVAC_MAX ((size_t)192 << 20)	/* to copy in one collection */
+static void
+ms_choose_sparse_arenas (void)
+{
+	MSBlockInfo *block;
+	MSArenaUse *use, **order;
+	size_t i, n, arena_size = (size_t)MS_BLOCK_ALLOC_NUM * ms_block_size, live = 0, nchosen = 0, nfixed = 0, nempty;
+	int s;
+
+	ms_evacuating_arenas = FALSE;
+	if (!ms_wasm_arenas || !ms_wasm_arena_evac || !num_empty_blocks || !ms_arenas_n || sgen_get_concurrent_collection_in_progress () ||
+			!sgen_memgov_short_of_room_for_arenas ())
+		return;
+	n = ms_arenas_n;
+	nempty = num_empty_blocks;
+	if (!(use = ms_count_empty_blocks ()))
+		return;
+	order = (MSArenaUse **)sgen_alloc_internal_dynamic (sizeof (MSArenaUse *) * n, INTERNAL_MEM_TEMPORARY, FALSE);
+	if (!order) {
+		sgen_free_internal_dynamic (use, sizeof (MSArenaUse) * n, INTERNAL_MEM_TEMPORARY);
+		return;
+	}
+	FOREACH_BLOCK_NO_LOCK (block) {
+		MSArenaUse *u = &use [ms_arena_of (MS_BLOCK_FOR_BLOCK_INFO (block))];
+		int count = MS_BLOCK_FREE / block->obj_size;
+		/* a block with no count was made since the last sweep, and one with no free slot has filled up since */
+		u->live += (guint32)(block->free_list && block->nused > 0 ? block->nused : count) * block->obj_size;
+		if (block->has_pinned)
+			u->fixed = TRUE;
+	} END_FOREACH_BLOCK_NO_LOCK;
+	for (i = 0; i < n; ++i) {
+		order [i] = &use [i];
+		nfixed += use [i].fixed;
+	}
+	sgen_qsort (order, n, sizeof (MSArenaUse *), ms_arena_use_by_live);
+	for (i = 0; i < n; ++i) {
+		MSArenaUse *u = order [i];
+		size_t left, need = live + u->live;
+		if (u->live > arena_size / 4 * 3 || need > MS_ARENA_EVAC_MAX)
+			break;
+		if (u->fixed || !u->live)
+			continue;
+		left = (nempty - u->nempty) * ms_block_size;
+		if (need / 3 * 4 + MS_ARENA_EVAC_MARGIN > left)
+			break;
+		u->evacuate = TRUE;
+		live = need;
+		nempty -= u->nempty;
+		nchosen++;
+	}
+	if (nchosen) {
+		ms_evacuating_arenas = TRUE;
+		FOREACH_BLOCK_NO_LOCK (block) {
+			if (use [ms_arena_of (MS_BLOCK_FOR_BLOCK_INFO (block))].evacuate) {
+				block->evacuate = TRUE;
+				block->is_to_space = FALSE;
+			}
+		} END_FOREACH_BLOCK_NO_LOCK;
+		/* nothing is allocated in them any more */
+		for (s = 0; s < num_block_obj_sizes; ++s) {
+			ms_drop_evacuated_blocks (&free_block_lists [0][s]);
+			ms_drop_evacuated_blocks (&free_block_lists [MS_BLOCK_FLAG_REFS][s]);
+		}
+		sgen_workers_foreach (GENERATION_NURSERY, sgen_worker_drop_evacuated_blocks);
+		sgen_workers_foreach (GENERATION_OLD, sgen_worker_drop_evacuated_blocks);
+	}
+	ms_order_empty_blocks (use, order);
+	sgen_memgov_note_arenas (nchosen, nfixed, n, live, num_empty_blocks * ms_block_size);
+	sgen_free_internal_dynamic (order, sizeof (MSArenaUse *) * n, INTERNAL_MEM_TEMPORARY);
+	sgen_free_internal_dynamic (use, sizeof (MSArenaUse) * n, INTERNAL_MEM_TEMPORARY);
+}
+#endif
+
 static void
 major_start_major_collection (void)
 {
@@ -2248,7 +2459,7 @@ major_start_major_collection (void)
 		 * effective on these blocks since we expect them to have high usage anyway,
 		 * given that the survival rate for majors is relatively high.
 		 */
-		if (evacuate_block_obj_sizes [block->obj_size_index] && !block->free_list)
+		if (evacuate_block_obj_sizes [block->obj_size_index] && !block->free_list && !block->evacuate)
 			block->is_to_space = TRUE;
 	} END_FOREACH_BLOCK_NO_LOCK;
 	if (lazy_sweep && !concurrent_sweep)
@@ -2334,6 +2545,7 @@ ms_free_empty_arenas (size_t section_reserve)
 		}
 		ms_arenas [w++] = ar;
 	}
+	sgen_memgov_note_freed_arenas (ms_arenas_n - w, num_empty_blocks * ms_block_size);
 	ms_arenas_n = w;
 	ms_arenas_release ();
 
@@ -2346,6 +2558,19 @@ ms_free_empty_arenas (size_t section_reserve)
 	}
 	*rebuild_next = NULL;
 	sgen_free_internal_dynamic (arr, sizeof (void*) * n, INTERNAL_MEM_MS_BLOCK_INFO_SORT);
+
+	/* what is left is used from the fullest arenas on */
+	if (num_empty_blocks && ms_arenas_n) {
+		MSArenaUse *use = ms_count_empty_blocks (), **order;
+		n = ms_arenas_n;
+		order = use ? (MSArenaUse **)sgen_alloc_internal_dynamic (sizeof (MSArenaUse *) * n, INTERNAL_MEM_TEMPORARY, FALSE) : NULL;
+		if (order) {
+			ms_order_empty_blocks (use, order);
+			sgen_free_internal_dynamic (order, sizeof (MSArenaUse *) * n, INTERNAL_MEM_TEMPORARY);
+		}
+		if (use)
+			sgen_free_internal_dynamic (use, sizeof (MSArenaUse) * n, INTERNAL_MEM_TEMPORARY);
+	}
 }
 #endif
 
@@ -2524,9 +2749,13 @@ major_pin_objects (SgenGrayQueue *queue)
 	} END_FOREACH_BLOCK_NO_LOCK;
 }
 
+/* Called when what is pinned is known and before anything is copied. */
 static void
 major_init_to_space (void)
 {
+#ifdef TARGET_WASM
+	ms_choose_sparse_arenas ();
+#endif
 }
 
 static void
@@ -3117,6 +3346,10 @@ sgen_marksweep_init_internal (SgenMajorCollector *collector, gboolean is_concurr
 		const char *v = g_getenv ("MONO_GC_WASM_ARENAS");
 		if (v && *v == '0')
 			ms_wasm_arenas = FALSE;
+		g_free ((char *) v);
+		v = g_getenv ("MONO_GC_WASM_ARENA_EVAC");
+		if (v && *v == '0')
+			ms_wasm_arena_evac = FALSE;
 		g_free ((char *) v);
 	}
 	mono_counters_register ("# major block arenas allocated (wasm)", MONO_COUNTER_GC | MONO_COUNTER_ULONG, &stat_major_arenas_alloced);

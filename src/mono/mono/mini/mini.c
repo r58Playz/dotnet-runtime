@@ -3379,6 +3379,44 @@ wasm_jit_extra_opt (void)
 }
 #endif /* TARGET_WASM */
 
+#if defined(TARGET_WASM) && !defined(DISABLE_THREADS)
+/*
+ * mono_wasm_ir_volatile_loads:
+ *
+ *   Make each volatile load of 32 bits or less with an acquire barrier after it an atomic load. V8 compiles one to an ordinary
+ * load on x64 and to a load-acquire on arm64, and moves nothing over it, where an ordinary load and a fence are either
+ * a full barrier or, once wasm-opt or the wasm JIT has dropped the fence, no barrier at all.
+ */
+static void
+mono_wasm_ir_volatile_loads (MonoCompile *cfg)
+{
+	for (MonoBasicBlock *bb = cfg->bb_entry; bb; bb = bb->next_bb) {
+		for (MonoInst *ins = bb->code; ins; ins = ins->next) {
+			MonoInst *barrier = ins->next;
+			int op, size;
+			if (!(ins->flags & MONO_INST_VOLATILE) || (ins->flags & MONO_INST_UNALIGNED) || !barrier ||
+					barrier->opcode != OP_MEMORY_BARRIER || barrier->backend.memory_barrier_kind != MONO_MEMORY_BARRIER_ACQ)
+				continue;
+			switch (ins->opcode) {
+			case OP_LOADI1_MEMBASE: op = OP_ATOMIC_LOAD_I1; size = 1; break;
+			case OP_LOADU1_MEMBASE: op = OP_ATOMIC_LOAD_U1; size = 1; break;
+			case OP_LOADI2_MEMBASE: op = OP_ATOMIC_LOAD_I2; size = 2; break;
+			case OP_LOADU2_MEMBASE: op = OP_ATOMIC_LOAD_U2; size = 2; break;
+			case OP_LOADI4_MEMBASE: op = OP_ATOMIC_LOAD_I4; size = 4; break;
+			case OP_LOAD_MEMBASE:
+			case OP_LOADU4_MEMBASE: op = OP_ATOMIC_LOAD_U4; size = 4; break;
+			default: continue;
+			}
+			if (ins->inst_offset < 0 || ins->inst_offset % size)
+				continue;
+			ins->opcode = GINT_TO_OPCODE (op);
+			ins->backend.memory_barrier_kind = MONO_MEMORY_BARRIER_ACQ;
+			NULLIFY_INS (barrier);
+		}
+	}
+}
+#endif
+
 /*
  * mini_method_compile:
  * @method: the method to compile
@@ -4010,6 +4048,10 @@ mini_method_compile (MonoMethod *method, guint32 opts, JitFlags flags, int parts
 	}
 
 	cfg->stat_basic_blocks += cfg->num_bblocks;
+
+#if defined(TARGET_WASM) && !defined(DISABLE_THREADS)
+	mono_wasm_ir_volatile_loads (cfg);
+#endif
 
 	if (COMPILE_LLVM (cfg)) {
 		MonoInst *ins;

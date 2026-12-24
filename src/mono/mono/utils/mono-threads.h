@@ -317,6 +317,10 @@ typedef struct _MonoThreadInfo {
 	 * acknowledgement wait (plan H6) finds a live thread's acknowledged epoch. Unused elsewhere. */
 	gint32 wasm_jit_worker_slot1;
 
+	/* While the thread waits in mono_coop_cond_wait or _timedwait: what the park clock showed when the wait
+	 * began, 0 otherwise. */
+	gint32 parked_since;
+
 	/* `[wasm-jit latesuspend]` (mono-threads-coop.c, findings M36): mono_wj_shared_ms () when an async suspend was last
 	 * requested of this thread while it ran (state machine, RUNNING -> ASYNC_SUSPEND_REQUESTED), 0 once answered. */
 	gint64 wj_suspend_req_ms;

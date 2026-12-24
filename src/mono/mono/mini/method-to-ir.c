@@ -4479,6 +4479,11 @@ emit_class_init (MonoCompile *cfg, MonoClass *klass, gboolean for_field_access)
 		inited_reg = alloc_ireg (cfg);
 
 		MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADU1_MEMBASE, inited_reg, vtable_arg->dreg, MONO_STRUCT_OFFSET (MonoVTable, initialized));
+#ifdef TARGET_WASM
+		/* What the initializer wrote must not be read from before this (mono_wasm_ir_volatile_loads makes it one atomic load) */
+		cfg->cbb->last_ins->flags |= MONO_INST_VOLATILE;
+		mini_emit_memory_barrier (cfg, MONO_MEMORY_BARRIER_ACQ);
+#endif
 
 		NEW_BBLOCK (cfg, inited_bb);
 
@@ -8720,7 +8725,7 @@ branch_target:
 #ifdef HOST_BROWSER
 /* MONO_WASM_JIT_OSR (mini-wasm.c has the design). An OSR body's entry: after the init block's own setup, take the
  * transfer state (mono_wasm_jit_osr_take: the buffer the leaving frame filled, read before anything in this activation can
- * run managed code), load every IL local from it at mono_wasm_jit_osr_layout's offsets, and branch to the loop header
+ * run managed code), load every IL local from it at mono_wasm_jit_osr_layout's offsets, give it back (mono_wasm_jit_osr_done), and branch to the loop header
  * instead of falling into IL offset 0. The arguments arrive as the ordinary parameters. FALSE: no such header. */
 static gboolean
 wj_osr_emit_entry (MonoCompile *cfg, MonoMethodHeader *header, MonoBasicBlock *init_bb)
@@ -8743,6 +8748,7 @@ wj_osr_emit_entry (MonoCompile *cfg, MonoMethodHeader *header, MonoBasicBlock *i
 		EMIT_NEW_LOAD_MEMBASE_TYPE (cfg, ins, header->locals [i], state->dreg, offs [i]);
 		EMIT_NEW_LOCSTORE (cfg, store, i, ins);
 	}
+	mono_emit_jit_icall (cfg, mono_wasm_jit_osr_done, NULL);
 	first = cfg->cil_offset_to_bb [0];
 	if (hb != first) {
 		if (first)

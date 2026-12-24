@@ -701,7 +701,8 @@ void wasm_module_assemble (
 /* ... and with IMAGE_N > 0 the image module (plan abstract-hatching-stearns G): it also defines table 1, IMAGE_N + 1
  * funcref entries, whose entry 1 + i is member i's method function (an active element segment); entry 0 stays null.
  * Needs IMPORT_TABLE (table 0 is the imported f.f). */
-void wasm_module_assemble_ex (
+/* FALSE, and an empty OUT: there is no free piece of memory of the module's size. */
+gboolean wasm_module_assemble_ex (
 	const WasmAsmMember *members, guint32 nmembers, guint32 nexport,
 	gboolean import_table,
 	gboolean import_eh_tag, guint32 eh_type_idx,

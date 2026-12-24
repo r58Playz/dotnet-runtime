@@ -62,6 +62,100 @@ static gboolean debug_print_allowance = FALSE;
 /* use this to tune when to do a major/minor collection */
 static mword major_collection_trigger_size;
 
+#ifdef HOST_BROWSER
+#include <unistd.h>
+#include <emscripten/heap.h>
+
+/*
+ * A wasm32 memory is 4 GiB at most, and the GC heap shares it with everything malloc'ed: metadata, compiled code, an
+ * application's own native memory. The allowances here know the GC heap alone, so a heap of 1.5 GB may grow by a third
+ * and keep a third of its blocks empty in reserve while the next malloc finds nothing. So what a collection allows is
+ * also bounded by the room there is: an eighth of it past a reserve. The share is that small because the memory never
+ * shrinks: whatever garbage gets to lie at its end takes from the one contiguous piece that a large allocation needs.
+ *
+ * MONO_GC_WASM_RESERVE_MB (default 160): that reserve. Below it a minor collection asks for a major one, once the heap
+ * has grown by WASM_MIN_ALLOWANCE since the last: a concurrent one, for a serial one stops a 2 GB heap for a second, and
+ * a program can live below the reserve for good. Below a third of it the serial one, which also compacts, has to be, and
+ * a concurrent one that is running is finished in its pause. 0: no bound, as before.
+ */
+#define WASM_MIN_ALLOWANCE ((size_t)48 << 20)
+#define WASM_ALLOWANCE_SHARE 8
+extern size_t emscripten_dlmalloc_inuse (void) __attribute__ ((weak));   /* FNA-WASM-Build's emsdk.10.patch */
+extern size_t mono_wasm_valloc_high_bytes;   /* mono-mmap-wasm.c: the huge objects outside the malloc heap */
+static size_t wasm_reserve = (size_t)160 << 20;
+static size_t wasm_heap_after_major;
+
+/* What can still be allocated: holes in the malloc heap count, though not every size fits in them. */
+static size_t
+wasm_room (void)
+{
+	size_t max = emscripten_get_heap_max ();
+	size_t used = (emscripten_dlmalloc_inuse ? emscripten_dlmalloc_inuse () : (size_t)sbrk (0)) + mono_wasm_valloc_high_bytes;
+	return used < max ? max - used : 0;
+}
+
+static size_t
+wasm_bound_allowance (size_t allowance, size_t reusable)
+{
+	if (!wasm_reserve)
+		return allowance;
+	size_t room = wasm_room () + reusable;
+	size_t bound = room > wasm_reserve ? (room - wasm_reserve) / WASM_ALLOWANCE_SHARE : 0;
+	return MIN (allowance, MAX (bound, WASM_MIN_ALLOWANCE));
+}
+
+static gboolean
+wasm_short_of_room (size_t heap_size)
+{
+	return wasm_reserve && heap_size > wasm_heap_after_major + WASM_MIN_ALLOWANCE && wasm_room () < wasm_reserve;
+}
+
+static gboolean
+wasm_out_of_room (size_t heap_size)
+{
+	return wasm_short_of_room (heap_size) && wasm_room () < wasm_reserve / 3;
+}
+
+/*
+ * How full the blocks of a slot size must be for the next major collection to leave them alone. The usual two thirds let
+ * a third of the heap be holes that only the GC can fill. With less than WASM_COMPACT_ROOM left for everything else that
+ * is no longer a fair trade for the copying it saves.
+ */
+#define WASM_COMPACT_ROOM ((size_t)1024 << 20)
+#define WASM_COMPACT_THRESHOLD 0.9f
+float
+sgen_memgov_evacuation_threshold (float threshold)
+{
+	return wasm_reserve && threshold < WASM_COMPACT_THRESHOLD && wasm_room () < WASM_COMPACT_ROOM ? WASM_COMPACT_THRESHOLD : threshold;
+}
+
+/* Whether a major collection is to empty whole block arenas for the rest of the program (ms_choose_sparse_arenas). */
+gboolean
+sgen_memgov_short_of_room_for_arenas (void)
+{
+	return wasm_reserve && wasm_room () < WASM_COMPACT_ROOM;
+}
+
+/* Written with the world stopped, when nothing may be logged: printed at the collection's end. */
+static size_t arenas_chosen, arenas_fixed, arenas_all, arenas_live, arenas_empty, arenas_freed, arenas_empty_after;
+void
+sgen_memgov_note_arenas (size_t chosen, size_t fixed, size_t all, size_t live, size_t empty)
+{
+	arenas_fixed = fixed;
+	arenas_chosen = chosen;
+	arenas_all = all;
+	arenas_live = live;
+	arenas_empty = empty;
+}
+
+void
+sgen_memgov_note_freed_arenas (size_t freed, size_t empty)
+{
+	arenas_freed = freed;
+	arenas_empty_after = empty;
+}
+#endif
+
 static mword major_pre_sweep_heap_size;
 static mword major_start_heap_size;
 
@@ -114,9 +208,21 @@ sgen_memgov_calculate_minor_collection_allowance (void)
 			allowance = MAX (soft_heap_limit - new_heap_size, GDOUBLE_TO_SIZE (MIN_MINOR_COLLECTION_ALLOWANCE));
 	}
 
+#ifdef HOST_BROWSER
+	wasm_heap_after_major = new_heap_size;
+	allowance = wasm_bound_allowance (allowance, sgen_major_collector.get_num_empty_blocks () * sgen_major_collector.section_size);
+#endif
+
 	/* FIXME: Why is this here? */
-	if (sgen_major_collector.free_swept_blocks)
-		sgen_major_collector.free_swept_blocks (GDOUBLE_TO_SIZE (sgen_major_collector.get_num_major_sections () * SGEN_DEFAULT_ALLOWANCE_HEAP_SIZE_RATIO));
+	if (sgen_major_collector.free_swept_blocks) {
+		size_t reserve = GDOUBLE_TO_SIZE (sgen_major_collector.get_num_major_sections () * SGEN_DEFAULT_ALLOWANCE_HEAP_SIZE_RATIO);
+#ifdef HOST_BROWSER
+		/* no more blocks than the heap may fill before the next major collection */
+		if (wasm_reserve)
+			reserve = MIN (reserve, allowance / sgen_major_collector.section_size);
+#endif
+		sgen_major_collector.free_swept_blocks (reserve);
+	}
 
 	major_collection_trigger_size = new_heap_size + allowance;
 
@@ -194,6 +300,10 @@ sgen_need_major_collection (mword space_needed, gboolean *forced)
 		 */
 		if ((heap_size - major_start_heap_size) > major_start_heap_size * SGEN_DEFAULT_ALLOWANCE_HEAP_SIZE_RATIO)
 			return TRUE;
+#ifdef HOST_BROWSER
+		if (wasm_out_of_room (heap_size))
+			return TRUE;
+#endif
 		return FALSE;
 	}
 
@@ -211,6 +321,12 @@ sgen_need_major_collection (mword space_needed, gboolean *forced)
 	heap_size = get_heap_size ();
 
 	*forced = heap_size > soft_heap_limit;
+#ifdef HOST_BROWSER
+	if (wasm_short_of_room (heap_size)) {
+		*forced = *forced || wasm_out_of_room (heap_size);
+		return TRUE;
+	}
+#endif
 	return heap_size > major_collection_trigger_size;
 }
 
@@ -327,7 +443,9 @@ sgen_memgov_major_collection_end (gboolean forced, gboolean concurrent, const ch
 
 	last_collection_los_memory_usage = sgen_los_memory_usage;
 	total_allocated_major_end = sgen_total_allocated_major;
-	if (forced) {
+	/* Short of room, a serial major also hands back what it freed at once: whoever asked for it (a native allocation that
+	 * found none, say) is waiting for that, and the next minor may be far off. */
+	if (forced || (!concurrent && sgen_memgov_short_of_room_for_arenas ())) {
 		sgen_get_major_collector ()->finish_sweeping ();
 		sgen_memgov_calculate_minor_collection_allowance ();
 	}
@@ -410,6 +528,15 @@ sgen_memgov_collection_end (int generation, gint64 stw_time)
 		}
 		sgen_pointer_queue_clear (&log_entries);
 		mono_os_mutex_unlock (&log_entries_mutex);
+#ifdef HOST_BROWSER
+		if (arenas_all) {
+			mono_trace (G_LOG_LEVEL_DEBUG, MONO_TRACE_GC, "GC_MAJOR_ARENAS: emptying %lu of %lu (%lu have pinned objects), %luK live in them, %luK empty before; %lu freed, %luK empty left",
+				(unsigned long)arenas_chosen, (unsigned long)arenas_all, (unsigned long)arenas_fixed, (unsigned long)arenas_live / 1024, (unsigned long)arenas_empty / 1024,
+				(unsigned long)arenas_freed, (unsigned long)arenas_empty_after / 1024);
+			arenas_all = 0;
+			arenas_freed = 0;
+		}
+#endif
 	}
 
 	update_gc_info_memory_load ();
@@ -533,6 +660,14 @@ sgen_memgov_init (size_t max_heap, size_t soft_limit, gboolean debug_allowance, 
 		soft_heap_limit = soft_limit;
 
 	debug_print_allowance = debug_allowance;
+#ifdef HOST_BROWSER
+	{
+		char *reserve = g_getenv ("MONO_GC_WASM_RESERVE_MB");
+		if (reserve && *reserve)
+			wasm_reserve = (size_t)MAX (atoi (reserve), 0) << 20;
+		g_free (reserve);
+	}
+#endif
 	major_collection_trigger_size = GDOUBLE_TO_SIZE (MIN_MINOR_COLLECTION_ALLOWANCE);
 
 	mono_counters_register ("Memgov alloc", MONO_COUNTER_GC | MONO_COUNTER_WORD | MONO_COUNTER_BYTES | MONO_COUNTER_VARIABLE, (void*)&total_alloc);

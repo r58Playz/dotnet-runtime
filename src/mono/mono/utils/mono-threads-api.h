@@ -33,6 +33,21 @@ typedef struct _MonoStackData {
 #define MONO_STACKDATA(x) MonoStackData x = { &x, NULL }
 #endif
 
+/*
+ * Parks: the long waits of idle threads. The clock ticks when the GC hands out a huge object, and a wait notes the time it
+ * began: a thread that has been parked since before that object existed cannot have a reference to it on its stacks,
+ * whatever a word there looks like.
+ */
+gint32
+mono_thread_info_park_clock_tick (void);
+
+/* Between MONO_ENTER_GC_SAFE and MONO_EXIT_GC_SAFE only, for the time to be read after the thread is known to be blocking */
+void
+mono_thread_info_begin_park (void);
+
+void
+mono_thread_info_end_park (void);
+
 static inline const char*
 mono_stackdata_get_function_name (const MonoStackData *stackdata)
 {

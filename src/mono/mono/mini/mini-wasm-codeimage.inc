@@ -56,7 +56,7 @@ wj_sym_kind_name (int k)
 	static const char * const nm [] = { "UNNAMED", "plain", "imethod", "statics", "literal", "signature", "word", "ic-virtual",
 		"ic-aot", "ic-delegate", "eh-table", "vslow", "site-id", "site-vpic", "site-dpic", "fslot", "iid-byte", "iid-bit", "iid",
 		"rgctx", "method-hash", "s2-count", "handle", "osr", "ptr", "cha", "wrapper",
-		"cha-own", "dep-word", "retired", "thread-static", "tls-array", "tls-offset" };
+		"cha-own", "dep-word", "retired", "thread-static", "tls-array", "tls-offset", "iid-page", "site-page" };
 	static char other [32];
 	if (k >= 0 && k < (int) G_N_ELEMENTS (nm))
 		return nm [k];
@@ -277,7 +277,7 @@ wj_sym_describe (const WasmConst *c)
 		return c->sym ? mono_method_get_full_name ((MonoMethod *) c->sym) : NULL;
 	case WJ_SYM_PATCH + MONO_PATCH_INFO_VTABLE:
 		return mono_type_get_full_name (((MonoVTable *) c->sym)->klass);
-	case WJ_SYM_PATCH + MONO_PATCH_INFO_CLASS: case WJ_SYM_STATICS: case WJ_SYM_IID: case WJ_SYM_IID_BYTE: case WJ_SYM_IID_BIT:
+	case WJ_SYM_PATCH + MONO_PATCH_INFO_CLASS: case WJ_SYM_STATICS: case WJ_SYM_IID: case WJ_SYM_IID_BYTE: case WJ_SYM_IID_BIT: case WJ_SYM_IID_PAGE:
 		return mono_type_get_full_name ((MonoClass *) c->sym);
 	case WJ_SYM_SPECIAL_STATIC: case WJ_SYM_TLS_ARRAY: case WJ_SYM_TLS_OFFSET:
 	case WJ_SYM_PATCH + MONO_PATCH_INFO_FIELD: case WJ_SYM_PATCH + MONO_PATCH_INFO_SFLDA:
@@ -518,7 +518,7 @@ cw_sym_payload (WjCiw *w, int kind, gconstpointer sym, guint32 base)
 {
 	gconstpointer p = (gconstpointer) (gsize) base;
 	switch (kind) {
-	case WJ_SYM_CLASS: case WJ_SYM_IID: case WJ_SYM_IID_BYTE: case WJ_SYM_IID_BIT:
+	case WJ_SYM_CLASS: case WJ_SYM_IID: case WJ_SYM_IID_BYTE: case WJ_SYM_IID_BIT: case WJ_SYM_IID_PAGE:
 		cw_class (w, (MonoClass *) (kind == WJ_SYM_CLASS ? p : sym));
 		break;
 	case WJ_SYM_VTABLE:
@@ -559,7 +559,7 @@ cw_sym_payload (WjCiw *w, int kind, gconstpointer sym, guint32 base)
 		cw_method (w, mono_wasm_jit_ic_base ((gpointer) p));
 		break;
 	}
-	case WJ_SYM_SITE_ID: case WJ_SYM_SITE_VPIC: case WJ_SYM_SITE_DPIC:
+	case WJ_SYM_SITE_ID: case WJ_SYM_SITE_VPIC: case WJ_SYM_SITE_DPIC: case WJ_SYM_SITE_PAGE:
 		cw_num (w, cw_sym (w, WJ_SYM_IC_VIRTUAL, NULL, (guint32) (gsize) sym));
 		break;
 	case WJ_SYM_VSLOW: {
@@ -650,8 +650,8 @@ static gboolean
 wj_ci_kind_is_number (int kind)
 {
 	switch (kind) {
-	case WJ_SYM_IID: case WJ_SYM_IID_BYTE: case WJ_SYM_IID_BIT: case WJ_SYM_METHOD_HASH: case WJ_SYM_FSLOT:
-	case WJ_SYM_SITE_ID: case WJ_SYM_SITE_VPIC: case WJ_SYM_SITE_DPIC: case WJ_SYM_SPECIAL_STATIC:
+	case WJ_SYM_IID: case WJ_SYM_IID_BYTE: case WJ_SYM_IID_BIT: case WJ_SYM_IID_PAGE: case WJ_SYM_METHOD_HASH: case WJ_SYM_FSLOT:
+	case WJ_SYM_SITE_ID: case WJ_SYM_SITE_VPIC: case WJ_SYM_SITE_DPIC: case WJ_SYM_SITE_PAGE: case WJ_SYM_SPECIAL_STATIC:
 	case WJ_SYM_TLS_ARRAY: case WJ_SYM_TLS_OFFSET:
 		return TRUE;
 	default:
@@ -964,7 +964,7 @@ wj_ci_save (MonoCompile *cfg, const WjBody *body, gboolean nogc, const char **no
 	}
 	cw_num (&w, body->nextra);
 	for (k = 0; k < body->nextra; ++k)
-		cw_functype (&w, &body->extra_types [k]);
+		cw_functype (&w, body->extra_types [k]);
 	cw_snum (&w, body->eh_tpool);
 	cw_num (&w, body->nglobals);
 	{
@@ -1524,14 +1524,16 @@ cr_sym_value (WjCir *r, int kind, const guint32 *val, guint32 nval)
 	switch (kind) {
 	case WJ_SYM_CLASS:
 		return (guint32) (gsize) cr_class (r);
-	case WJ_SYM_IID: case WJ_SYM_IID_BYTE: case WJ_SYM_IID_BIT: {
+	case WJ_SYM_IID: case WJ_SYM_IID_BYTE: case WJ_SYM_IID_BIT: case WJ_SYM_IID_PAGE: {
 		MonoClass *k = cr_class (r);
 		guint32 iid;
 		if (!k)
 			return 0;
 		mono_class_init_internal (k);
 		iid = m_class_get_interface_id (k);
-		return kind == WJ_SYM_IID ? iid : kind == WJ_SYM_IID_BYTE ? iid >> 3 : 1u << (iid & 7);
+		if (kind == WJ_SYM_IID_PAGE)
+			return (iid >> MONO_IBITMAP_PAGE_SHIFT) * TARGET_SIZEOF_VOID_P;
+		return kind == WJ_SYM_IID ? iid : kind == WJ_SYM_IID_BYTE ? (iid >> 3) & (MONO_IBITMAP_PAGE_BYTES - 1) : 1u << (iid & 7);
 	}
 	case WJ_SYM_VTABLE:
 		return (guint32) (gsize) cr_vtable (r, cr_class (r));
@@ -1651,7 +1653,7 @@ cr_sym_value (WjCir *r, int kind, const guint32 *val, guint32 nval)
 		extern gpointer mono_wasm_jit_alloc_aot_ic (void);
 		return (guint32) (gsize) mono_wasm_jit_alloc_aot_ic ();
 	}
-	case WJ_SYM_SITE_ID: case WJ_SYM_SITE_VPIC: case WJ_SYM_SITE_DPIC: {
+	case WJ_SYM_SITE_ID: case WJ_SYM_SITE_VPIC: case WJ_SYM_SITE_DPIC: case WJ_SYM_SITE_PAGE: {
 		extern int mono_wasm_jit_vcall_ways;
 		gpointer vic;
 		guint32 id;
@@ -1659,6 +1661,8 @@ cr_sym_value (WjCir *r, int kind, const guint32 *val, guint32 nval)
 		if (vic == (gpointer) wj_ci_nobody)
 			return 0;
 		id = mono_wasm_jit_vcall_pic_site_id (vic);
+		if (kind == WJ_SYM_SITE_PAGE)
+			return WJ_PIC_DIR_OFF (id);
 		return kind == WJ_SYM_SITE_ID ? id : id * (guint32) mono_wasm_jit_vcall_ways *
 			(guint32) (kind == WJ_SYM_SITE_VPIC ? mono_wasm_jit_vcall_pic_stride () : mono_wasm_jit_delegate_pic_stride ());
 	}
@@ -1898,7 +1902,7 @@ cr_buf (WjCir *r, WasmBuf *b, const guint32 *val, guint32 nval, const WasmFuncTy
 				wj_ci_dead_used++;
 			} else {
 				e->sym = m;
-				e->table_index = (guint32) cr_fslot (r, m, e->tpool == 0 ? self_ft : &r->body->extra_types [e->tpool - 2]);
+				e->table_index = (guint32) cr_fslot (r, m, e->tpool == 0 ? self_ft : r->body->extra_types [e->tpool - 2]);
 			}
 		} else if (kind == WJ_CI_RELOC_VSLOW) {
 			WasmFuncType ft;
@@ -2162,7 +2166,7 @@ cr_unit (WjCir *r, const guint32 *val, guint32 nval, const WasmFuncType *self_ft
 		} else if (t - 1 >= 2 + r->body->nextra) {
 			r->no = "hole's type";
 		} else {
-			const WasmFuncType *ft = t == 1 ? self_ft : &r->body->extra_types [t < 3 ? 0 : t - 3];
+			const WasmFuncType *ft = t == 1 ? self_ft : r->body->extra_types [t < 3 ? 0 : t - 3];
 			MonoMethod *m = NULL;
 			CR_ENTRY (r, m = cr_method (r));
 			if (r->no)
@@ -2284,9 +2288,14 @@ wj_ci_use (const WjCiEnt *e, MonoMethod *method, MonoWasmJitResult *res, const c
 		r.no = "types";
 		goto done;
 	}
-	b->extra_types = g_new0 (WasmFuncType, b->nextra + 1);
-	for (k = 0; k < b->nextra; ++k)
-		cr_functype (&r, &b->extra_types [k]);
+	b->extra_types = g_new (const WasmFuncType *, b->nextra + 1);
+	for (k = 0; k <= b->nextra; ++k) {
+		WasmFuncType ft;
+		memset (&ft, 0, sizeof (ft));   /* one past the end: what a hole of the entry type reads (cr_unit) */
+		if (k < b->nextra)
+			cr_functype (&r, &ft);
+		b->extra_types [k] = wj_functype_intern (&ft);
+	}
 	b->eh_tpool = cr_snum (&r);
 	b->nglobals = cr_num (&r);
 	{ guint32 alen = cr_num (&r);   /* the assumptions, in front of what resolving would create for nothing */
@@ -2410,6 +2419,7 @@ wj_ci_use (const WjCiEnt *e, MonoMethod *method, MonoWasmJitResult *res, const c
 			memset (&deps, 0, sizeof (deps));
 			if (!wj_assemble (&am, 1, 1, &pol, &out, NULL, &deps, sites) || !out.len) {
 				r.no = "framing";
+				wj_asm_deps_free (&deps);
 				wj_sw_sites_free (sites, 2);
 				goto done;
 			}
@@ -2422,8 +2432,7 @@ wj_ci_use (const WjCiEnt *e, MonoMethod *method, MonoWasmJitResult *res, const c
 			wj_sw_sites_free (sites, 2);
 			goto done;
 		}
-		cached = g_malloc (out.len);
-		memcpy (cached, out.data, out.len);
+		cached = wj_bytes_keep (out.data, out.len);
 		payload = wj_payload_new ();
 		if (in_unit) {
 			mono_wasm_stackwalk_unit_member (wj_cu_payload, (int) member, method, b->body_imethod, &unit_sites [0], swi, sw_n);
@@ -2435,7 +2444,7 @@ wj_ci_use (const WjCiEnt *e, MonoMethod *method, MonoWasmJitResult *res, const c
 			}
 		} else {
 			mono_wasm_stackwalk_module_note (payload, 1, &b->method, (gpointer const *) &b->body_imethod, (const WasmSites *const *) sites,
-				&swi, &sw_n, has_g ? &has_g : NULL, (const guint8 *) cached, (int) out.len);
+				&swi, &sw_n, has_g ? &has_g : NULL, out.data, (int) out.len);
 			wj_sw_sites_free (sites, 2);
 		}
 		/* the rules the emitter's own tail installs by (R322, phase 5) */
@@ -2446,7 +2455,7 @@ wj_ci_use (const WjCiEnt *e, MonoMethod *method, MonoWasmJitResult *res, const c
 		                                      ierr, (int) sizeof (ierr), &inst_ms, payload)) {
 			printf ("[wasm-jit code-image] INVALID %s: %s\n", b->name, ierr);
 			r.no = "module refused";
-			g_free (cached);
+			mono_wasm_jit_bytes_free (cached);
 			goto done;
 		}
 		res->f_sig_id = wj_functype_hash (&self_ft);
@@ -2456,7 +2465,7 @@ wj_ci_use (const WjCiEnt *e, MonoMethod *method, MonoWasmJitResult *res, const c
 			res->desc_id = 0;
 			r.no = "registration";
 			{ extern void mono_wasm_jit_bytes_forget (const void *bytes); mono_wasm_jit_bytes_forget (cached); }
-			g_free (cached);
+			mono_wasm_jit_bytes_free (cached);
 			goto done;
 		}
 		{
@@ -2465,6 +2474,9 @@ wj_ci_use (const WjCiEnt *e, MonoMethod *method, MonoWasmJitResult *res, const c
 			extern gint64 mono_wasm_jit_t2_bytes;
 			if (re) {
 				WjBody *old = re->body;
+				if (!in_unit)
+					wj_body_cool (b);
+				mono_memory_write_barrier ();
 				re->body = in_unit ? NULL : b;   /* a unit's member has no body to frame again: tier 2 compiles it anew */
 				re->body_nparams_p1 = (gint16) (b->nparams + 1);
 				re->body_tier = (guint8) (0x80 | (tier & 0xf) | (b->t1down ? 0x10 : 0));

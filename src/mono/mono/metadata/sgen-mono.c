@@ -184,6 +184,7 @@ mono_gc_wbarrier_set_arrayref_internal (MonoArray *arr, gpointer slot_ptr, MonoO
 	if (G_UNLIKELY (sgen_check_stored_refs))
 		sgen_check_stored_ref ((GCObject*)arr, (void**)slot_ptr, value, "set_arrayref");
 
+	mono_memory_barrier_weak_host (); /* what is in the object before the reference to it */
 	if (sgen_ptr_in_nursery (slot_ptr)) {
 		*(void**)slot_ptr = value;
 		return;
@@ -2346,6 +2347,7 @@ sgen_client_scan_thread_data (void *start_nursery, void *end_nursery, gboolean p
 		g_assert (info->client_info.stack_start);
 		g_assert (info->client_info.info.stack_end);
 
+		sgen_scanned_thread_parked_since = mono_atomic_load_i32 (&info->client_info.info.parked_since);
 		aligned_stack_start = get_aligned_stack_start (info);
 		g_assert (info->client_info.suspend_done);
 		if (!debug_coop_no_stack_scan) {
@@ -2403,6 +2405,7 @@ sgen_client_scan_thread_data (void *start_nursery, void *end_nursery, gboolean p
 			}
 		}
 	} FOREACH_THREAD_END
+	sgen_scanned_thread_parked_since = 0;
 
 	SGEN_TV_GETTIME (scan_thread_data_end);
 	SGEN_LOG (2, "Scanning thread data: %lld usecs", (long long)(SGEN_TV_ELAPSED (scan_thread_data_start, scan_thread_data_end) / 10));

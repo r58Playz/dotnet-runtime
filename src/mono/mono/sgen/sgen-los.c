@@ -32,6 +32,7 @@
 #include "mono/sgen/sgen-client.h"
 #include "mono/sgen/sgen-array-list.h"
 #include "mono/sgen/sgen-pinning.h"
+#include "mono/utils/mono-threads-api.h"
 
 #define LOS_SECTION_SIZE	(1024 * 1024)
 
@@ -325,8 +326,10 @@ get_los_section_memory (size_t size)
 
 	section = (LOSSection *)sgen_alloc_os_memory_aligned (LOS_SECTION_SIZE, LOS_SECTION_SIZE, (SgenAllocFlags)(SGEN_ALLOC_HEAP | SGEN_ALLOC_ACTIVATE), NULL, MONO_MEM_ACCOUNT_SGEN_LOS);
 
-	if (!section)
+	if (!section) {
+		sgen_memgov_release_space (LOS_SECTION_SIZE, SPACE_LOS);
 		return NULL;
+	}
 
 	free_chunks = (LOSFreeChunks*)((char*)section + LOS_CHUNK_SIZE);
 	free_chunks->size = LOS_SECTION_SIZE - LOS_CHUNK_SIZE;
@@ -385,9 +388,62 @@ free_los_section_memory (LOSObject *obj, size_t size)
 	add_free_chunk ((LOSFreeChunks*)SGEN_ALIGN_DOWN_TO ((mword)obj, LOS_CHUNK_SIZE), size);
 }
 
+/*
+ * Huge objects: the conservative scan of the stacks takes any word for a pointer, and in 32 bits an object of a sixteenth of
+ * the address space is hit by some deadline or hash in the stack of a sleeping thread more often than not. That keeps it
+ * for as long as the thread sleeps. So for these few the time they were allocated is known, and what a thread that was
+ * parked before that has on its stacks does not count (see mono_thread_info_begin_park ()).
+ */
+#define HUGE_OBJECT_SIZE ((size_t)16 << 20)
+#define MAX_HUGE_OBJECTS 32
+
+static struct {
+	mword start, end;
+	gint32 allocated_at;
+} huge_objects [MAX_HUGE_OBJECTS];
+static int num_huge_objects;
+
+/* LOCKING: the GC lock, like the callers. One that does not fit in the table is just scanned for as usual. */
+static void
+huge_object_add (mword start, size_t size)
+{
+	if (num_huge_objects == MAX_HUGE_OBJECTS)
+		return;
+	huge_objects [num_huge_objects].start = start;
+	huge_objects [num_huge_objects].end = start + size;
+	huge_objects [num_huge_objects].allocated_at = mono_thread_info_park_clock_tick ();
+	num_huge_objects++;
+}
+
+static void
+huge_object_remove (mword start)
+{
+	for (int i = 0; i < num_huge_objects; ++i) {
+		if (huge_objects [i].start == start) {
+			huge_objects [i] = huge_objects [--num_huge_objects];
+			return;
+		}
+	}
+}
+
+/* Whether ADDR is in an object that did not exist yet at the time PARKED_SINCE. */
+gboolean
+sgen_los_is_newer_than_park (mword addr, gint32 parked_since)
+{
+	for (int i = 0; i < num_huge_objects; ++i) {
+		if (addr >= huge_objects [i].start && addr < huge_objects [i].end)
+			return huge_objects [i].allocated_at > parked_since;
+	}
+	return FALSE;
+}
+
+
 void
 sgen_los_free_object (LOSObject *obj)
 {
+	if (sgen_los_object_size (obj) >= HUGE_OBJECT_SIZE)
+		huge_object_remove ((mword)obj->data);
+
 	if (obj->cardtable_mod_union)
 		sgen_card_table_free_mod_union (obj->cardtable_mod_union, (char*)obj->data, sgen_los_object_size (obj));
 
@@ -450,6 +506,7 @@ sgen_los_alloc_large_inner (GCVTable vtable, size_t size)
 {
 	LOSObject *obj = NULL;
 	void **vtslot;
+	gboolean collected = FALSE;
 
 	g_assert (size > SGEN_MAX_SMALL_OBJ_SIZE);
 	g_assert ((size & 1) == 0);
@@ -475,6 +532,7 @@ sgen_los_alloc_large_inner (GCVTable vtable, size_t size)
 #else
 	sgen_ensure_free_space (size, GENERATION_OLD);
 
+again:
 #ifdef USE_MALLOC
 	obj = g_malloc (size + sizeof (LOSObject));
 	memset (obj, 0, size + sizeof (LOSObject));
@@ -488,6 +546,8 @@ sgen_los_alloc_large_inner (GCVTable vtable, size_t size)
 			if (obj) {
 				sgen_los_memory_usage_total += alloc_size;
 				obj = randomize_los_object_start (obj, obj_size, alloc_size, pagesize);
+			} else {
+				sgen_memgov_release_space (alloc_size, SPACE_LOS);
 			}
 		}
 	} else if (!sgen_los_enable_sections_allocator) {
@@ -510,6 +570,8 @@ sgen_los_alloc_large_inner (GCVTable vtable, size_t size)
 			obj = (LOSObject *)sgen_alloc_os_memory_aligned (alloc_size, alignment, (SgenAllocFlags)(SGEN_ALLOC_HEAP | SGEN_ALLOC_ACTIVATE), NULL, MONO_MEM_ACCOUNT_SGEN_LOS);
 			if (obj)
 				sgen_los_memory_usage_total += alloc_size;
+			else
+				sgen_memgov_release_space (alloc_size, SPACE_LOS);
 		}
 	} else {
 		obj = get_los_section_memory (size + sizeof (LOSObject));
@@ -517,6 +579,16 @@ sgen_los_alloc_large_inner (GCVTable vtable, size_t size)
 			memset (obj, 0, size + sizeof (LOSObject));
 	}
 #endif
+	if (!obj && !collected) {
+		/*
+		 * There is no room for it, but nobody has looked for some: what a minor or concurrent collection leaves behind
+		 * is garbage and half empty blocks. A full one that compacts is due before the program is told it is out of memory.
+		 */
+		collected = TRUE;
+		mono_trace (G_LOG_LEVEL_DEBUG, MONO_TRACE_GC, "GC_LOS_FULL: no room for an object of %lu bytes", (unsigned long)size);
+		sgen_perform_collection (size, GENERATION_OLD, "Allocation failed", TRUE, TRUE);
+		goto again;
+	}
 #endif
 	if (!obj)
 		return NULL;
@@ -531,6 +603,8 @@ sgen_los_alloc_large_inner (GCVTable vtable, size_t size)
 	 * that doesn't have its fields initialized.
 	 */
 	mono_memory_write_barrier ();
+	if (size >= HUGE_OBJECT_SIZE)
+		huge_object_add ((mword)obj->data, size);
 	sgen_array_list_add (&sgen_los_object_array_list, LOS_OBJECT_TAG (obj), 0, FALSE);
 	sgen_los_memory_usage += size;
 	los_num_objects++;

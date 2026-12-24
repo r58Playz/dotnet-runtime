@@ -209,6 +209,9 @@ struct MonoJitTlsData {
 
 	gpointer interp_context;
 
+	/* Set for the next first pass of exception handling: it goes on with an exception after a finally block, see handle_exception_first_pass () */
+	gboolean exc_after_finally;
+
 #if defined(TARGET_WIN32)
 	MonoContext stack_restore_ctx;
 #endif

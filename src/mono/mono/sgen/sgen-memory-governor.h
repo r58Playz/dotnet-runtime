@@ -17,6 +17,17 @@ gboolean sgen_memgov_try_alloc_space (mword size, int space);
 void sgen_memgov_minor_collection_start (void);
 void sgen_memgov_minor_collection_end (const char *reason, gboolean is_overflow);
 
+#ifdef HOST_BROWSER
+float sgen_memgov_evacuation_threshold (float threshold);
+gboolean sgen_memgov_short_of_room_for_arenas (void);
+void sgen_memgov_note_arenas (size_t chosen, size_t fixed, size_t all, size_t live, size_t empty);
+void sgen_memgov_note_freed_arenas (size_t freed, size_t empty);
+#else
+#define sgen_memgov_short_of_room_for_arenas() FALSE
+#define sgen_memgov_note_arenas(chosen,fixed,all,live,empty) do { } while (0)
+#define sgen_memgov_note_freed_arenas(freed,empty) do { } while (0)
+#endif
+
 void sgen_memgov_major_pre_sweep (void);
 void sgen_memgov_major_post_sweep (mword used_slots_size);
 void sgen_memgov_major_collection_start (gboolean concurrent, const char *reason);

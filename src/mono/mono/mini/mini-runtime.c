@@ -3736,10 +3736,12 @@ mono_jit_runtime_invoke (MonoMethod *method, void *obj, void **params, MonoObjec
 				if (!mono_opt_llvm_emulate_unwind)
 					g_assert (!is_ok (error));
 
-				if (mono_use_interpreter)
-					use_interp = TRUE;
-				else
+				if (!mono_use_interpreter)
 					return NULL;
+				/* no compiled code is no error here, and its message (one for every method invoked) would leak */
+				mono_error_cleanup (error);
+				error_init_reuse (error);
+				use_interp = TRUE;
 			} else {
 				if (mono_llvm_only) {
 					ji = mini_jit_info_table_find (mono_get_addr_from_ftnptr (compiled_method));
@@ -5392,15 +5394,17 @@ register_icalls (void)
 	register_icall (mini_llvmonly_init_delegate, mono_icall_sig_void_object_ptr, TRUE);
 	register_icall (mini_llvmonly_throw_nullref_exception, mono_icall_sig_void, TRUE);
 	register_icall (mono_wasm_seq_fence, mono_icall_sig_void, TRUE);
+	register_icall (mono_wasm_weak_fence, mono_icall_sig_void, TRUE);
 #ifdef HOST_BROWSER
 	{ extern int mono_wasm_jit_arraycopy (MonoObject *, int, MonoObject *, int, int);
 	  register_icall (mono_wasm_jit_arraycopy, mono_icall_sig_int32_object_int32_object_int32_int32, TRUE); }
 	/* MONO_WASM_JIT_OSR (interp.c): a tier-1 loop's transfer and an OSR body's entry. Wrapperless: none throws, and the
 	 * call sites are GC points (prepare compiles and admits; the transfer state is a registered root). */
-	{ extern gpointer mono_wasm_jit_osr_prepare (gpointer entry), mono_wasm_jit_osr_buf (void), mono_wasm_jit_osr_take (void);
+	{ extern gpointer mono_wasm_jit_osr_prepare (gpointer entry), mono_wasm_jit_osr_buf (void), mono_wasm_jit_osr_take (void); extern void mono_wasm_jit_osr_done (void);
 	  register_icall (mono_wasm_jit_osr_prepare, mono_icall_sig_ptr_ptr, TRUE);
 	  register_icall (mono_wasm_jit_osr_buf, mono_icall_sig_ptr, TRUE);
-	  register_icall (mono_wasm_jit_osr_take, mono_icall_sig_ptr, TRUE); }
+	  register_icall (mono_wasm_jit_osr_take, mono_icall_sig_ptr, TRUE);
+	  register_icall (mono_wasm_jit_osr_done, mono_icall_sig_void, TRUE); }
 #endif
 	register_icall (mini_llvmonly_throw_index_out_of_range_exception, mono_icall_sig_void, TRUE);
 	register_icall (mini_llvmonly_throw_invalid_cast_exception, mono_icall_sig_void, TRUE);

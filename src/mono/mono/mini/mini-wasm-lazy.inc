@@ -324,6 +324,10 @@ wj_lazy_refusal (MonoMethod *m, MonoMethodSignature *csig, gboolean rgctx, const
 	*counter = WJC_LAZY_REFUSE_SHAPE;
 	if (!m || !csig || rgctx)
 		return "rgctx";
+	/* before the first read through `m`, whose klass is garbage once it is freed */
+	*counter = WJC_LAZY_REFUSE_UNUSABLE;
+	if (!mono_wasm_jit_method_usable (m, WJ_BADMETH_SITE_PEEK))
+		return "unusable";
 	/* The OUTER synchronized wrapper compiles as itself and registers under its own InterpMethod, so it can take a
 	 * pool pair like any method. So does a DYNAMIC METHOD (IKVM's DynamicBinder and MemberName adapters, R364): the
 	 * owner map retains its MonoMethod exactly as the registry already does, and bind/interp check the freed-method
@@ -341,9 +345,6 @@ wj_lazy_refusal (MonoMethod *m, MonoMethodSignature *csig, gboolean rgctx, const
 	ns = m_class_get_name_space (m->klass);
 	if (ns && !strncmp (ns, "System.Reflection", 17))
 		return "reflection";   /* the residual's own rule: running one via interp_entry mid-Finish re-enters it */
-	*counter = WJC_LAZY_REFUSE_UNUSABLE;
-	if (!mono_wasm_jit_method_usable (m, WJ_BADMETH_SITE_PEEK))
-		return "unusable";
 	*counter = WJC_LAZY_REFUSE_AOT;
 	if (mono_interp_jit_call_supported (m, csig))
 		return "aot";          /* keeps its inline direct AOT call */
