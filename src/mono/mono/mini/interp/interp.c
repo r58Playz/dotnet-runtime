@@ -3454,13 +3454,19 @@ void mono_wasm_jit_t2_count_hit (gpointer p);
 void
 mono_wasm_jit_t2_count_hit (gpointer p)
 {
-	extern int mono_wasm_jit_t2_max;
+	extern int mono_wasm_jit_t2_max, mono_wasm_jit_t2_count;
+	extern guint32 mono_wasm_jit_t2_period (void);
 	InterpMethod *im;
+	guint32 need = 1, per = mono_wasm_jit_t2_period ();
 	if (!p)
 		return;
 	im = interp_imethod_current ((InterpMethod *) p, TRUE);
 	mono_wasm_jit_counters [WJC_T2C_HITS]++;
 	if (im->wasm_jit_tier >= 2 || im->wasm_jit_t2_want)
+		return;
+	while (need * (guint64) per < (guint64) MAX (mono_wasm_jit_t2_count, 0))
+		need <<= 1;
+	if ((guint32) ++im->wasm_jit_t2_count_hits & (need - 1))
 		return;
 	if (im->wasm_jit_desc <= 0 || im->wasm_jit_fslot <= 0 || im->retired)
 		return;

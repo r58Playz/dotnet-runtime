@@ -894,7 +894,7 @@ wj_ci_key (MonoMethod *m)
 }
 
 /* What the code of a session depends on besides the methods: the build (where its functions and data lie) and the MONO_*
- * settings, but for those of the log. A file recorded under another is refused. */
+ * settings, but for those of the log and the two that are not in it (see T2_COUNT). A file recorded under another is refused. */
 static guint64
 wj_ci_session (void)
 {
@@ -907,8 +907,10 @@ wj_ci_session (void)
 	if (v)
 		return v;
 	for (e = environ; e && *e; ++e)   /* in no order */
-		if (!strncmp (*e, "MONO_", 5) && strncmp (*e, "MONO_LOG_", 9) && strncmp (*e, "MONO_WASM_JIT_CODE_IMAGE", 24))
+		if (!strncmp (*e, "MONO_", 5) && strncmp (*e, "MONO_LOG_", 9) && strncmp (*e, "MONO_WASM_JIT_CODE_IMAGE", 24) &&
+				strncmp (*e, "MONO_WASM_JIT_T2_COUNT=", 23) && strncmp (*e, "MONO_WASM_JIT_T2_MAX=", 21))
 			h += wj_ci_fnv (14695981039346656037ull, *e, strlen (*e));
+	h += mono_wasm_jit_t2_period ();
 	h = wj_ci_fnv (h ^ 14695981039346656037ull, at, sizeof (at));
 	h = wj_ci_fnv (h, __DATE__ __TIME__, sizeof (__DATE__ __TIME__));
 	return v = h ? h : 1;

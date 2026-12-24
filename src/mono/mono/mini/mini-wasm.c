@@ -782,7 +782,7 @@ int mono_wasm_jit_inline_calls_depth = 6;    /* MONO_WASM_JIT_INLINE_CALLS_DEPTH
 int mono_wasm_jit_t2 = 1;
 int mono_wasm_jit_t2_sample_ms = 2;      /* MONO_WASM_JIT_T2_SAMPLE_MS: sampling timer period */
 int mono_wasm_jit_t2_threshold = 48;     /* MONO_WASM_JIT_T2_THRESHOLD: samples before a method is queued */
-int mono_wasm_jit_t2_max = 5000;         /* MONO_WASM_JIT_T2_MAX: tier-2 requests per process (S0 makes ~1,950, R387) */
+int mono_wasm_jit_t2_max = 20000;        /* MONO_WASM_JIT_T2_MAX: tier-2 requests per process; its value goes with T2_COUNT's, see there */
 /* MONO_WASM_JIT_T2_BYTES_BUDGET (plan abstract-hatching-stearns A2): MB of tier-2 module bytes after which no further
  * method is promoted (counted, WJC_T2_BYTES_CAPPED). VmData is not visible from inside wasm; V8's code space and
  * compile zones scale with the wasm bytes handed to it, so this budgets what drives VmData when T2_COUNT / T2_MAX
@@ -796,8 +796,33 @@ gint64 mono_wasm_jit_t2_bytes;
  * credited to its CALLERS and never promoted (b1 census: 90% of tier-1 call volume). Cost: a load, add, store, load,
  * compare and predicted branch per entry, in tier-1 code only (tier 2 replaces it). b4 census (2026-10-01, Minecraft
  * server tick, P-cores, b c d d c b): -5.0% cycles, -10% calls; tier-1 code 62% -> 9.4% of IR calls (R385, R387).
- * 10000 flooded tier 2 with boot-time methods and capped the hot set out (R385). */
-int mono_wasm_jit_t2_count = 200000;
+ *
+ * 16384 with T2_MAX 20000, against 200000 with 5000 (findings 2026-12-23, runs/2026-12-22-review): 262n's server on the
+ * N6000 12.4 ticks a second against 7.6, 4-6 minutes after joining (n=3 / n=4, disjoint), its frame rate the same; on the
+ * P-cores (Q60, n=2 a side) server -9%, client -17% cycles; 262u with its class image -24% / -16% (n=3 a side). The two go
+ * together: 16384 under the old cap gained nothing (n=2; boot-time methods may take it, as in R385). It costs ~250 MiB of VmData,
+ * which 262u without a class image does not have (8.4 of 8 GiB, n=3): mono_wasm_jit_t2_set is for such a session.
+ *
+ * The emitted counter reports every WJ_T2C_PERIOD entries (or T2_COUNT, if that is fewer), and mono_wasm_jit_t2_count_hit
+ * holds the request back until T2_COUNT of them: so neither this nor T2_MAX changes a body, saved code fits any of their
+ * values (wj_ci_session), and they can be set while the session runs. */
+int mono_wasm_jit_t2_count = 16384;
+#define WJ_T2C_PERIOD 16384
+/* How many entries there are from one report of a tier-1 body's counter to the next, a power of two. From the environment
+ * or the default only: what mono_wasm_jit_t2_set changes must not change a body. */
+guint32 mono_wasm_jit_t2_period (void);
+guint32
+mono_wasm_jit_t2_period (void)
+{
+	static guint32 v;
+	if (!v) {
+		guint32 per = 1;
+		while (per < (guint32) CLAMP (mono_wasm_jit_t2_count, 1, WJ_T2C_PERIOD))
+			per <<= 1;
+		v = per;
+	}
+	return v;
+}
 /* MONO_WASM_JIT_T2_LIMIT / _COST: tier 2's inline IL-size limit and cost cap. 60 / 400 against the old 35 / 200 on
  * the Minecraft server tick (R359/R360, p82 b t t b, one binary, equal ticks): cycles -2.1% (ranges clear), instructions
  * -4.6%, calls -12%; peak VmData +113 MiB, inside the control's own spread. Needs R360's atomics lowering, without which
@@ -6170,6 +6195,21 @@ mono_wasm_jit_census_note_entry (int eslot)
 	wj_census_seen [word] |= bit;
 	wj_census_entered++;
 	mono_atomic_inc_i32 (&wj_census_entered_total);
+}
+
+/* Tier 2 after COUNT entries, for MAX methods at most, from here on: for the app, which knows what it is about to run
+ * and whether that leaves the memory (see T2_COUNT). What is set in the environment stays. Plain words, read racily. */
+void mono_wasm_jit_t2_set (int count, int max);
+void
+mono_wasm_jit_t2_set (int count, int max)
+{
+	const char *c = g_getenv ("MONO_WASM_JIT_T2_COUNT"), *m = g_getenv ("MONO_WASM_JIT_T2_MAX");
+	(void) mono_wasm_jit_t2_period ();   /* of what it was started with */
+	if (!(c && *c) && count > 0)
+		mono_wasm_jit_t2_count = count;
+	if (!(m && *m) && max >= 0)
+		mono_wasm_jit_t2_max = max;
+	printf ("[wasm-jit t2] set by the app: after %d entries, %d methods at most\n", mono_wasm_jit_t2_count, mono_wasm_jit_t2_max);
 }
 
 /* Always-on liveness probe: is the wasm method-JIT actually running, and how much has it compiled?

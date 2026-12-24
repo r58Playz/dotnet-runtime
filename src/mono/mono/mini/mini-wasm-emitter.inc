@@ -8953,8 +8953,7 @@ wj_ug_again:
 							memset (&pc, 0, sizeof (pc)); pc.ret = WASM_VOID; pc.nparams = 1; pc.params [0] = WASM_I32;
 							for (pkc = 0; pkc < nextra; ++pkc) if (functype_eq (&extra_types [pkc], &pc)) { pci = ti_base + pkc; break; }
 							if (pci < 0) { if (nextra >= WJ_EXTRA_TYPES_MAX) { fail = "too many callee types"; goto done; } extra_types [nextra] = pc; pci = ti_base + nextra++; }
-							while (_per < (guint32) mono_wasm_jit_t2_count && _per < 0x40000000u)
-								_per <<= 1;
+							_per = mono_wasm_jit_t2_period ();
 							if (_per < _pub)
 								_pub = _per;
 						}
@@ -9021,12 +9020,10 @@ wj_ug_again:
 							wasm_op (&body, WASM_OP_I32_STORE); wasm_memarg (&body, 2, _ca);
 							wasm_i32_const (&body, 0); wasm_op (&body, WASM_OP_I32_LOAD); wasm_memarg (&body, 2, _ca);
 						}
-						{   /* every 2^ceil(log2 T2_COUNT) entries, not once at exactly T2_COUNT: a request released on a
+						{   /* every mono_wasm_jit_t2_period () entries, not once at exactly T2_COUNT: a request released on a
 						     * BUSY give-up must be able to fire again (b4 gate, 2026-10-01: the hottest tier-1 root was lost
 						     * that way). mono_wasm_jit_t2_count_hit ignores a method already requested or done. */
-							guint32 _per = 1;
-							while (_per < (guint32) mono_wasm_jit_t2_count && _per < 0x40000000u)
-								_per <<= 1;
+							guint32 _per = mono_wasm_jit_t2_period ();
 							wasm_i32_const (&body, (gint32) (_per - 1));
 							wasm_op (&body, WASM_OP_I32_AND);
 							wasm_op (&body, WASM_OP_I32_EQZ);
