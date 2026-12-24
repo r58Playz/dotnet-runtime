@@ -145,7 +145,7 @@ try {
   await conn.send("Runtime.enable", {}, sid);
   const nav = Date.now();
   const launch = await driveLauncher(conn, sid, SEED, { log: (m) => console.log(m) });
-  const t0 = launch.mode === "launcher" ? Date.now() : nav;
+  const t0 = launch.mode !== "autostart" ? Date.now() : nav;
   const cpu0 = cpuSeconds();
   console.log(`  ${((t0 - nav) / 1000).toFixed(1).padStart(6)}s  page+launcher (marker times below are from Play)`);
   let warned = false;

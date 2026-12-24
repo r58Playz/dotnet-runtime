@@ -696,7 +696,7 @@ if (HS && MC) {
    * jitdump (code bytes for every compiled wasm function, which the ledger matches against d8). */
   cmd = [...pinPrefix(CPUS), process.env.CHROME_BIN || "/usr/bin/chromium",
     "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${prof}`,
-    "--no-first-run", "--no-default-browser-check", "--disable-dev-shm-usage", "--ignore-certificate-errors",
+    "--no-first-run", "--no-default-browser-check", "--mute-audio", "--disable-dev-shm-usage", "--ignore-certificate-errors",
     "--no-sandbox", "--unlimited-storage", "--disable-extensions", "--disable-component-extensions-with-background-pages",
     "--disable-sync", "--disable-background-networking", "--disable-client-side-phishing-detection",
     "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",

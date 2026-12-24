@@ -37,7 +37,7 @@ export function launchChrome({ extraArgs = [], headless = true, gl = true } = {}
     ...(headless ? ["--headless=new"] : []),
     "--remote-debugging-port=0",          // let the OS pick; we scrape the real one off stderr
     `--user-data-dir=${dir}`,
-    "--no-first-run", "--no-default-browser-check",
+    "--no-first-run", "--no-default-browser-check", "--mute-audio",
     "--disable-dev-shm-usage",
     // The dev server is https with a self-signed cert. Without this the renderer parks on the
     // interstitial forever, which looks exactly like a hang.

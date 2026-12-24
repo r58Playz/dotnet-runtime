@@ -1310,7 +1310,7 @@ export function launchGame ({ url, profile, logPath, jsFlags = null, extraArgs =
     "--disable-backgrounding-occluded-windows",
     "--disable-features=CalculateNativeWinOcclusion",
     "--disable-session-crashed-bubble", "--disable-infobars",
-    "--no-first-run", "--no-default-browser-check",
+    "--no-first-run", "--no-default-browser-check", "--mute-audio",
     "--disable-dev-shm-usage",
     // plasma-browser-integration is installed as a managed extension on this box and reached out over
     // D-Bus during a seed run. Keep the measured environment free of it.
@@ -1478,11 +1478,11 @@ export async function driveLauncher (conn, sid, seed, { log = console.log, timeo
        * version field rendered (Play renders first; pressing ahead of the fields failed "launcher fields not found"). */
       if (document.readyState === "loading") return "loading";
       const play = [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Play");
-      const verField = [...document.querySelectorAll("span")].some((x) => x.textContent.trim().startsWith("Minecraft version"));
-      if (play) return play.disabled ? "disabled" : verField ? "launcher" : "fields";
+      const label = (l) => [...document.querySelectorAll("span")].some((x) => x.textContent.trim().startsWith(l));
+      if (play) return play.disabled ? "disabled" : label("Minecraft version") ? "launcher" : label("Instance:") ? "instance" : "fields";
       return document.querySelector("canvas#canvas") ? "autostart" : "none";
     })()`).catch(() => "loading");
-    if (st === "launcher" || st === "autostart") break;
+    if (st === "launcher" || st === "autostart" || st === "instance") break;
     if (Date.now() - t0 > waitMs) {
       /* Say what the page is waiting for before giving up: this failure comes in clusters (2026-11-12: nine launches)
        * and leaves nothing in the log after `[vite] connected.`. A module that is still pending 3 s after being
@@ -1516,10 +1516,11 @@ export async function driveLauncher (conn, sid, seed, { log = console.log, timeo
     await sleep(300);
   }
   if (st === "autostart") { log(`  launcher: none on this page (app starts on load)`); return { mode: "autostart" }; }
-  if (!s.version) throw new Error(`seed ${s.name} names no version to type into the launcher`);
+  const instance = st === "instance"; // ?instance=<id>: it has its own version, and there is nothing to type
+  if (!s.version && !instance) throw new Error(`seed ${s.name} names no version to type into the launcher`);
   /* the version inputs can render a moment after their labels: retry the fill for up to 10 s */
   let r = {};
-  for (let tries = 0; tries < 40; tries++) {
+  for (let tries = 0; tries < 40 && !instance; tries++) {
   r = JSON.parse(await ev(`(() => {
     const field = (label) => {
       const sp = [...document.querySelectorAll("span")].find((x) => x.textContent.trim().startsWith(label));
@@ -1535,7 +1536,7 @@ export async function driveLauncher (conn, sid, seed, { log = console.log, timeo
   await sleep(250);
   }
   if (r.err) throw new Error(r.err);
-  if (r.version !== s.version || r.fabric !== s.fabric)
+  if (!instance && (r.version !== s.version || r.fabric !== s.fabric))
     throw new Error(`launcher kept ${r.version}/${r.fabric}, wanted ${s.version}/${s.fabric}`);
   /* MC_PRE_PLAY_JS=<expression>: evaluated (awaited) in the page just before Play, its value logged. For first-launch
    * work on the run's own profile copy, e.g. removing the game dir's .fabric (Fabric's remapped-jar cache) to measure
@@ -1547,8 +1548,8 @@ export async function driveLauncher (conn, sid, seed, { log = console.log, timeo
   /* MC_PLAY_DELAY_MS: how long the player looks at the launcher first, for MC_EARLY=1 */
   if (process.env.MC_PLAY_DELAY_MS) await sleep(+process.env.MC_PLAY_DELAY_MS);
   await ev(`[...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Play").click()`);
-  log(`  launcher: ${r.version} + Fabric ${r.fabric}, Play pressed (seed ${s.name})`);
-  return { mode: "launcher", ...r };
+  log(`  launcher: ${instance ? "an instance" : `${r.version} + Fabric ${r.fabric}`}, Play pressed (seed ${s.name})`);
+  return { mode: st, ...r };
 }
 
 /* The Runner's overlay text ("Initializing runtime" / "Verifying assets" / "Downloading assets" / "" once the game
