@@ -1112,6 +1112,30 @@ mini_emit_inst_for_method (MonoCompile *cfg, MonoMethod *cmethod, MonoMethodSign
 		mono_wasm_jit_counters [WJC_ARRAYCOPY_SITES]++;
 		return ac_r;
 	  } }
+
+	/* MONO_WASM_JIT_CLONE (mini-wasm.c): Array.Clone () is MemberwiseClone (), an icall this tier reaches through the
+	 * interpreter; NULL = not handled, MemberwiseClone itself */
+	{ extern int mono_wasm_jit_clone_on;
+	  if (COMPILE_WASM (cfg) && mono_wasm_jit_clone_on && cmethod->klass == mono_defaults.object_class &&
+	      fsig->hasthis && fsig->param_count == 0 && !strcmp (cmethod->name, "MemberwiseClone")) {
+		extern gint32 mono_wasm_jit_clone_sites;
+		MonoBasicBlock *cl_end;
+		MonoInst *cl_r, *cl_slow;
+		int cl_dreg = alloc_ireg_ref (cfg);
+		NEW_BBLOCK (cfg, cl_end);
+		cl_r = mono_emit_jit_icall (cfg, mono_wasm_jit_clone, args);
+		MONO_EMIT_NEW_UNALU (cfg, OP_MOVE, cl_dreg, cl_r->dreg);
+		MONO_EMIT_NEW_BIALU_IMM (cfg, OP_COMPARE_IMM, -1, cl_dreg, 0);
+		MONO_EMIT_NEW_BRANCH_BLOCK (cfg, OP_PBNE_UN, cl_end);
+		cl_slow = mono_emit_method_call (cfg, cmethod, args, NULL);
+		MONO_EMIT_NEW_UNALU (cfg, OP_MOVE, cl_dreg, cl_slow->dreg);
+		MONO_START_BB (cfg, cl_end);
+		EMIT_NEW_UNALU (cfg, cl_r, OP_MOVE, alloc_ireg_ref (cfg), cl_dreg);
+		cl_r->type = STACK_OBJ;
+		cl_r->klass = mono_defaults.object_class;
+		mono_atomic_inc_i32 (&mono_wasm_jit_clone_sites);
+		return cl_r;
+	  } }
 #endif
 
 	if (cmethod->klass == mono_defaults.string_class) {

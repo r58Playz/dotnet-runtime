@@ -1357,6 +1357,37 @@ int mono_wasm_jit_idhash = 0;
 gint32 mono_wasm_jit_idhash_pred, mono_wasm_jit_idhash_emitted;
 
 #ifdef HOST_BROWSER
+/* MONO_WASM_JIT_CLONE's copy (knob comment above): NULL = not handled (no object, not a vector, elements that are value
+ * types with references, no memory), which the caller hands to MemberwiseClone. The allocation can collect: what is
+ * being cloned stays on this frame of the C stack, which is scanned and pins it, and the copy that follows cannot. */
+MonoObject *mono_wasm_jit_clone (MonoObject *obj);
+MonoObject *
+mono_wasm_jit_clone (MonoObject *obj)
+{
+	ERROR_DECL (error);
+	MonoObject *volatile from = obj;
+	MonoVTable *vt;
+	MonoClass *ec;
+	MonoArray *copy;
+	uintptr_t len;
+	if (!obj)
+		return NULL;
+	vt = obj->vtable;
+	if (vt->rank != 1 || ((MonoArray *) obj)->bounds)
+		return NULL;
+	ec = m_class_get_element_class (vt->klass);
+	if (m_class_is_valuetype (ec) && m_class_has_references (ec))
+		return NULL;
+	len = mono_array_length_internal ((MonoArray *) obj);
+	copy = mono_array_new_specific_checked (vt, len, error);
+	if (G_UNLIKELY (!copy)) {
+		mono_error_cleanup (error);
+		return NULL;
+	}
+	mono_array_full_copy_unchecked_size ((MonoArray *) from, copy, vt->klass, len * mono_array_element_size (vt->klass));
+	return (MonoObject *) copy;
+}
+
 /* MONO_WASM_JIT_ARRAYCOPY's copy (knob comment above): 1 = copied, 0 = not handled (nulls, negative or out-of-range
  * bounds, a multi-dimensional or non-zero-based array, a value type with references, arrays of two different value
  * types, an element the destination does not take exactly), which the caller hands to Array.Copy itself: it copies only
@@ -2213,6 +2244,8 @@ mono_wasm_jit_auto_init (void)
 	WJ_T2_KNOB (mono_wasm_jit_select, "MONO_WASM_JIT_SELECT", 0, 127)
 	WJ_T2_KNOB (mono_wasm_jit_fill, "MONO_WASM_JIT_FILL", 0, 1 << 30)
 	WJ_T2_KNOB (mono_wasm_jit_arraycopy_on, "MONO_WASM_JIT_ARRAYCOPY", 0, 1)
+	WJ_T2_KNOB (mono_wasm_jit_clone_on, "MONO_WASM_JIT_CLONE", 0, 1)
+	WJ_T2_KNOB (mono_wasm_jit_native_fast, "MONO_WASM_JIT_NATIVE_FAST", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_cast_unfinished, "MONO_WASM_JIT_CAST_UNFINISHED", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_eh_rec, "MONO_WASM_JIT_EH_REC", 0, 1)
 	WJ_T2_KNOB (mono_wasm_jit_eh_slim, "MONO_WASM_JIT_EH_SLIM", 0, 1)
@@ -2527,6 +2560,15 @@ int mono_wasm_jit_fill = 64;
  * mctick -1.7%; measured together, not apart); the Array.Copy form's own reading is in the findings log (2026-12-08).
  * 0 = off. */
 int mono_wasm_jit_arraycopy_on = 1;
+/* MONO_WASM_JIT_CLONE: Object.MemberwiseClone () in JIT code -- what an inlined Array.Clone () is, and Java's array.clone ()
+ * and Enum.values () with it -- calls mono_wasm_jit_clone first, which copies a vector and returns NULL for anything
+ * else. The icall itself is reached through the interpreter, with two pinned GC handles a clone: ~0.6 M cycles a frame
+ * of 26.2's render thread (ChunkSectionLayer.values () per section drawn, findings 2026-12-23). 0 = off. */
+int mono_wasm_jit_clone_on = 1;
+gint32 mono_wasm_jit_clone_sites;   /* calls emitted; `[wasm-jit clone]` */
+/* MONO_WASM_JIT_NATIVE_FAST: mono_wasm_jit_native_enter / _exit do the state change themselves where no suspend is
+ * wanted, which is all but a few of them. 0 = the general transition always. */
+int mono_wasm_jit_native_fast = 1;
 /* MONO_WASM_JIT_ILOFS_DEDUPE: an EH-record method's block skips its IL-offset store when every predecessor has the same
  * offset and region and reaches it by a plain edge, so the record already holds it (60% of getBlockState's executed
  * IL-offset stores repeat, findings note 2026-11-18 evening). Exclusions at the emitter (E: the il_offsets loop); R353
@@ -4230,25 +4272,58 @@ static gboolean wj_vslow_repair (const char *err);   /* mini-wasm-vslow.inc, R45
 static int wj_instantiate_local_once (int e_slot, int f_slot, const void *bytes, int len, char *errbuf, int errcap, double *out_ms, guint32 payload);
 static int wj_instantiate_batch_local_once (const int *e_slots, const int *f_slots, int n, const void *bytes, int len, char *errbuf, int errcap, double *out_ms, guint32 payload);
 
+void mono_wasm_jit_rendezvous_drain (void);   /* mini-wasm-publish.inc */
+
 /* MONO_WASM_JIT_NATIVE_CALLI: the GC transition around a native call_indirect this tier emitted itself, as the AOT
  * wrapper's enter/exit icalls do. The stack pointer recorded is THIS helper's frame, which lies below the calling JIT
  * frame's shadow area on the one linear-memory stack, so a collection that scans the thread while it is in native code
  * covers that frame and every caller -- what the wrapper's `&dummy` does from the wrapper's frame. The native code then
  * reuses this frame's memory; scanning it is conservative, so stale words there can only over-retain. The exit derives
  * the thread from TLS: the enter's cookie IS mono_thread_info_current_unchecked () (NULL only when blocking transitions
- * are off, and the exit returns before reading it then), so no value has to be carried across the native call. */
+ * are off, and the exit returns before reading it then), so no value has to be carried across the native call.
+ *
+ * MONO_WASM_JIT_NATIVE_FAST does here what mono_threads_enter_gc_safe_region_unbalanced_with_info and its exit do when
+ * nobody wants the thread suspended: fill the state a collection reads (mono_thread_state_init), then RUNNING ->
+ * BLOCKING in one exchange, which fails for every other state, count and flag; those go the general way. The general
+ * enter also copies the C stack from its own frame up to this one, for references that only a register holds: a JIT
+ * frame pins its own in linear memory, and nothing between it and here holds any. So the copy left from the last
+ * general enter is marked empty. */
 void
 mono_wasm_jit_native_enter (void)
 {
 	MONO_STACKDATA (stackdata);
+	if (G_LIKELY (mono_wasm_jit_native_fast && mono_threads_is_blocking_transition_enabled ())) {
+		MonoThreadInfo *info = mono_thread_info_current_unchecked ();
+		if (G_LIKELY (info && info->thread_state.raw == STATE_RUNNING)) {
+			MonoThreadUnwindState *state = &info->thread_saved_state [SELF_SUSPEND_STATE_INDEX];
+			MONO_CONTEXT_SET_IP (&state->ctx, mono_wasm_jit_native_enter);
+			MONO_CONTEXT_SET_BP (&state->ctx, &stackdata);
+			MONO_CONTEXT_SET_SP (&state->ctx, &stackdata);
+			state->unwind_data [MONO_UNWIND_DATA_DOMAIN] = mono_domain_get ();
+			state->unwind_data [MONO_UNWIND_DATA_LMF] = mono_get_lmf ();
+			state->unwind_data [MONO_UNWIND_DATA_JIT_TLS] = info->jit_data;
+			state->gc_stackdata_size = 0;
+			state->valid = TRUE;
+			if (G_LIKELY (mono_atomic_cas_i32 (&info->thread_state.raw, STATE_BLOCKING, STATE_RUNNING) == STATE_RUNNING))
+				return;
+		}
+	}
 	mono_threads_enter_gc_safe_region_unbalanced_internal (&stackdata);
 }
 
 void
 mono_wasm_jit_native_exit (void)
 {
+	MonoThreadInfo *info = mono_thread_info_current_unchecked ();
 	MONO_STACKDATA (stackdata);
-	mono_threads_exit_gc_safe_region_unbalanced_internal (mono_thread_info_current_unchecked (), &stackdata);
+	if (G_LIKELY (mono_wasm_jit_native_fast && info && !info->async_target &&
+	    mono_threads_is_blocking_transition_enabled () &&
+	    mono_atomic_cas_i32 (&info->thread_state.raw, STATE_RUNNING, STATE_BLOCKING) == STATE_BLOCKING)) {
+		info->thread_saved_state [SELF_SUSPEND_STATE_INDEX].valid = FALSE;
+		mono_wasm_jit_rendezvous_drain ();
+		return;
+	}
+	mono_threads_exit_gc_safe_region_unbalanced_internal (info, &stackdata);
 }
 
 /* R471 (MONO_WASM_JIT_BYTES_CHECK only): who owned the memory a changed block now occupies. R470's s17 c0-1 changed a live

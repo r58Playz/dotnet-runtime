@@ -5395,6 +5395,9 @@ register_icalls (void)
 #ifdef HOST_BROWSER
 	{ extern int mono_wasm_jit_arraycopy (MonoObject *, int, MonoObject *, int, int);
 	  register_icall (mono_wasm_jit_arraycopy, mono_icall_sig_int32_object_int32_object_int32_int32, TRUE); }
+	/* Wrapperless: it throws nothing, and the call is a GC point like any icall's (it allocates) */
+	{ extern MonoObject *mono_wasm_jit_clone (MonoObject *);
+	  register_icall (mono_wasm_jit_clone, mono_icall_sig_object_object, TRUE); }
 	/* MONO_WASM_JIT_OSR (interp.c): a tier-1 loop's transfer and an OSR body's entry. Wrapperless: none throws, and the
 	 * call sites are GC points (prepare compiles and admits; the transfer state is a registered root). */
 	{ extern gpointer mono_wasm_jit_osr_prepare (gpointer entry), mono_wasm_jit_osr_buf (void), mono_wasm_jit_osr_take (void);

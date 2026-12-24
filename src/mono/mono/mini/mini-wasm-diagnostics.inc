@@ -1345,6 +1345,8 @@ mono_wasm_jit_dump_stats (void)
 				{ extern int mono_wasm_jit_arraycopy_on, mono_wasm_jit_s2_hot_limit;
 				  printf ("[wasm-jit arraycopy] sites=%lld fast=%lld declined=%lld (arraycopy=%d, s2 hot limit %d: Array.Copy tries a C copy first; cross-type too, each element checked as stored)\n",
 					WJC_(WJC_ARRAYCOPY_SITES), WJC_(WJC_ARRAYCOPY_FAST), WJC_(WJC_ARRAYCOPY_DECLINED), mono_wasm_jit_arraycopy_on, mono_wasm_jit_s2_hot_limit); }
+				printf ("[wasm-jit clone] sites=%d (clone=%d) native_fast=%d\n",
+					mono_atomic_load_i32 (&mono_wasm_jit_clone_sites), mono_wasm_jit_clone_on, mono_wasm_jit_native_fast);
 				{ extern int mono_wasm_jit_fill;
 				  printf ("[wasm-jit fill] loops=%lld (fill=%d: store loops given a memory.fill guard, at least that many bytes)\n",
 					WJC_(WJC_FILL_LOOPS), mono_wasm_jit_fill); }
